@@ -42,9 +42,53 @@ This is a Codex identity example, **not** a generic OpenAI identity format.
 
 Before implementation starts, contributors should re-check the V5 source and tests at the target baseline rather than relying solely on this summary.
 
+## 2.1 Protocol research findings (2026-12-11)
+
+This section records the initial source review for the proposed Web/browser adapter. It distinguishes documented contracts from observations in project code and upstream open-source code.
+
+### A. There are three different request surfaces; do not call all of them "OpenAI Web"
+
+| Surface | Endpoint / authentication in the reviewed project | Current conclusion |
+|---|---|---|
+| Codex using ChatGPT sign-in | `https://chatgpt.com/backend-api/codex/responses`; ChatGPT OAuth credential | This is the current first-party inference route in Sub2API and the route covered by the Codex identity logic. |
+| OpenAI Platform API | `https://api.openai.com/v1/responses`; API-key account path | This is a separate public API route and authentication contract. It is not the ChatGPT Web browser client. |
+| ChatGPT Web application in a browser | Its browser-app request flow is separate from the Codex inference route | No public, stable User-Agent / Originator contract was found in the reviewed official OpenAI documentation for treating ChatGPT Web as a selectable client profile on the Codex endpoint. Keep it unsupported until authoritative evidence exists. |
+
+The two upstream URLs above are defined separately in Sub2API's `openai_gateway_service.go`: `chatgptCodexURL` and `openaiPlatformAPIURL`. See [the V5 gateway URL and Codex UA constants](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/service/openai_gateway_service.go#L27-L48).
+
+### B. What OpenAI officially documents for ChatGPT sign-in
+
+OpenAI's [Connect Codex to a gateway](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway#sign-in-with-chatgpt-through-a-gateway) documentation says that ChatGPT sign-in for first-party inference requires the gateway to send model requests to `https://chatgpt.com/backend-api/codex` and forward the developer's ChatGPT credential. It shows `Authorization: Bearer <ChatGPT token>`, an optional `ChatGPT-Account-ID`, and a separate gateway credential delivered by cookie or custom header.
+
+The same documentation describes the supported setup surfaces as the Codex CLI and desktop app. It does **not** publish a ChatGPT Web browser User-Agent template, a Web Originator value, or a complete Web-app inference header contract. The documented gateway path is therefore evidence for Codex CLI/Desktop using ChatGPT sign-in—not evidence that the ChatGPT Web application is a supported Codex client.
+
+OpenAI's public [API reference request-header section](https://developers.openai.com/api/reference/overview#request-headers) mentions `User-Agent` as a common HTTP header and sets header-size guidance; it does not define a ChatGPT Web identity profile for the ChatGPT OAuth / Codex endpoint.
+
+### C. What the official open-source Codex client shows
+
+The official [OpenAI Codex `default_client.rs`](https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/default_client.rs#L1152-L1214) constructs its Codex User-Agent from the process `originator`, the Codex build version, OS name/version, architecture, and terminal/runtime string. Its [default headers](https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/default_client.rs#L1472-L1501) set `originator` and `User-Agent` together.
+
+That source also recognizes `codex_atlas` and `codex_chatgpt_desktop` as first-party *chat originator* values. This is useful evidence that OpenAI has distinct first-party chat surfaces, but the helper alone does not publish a ChatGPT Web browser profile, explain those identifiers as a Web-app contract, or establish which complete headers a third-party gateway should emit. Do not turn those names into selectable profiles by inference.
+
+### D. What the current Sub2API V5 code actually does
+
+- The OAuth inference URL is `https://chatgpt.com/backend-api/codex/responses`; the Platform API fallback is `https://api.openai.com/v1/responses` ([gateway constants](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/service/openai_gateway_service.go#L27-L48)).
+- The Codex identity resolver pairs a supported Codex User-Agent with its matching `originator`; the outbound enforcement step writes the resolved `User-Agent`, `originator`, and `version` together ([identity resolver and enforcement](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/service/openai_codex_identity.go#L136-L250)).
+- A regression test explicitly marks a conventional Mozilla/Chrome User-Agent as **not** a valid Codex identity ([browser-UA rejection test](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/pkg/openai/request_identity_test.go#L60-L80)). An invalid browser UA therefore cannot be treated as a valid Codex profile; the Codex resolver falls back to its canonical supported identity.
+- The project also has a Chrome-impersonating HTTP client factory for a different purpose: the OAuth flow uses it for ChatGPT account/subscription metadata and the privacy setting endpoints. Those calls target paths such as `/backend-api/accounts/check`, `/backend-api/subscriptions`, and `/backend-api/settings/account_user_setting`; they are not the Codex inference request ([OAuth service factory comment](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/service/openai_oauth_service.go#L18-L36), [privacy/account calls](https://github.com/Adiuse/sub2api-/blob/main/backend/internal/service/openai_privacy_service.go#L38-L65)). This Chrome impersonation must not be interpreted as evidence that inference uses a ChatGPT Web identity.
+
+### E. Research decision
+
+**Decision: do not add Chrome, Firefox, or Edge as a selectable identity under the current Codex OAuth inference route. Do not append browser tokens to the Codex CLI User-Agent.**
+
+For the current V5 route, retain the verified Codex identity behavior. Keep the ChatGPT Web/browser adapter disabled and out of the selectable catalogue. The fact that a browser is used to complete OAuth sign-in does not make the browser the inference client: Sub2API's backend sends the model request to the Codex endpoint.
+
+If a future requirement specifically means the public OpenAI Platform API, implement and document that as a separate **OpenAI Platform API** adapter with its own API-key contract—not as "OpenAI Web". If it specifically means the ChatGPT Web application, first obtain an authoritative protocol contract or controlled, reproducible evidence for its actual inference path, identity fields, and authentication. Until then, its profile remains unsupported.
+
+
 ## 3. Product principles
 
-1. **Client types are distinct.** Codex CLI and an OpenAI web/browser client are not interchangeable profiles.
+1. **Client types are distinct.** Codex CLI/Desktop, the OpenAI Platform API, and the ChatGPT Web application are different request surfaces and must not be represented by one interchangeable profile.
 2. **No invented protocol formats.** Do not append a browser name to a Codex User-Agent or invent headers to make a profile look browser-like.
 3. **Backend is authoritative.** The frontend submits structured selections; the backend validates them and generates the effective outbound metadata.
 4. **Per-client contracts.** Each supported client type owns its profile schema, validation, version source, identity builder, and tests.
@@ -150,20 +194,23 @@ Requirements:
 - Keep compatibility with existing V5 settings and legacy records.
 - Add adapter-level tests around the complete generated identity and the final outbound request.
 
-### 5.2 OpenAI Web / Browser client
+### 5.2 ChatGPT Web / Browser client
 
-This is a proposed future adapter, **not an assumption that a browser identity is currently supported by the endpoint used by Sub2API**.
+**Status after initial protocol research: unsupported / not selectable.**
 
-Before implementation, research and record:
+The initial review did not establish a public, stable ChatGPT Web browser identity contract for Sub2API's current `https://chatgpt.com/backend-api/codex/responses` inference route. OpenAI's gateway documentation describes Codex CLI/Desktop using ChatGPT sign-in; it does not define the browser app's User-Agent, Originator, or complete inference headers.
 
-- Whether the relevant OpenAI endpoint supports or expects a distinct web-client identity.
-- Whether the actual web client uses a browser User-Agent, an application-specific User-Agent, or another request identity.
-- Which headers are required and which are generated dynamically.
-- Whether browser family/version and OS are truly configuration inputs or are derived by the real client.
-- Whether the web-client flow is compatible with the account authentication and API route used by this project.
-- Whether the behavior is stable and appropriate to support.
+Important distinctions:
 
-Only after this evidence is reviewed should a Browser family/version selector be added. If no reliable contract is established, keep this adapter out of the selectable catalogue and document the limitation.
+- A browser used to complete OAuth sign-in is not automatically the inference client.
+- The current inference request is created by the Sub2API backend. Selecting "Chrome" in the admin panel would therefore be a claim about the upstream client identity, not a way to make the request originate from the administrator's browser.
+- A generic Mozilla/Chrome User-Agent is not a complete ChatGPT Web identity. It does not establish the corresponding Originator, version, authentication, cookies, or other request metadata.
+- The current Codex identity tests reject a conventional browser User-Agent as a Codex identity. The Codex enforcement path must remain separate.
+- The project's Chrome-impersonating client is used for account/subscription metadata and privacy settings; it is not evidence that the Codex inference path uses a browser identity.
+
+Do not expose a Browser family/version selector or send a Chrome/Firefox/Edge User-Agent to the Codex inference endpoint unless a later research phase produces an authoritative contract or controlled, reproducible fixtures for the actual supported Web inference path.
+
+If the product requirement instead means the public OpenAI Platform API, track it as a separate **OpenAI Platform API** adapter with API-key authentication and the `/v1/responses` route. Do not label that adapter "OpenAI Web".
 
 ### 5.3 Future client types
 

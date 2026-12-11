@@ -82,9 +82,19 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	versionMode, _ := profile["clientVersionMode"].(string)
 	switch versionMode {
 	case "", "pinned":
-		// Legacy pinned profiles are only meaningful when their saved UA is valid
-		// and, when structured fields are present, matches the saved profile.
-		ua, err := validateLegacyOpenAICodexUserAgent(extra[manualOpenAIClientUAKey])
+		// V5 allowed a legacy pinned marker without a saved UA. Such records did
+		// not define a manual outbound identity; runtime resolution fell back to
+		// the account credential/global policy. Preserve that behavior.
+		rawUA, hasSavedUA := extra[manualOpenAIClientUAKey]
+		if !hasSavedUA {
+			return nil
+		}
+		if savedUA, ok := rawUA.(string); ok && strings.TrimSpace(savedUA) == "" {
+			return nil
+		}
+		// When a legacy UA exists, validate it and ensure structured fields (if
+		// present) describe that same saved identity.
+		ua, err := validateLegacyOpenAICodexUserAgent(rawUA)
 		if err != nil {
 			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned OpenAI Codex profiles must include a valid saved User-Agent.")
 		}
@@ -240,6 +250,16 @@ func (a *Account) configuredOpenAICodexIdentityUA() (string, bool, error) {
 		}
 		if registeredDeviceProfileString(profile, "mode") == "auto" {
 			return "", true, nil
+		}
+		versionMode := registeredDeviceProfileString(profile, "clientVersionMode")
+		if versionMode == "" || versionMode == "pinned" {
+			rawUA, hasSavedUA := a.Extra[manualOpenAIClientUAKey]
+			if !hasSavedUA {
+				return "", false, nil
+			}
+			if savedUA, ok := rawUA.(string); ok && strings.TrimSpace(savedUA) == "" {
+				return "", false, nil
+			}
 		}
 		ua := a.manualOpenAIClientUA()
 		if ua == "" {

@@ -12,6 +12,7 @@ import (
 type openAIClientIdentityAdapter interface {
 	clientType() string
 	validateProfile(profile map[string]any) error
+	validatePinnedUserAgent(profile map[string]any, userAgent string) error
 	buildProfileUserAgent(profile map[string]any) (string, error)
 	resolveOutboundIdentity(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity
 }

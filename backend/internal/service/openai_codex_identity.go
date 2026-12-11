@@ -141,6 +141,12 @@ type codexOutboundIdentity struct {
 // 永久钉死在陈旧版本上，绕过版本自动同步，落回上游身份风控更严格的一侧。
 // 需要固定版本请填「Codex 客户端版本号」并关闭自动同步。
 func resolveCodexOutboundIdentity(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity {
+	return resolveOpenAICodexOutboundIdentity(candidateUA, explicitAccountVersion...)
+}
+
+// resolveCodexOutboundIdentityCore contains the Codex-specific identity algorithm.
+// The enabled Codex adapter owns calls to this implementation.
+func resolveCodexOutboundIdentityCore(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity {
 	canonical := codexCanonicalUserAgent()
 	if _, _, ok := openai.PairCodexClientIdentity(canonical); !ok {
 		canonical = codexCLIUserAgent

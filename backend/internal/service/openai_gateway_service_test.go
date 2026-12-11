@@ -4147,7 +4147,6 @@ func TestHandleCompatErrorResponseCyberPolicyEarlyReturn(t *testing.T) {
 	require.NotNil(t, GetOpsCyberPolicy(c))
 }
 
-
 func storedCodexManualProfileTestAccount() *Account {
 	return &Account{
 		ID:       740,

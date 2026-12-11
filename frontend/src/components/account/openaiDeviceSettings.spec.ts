@@ -1,11 +1,31 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import OpenAIDeviceRegistrationField from './OpenAIDeviceRegistrationField.vue'
 import {
   REGISTERED_DEVICE_KEY, INSTALLATION_ID_KEY, MANUAL_UA_KEY, buildRegisteredUserAgent, defaultRegisteredDeviceSettings,
   readRegisteredDeviceSettings, writeRegisteredDeviceSettings, applyCreateRegisteredDeviceSettings,
-  readRegisteredInstallationID, validRegisteredInstallationID, writeRegisteredInstallationID
+  readRegisteredInstallationID, validRegisteredInstallationID, writeRegisteredInstallationID,
+  type RegisteredDeviceSettings,
 } from './openaiDeviceSettings'
+
+vi.mock('@/api/admin', () => ({
+  adminAPI: {
+    settings: {
+      getSettings: vi.fn().mockResolvedValue({
+        openai_codex_effective_client_version: '0.200.1',
+        openai_codex_minimum_client_version: '0.144.0',
+        openai_codex_device_profiles: [
+          { id: 'ubuntu-22-4-x86_64-xterm', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'xterm-256color' },
+          { id: 'windows-11-x86_64-windows-terminal', os: 'Windows', os_version: '11', architecture: 'x86_64', terminal: 'WindowsTerminal' },
+          { id: 'macos-15-1-arm64-iterm-app', os: 'Mac OS X', os_version: '15.1.0', architecture: 'arm64', terminal: 'iTerm.app' },
+          { id: 'macos-14-arm64-iterm', os: 'Mac OS X', os_version: '14.0', architecture: 'arm64', terminal: 'iTerm' },
+          { id: 'ubuntu-22-4-x86_64-screen', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'screen' },
+          { id: 'linux-6-8-x86_64-no-terminal', os: 'Linux', os_version: '6.8', architecture: 'x86_64', terminal: '' },
+        ],
+      }),
+    },
+  },
+}))
 
 const manual = {
   ...defaultRegisteredDeviceSettings(),
@@ -51,10 +71,15 @@ describe('local device registration', () => {
     expect(extra[INSTALLATION_ID_KEY]).toBe('existing-id')
   })
 
-  it('omits unselected registration on import and does not modify other metadata', () => {
-    const extra = { [REGISTERED_DEVICE_KEY]: manual, [INSTALLATION_ID_KEY]: 'existing-id' }
-    applyCreateRegisteredDeviceSettings(extra, manual, false)
-    expect(extra).toEqual({ [INSTALLATION_ID_KEY]: 'existing-id' })
+  it('preserves imported device metadata when the apply checkbox is unchecked', () => {
+    const extra = {
+      [REGISTERED_DEVICE_KEY]: manual,
+      [MANUAL_UA_KEY]: 'codex_cli_rs/0.144.0 (Linux 6.8; x86_64)',
+      [INSTALLATION_ID_KEY]: 'existing-id',
+    }
+    const before = { ...extra }
+    applyCreateRegisteredDeviceSettings(extra, defaultRegisteredDeviceSettings(), false)
+    expect(extra).toEqual(before)
     applyCreateRegisteredDeviceSettings(extra, manual, true)
     expect(readRegisteredDeviceSettings(extra)).toEqual(manual)
   })
@@ -63,25 +88,24 @@ describe('local device registration', () => {
     const extra: Record<string, unknown> = {}
     writeRegisteredDeviceSettings(extra, manual)
     expect(extra[MANUAL_UA_KEY]).toBe('codex_cli_rs/0.144.0 (Linux 6.8; x86_64)')
-    expect(buildRegisteredUserAgent({ ...manual, os: 'Windows', architecture: 'arm64' })).toContain('(Windows 6.8; arm64)')
+    expect(buildRegisteredUserAgent({ ...manual, os: 'Windows', architecture: 'arm64' })).toBe('codex_cli_rs/0.144.0 (Windows 6.8; arm64)')
     expect(() => writeRegisteredDeviceSettings(extra, { ...manual, clientVersion: 'bad' })).toThrow()
     expect(extra[MANUAL_UA_KEY]).toBe('codex_cli_rs/0.144.0 (Linux 6.8; x86_64)')
   })
 
-  it('uses a server-managed version for new profiles and does not persist a stale User-Agent', () => {
+  it('renders the actual server-managed version instead of a placeholder', () => {
     const latest = { ...defaultRegisteredDeviceSettings(), mode: 'manual' as const }
     const extra: Record<string, unknown> = {}
-    expect(buildRegisteredUserAgent(latest)).toBe('codex_cli_rs/{server-managed} (Ubuntu 22.4.0; x86_64) xterm-256color')
+    expect(buildRegisteredUserAgent(latest, '0.200.1')).toBe('codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color')
     writeRegisteredDeviceSettings(extra, latest)
     expect(readRegisteredDeviceSettings(extra)).toEqual(latest)
     expect(extra[MANUAL_UA_KEY]).toBe('')
     expect(extra[REGISTERED_DEVICE_KEY]).toMatchObject({ clientVersionMode: 'latest', client: 'codex_cli_rs' })
   })
 
-  it('rejects unsupported values in server-managed mode before mutating settings', () => {
+  it('rejects invalid client versions before mutating settings', () => {
     const extra: Record<string, unknown> = { existing: true }
-    const latest = { ...defaultRegisteredDeviceSettings(), mode: 'manual' as const, os: 'Windows', osVersion: '11' }
-    expect(() => writeRegisteredDeviceSettings(extra, latest)).toThrow('Choose a supported operating system profile')
+    expect(() => writeRegisteredDeviceSettings(extra, { ...manual, clientVersion: 'bad' })).toThrow()
     expect(extra).toEqual({ existing: true })
   })
 })
@@ -114,19 +138,49 @@ describe('explicit single-account installation registration', () => {
 })
 
 describe('registration field', () => {
-  it('starts in auto, shows select controls in manual mode and emits separate copies', async () => {
+  it('starts in auto, uses the backend catalogue and previews the real generated User-Agent', async () => {
     const original = defaultRegisteredDeviceSettings()
     const wrapper = mount(OpenAIDeviceRegistrationField, { props: { modelValue: original } })
+    await flushPromises()
     expect(wrapper.find('[data-testid="device-name"]').exists()).toBe(false)
     await wrapper.get('[data-testid="device-registration-mode"]').setValue('manual')
     expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([{ ...original, mode: 'manual' }])
     await wrapper.setProps({ modelValue: { ...original, mode: 'manual' } })
-    for (const id of ['device-client-type', 'device-os-profile', 'device-architecture', 'device-version-mode', 'device-terminal']) {
-      expect(wrapper.find(`[data-testid="${id}"]`).exists()).toBe(true)
-    }
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain(
+      'codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color',
+    )
+
+    await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
+    const windowsSettings = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as RegisteredDeviceSettings
+    expect(windowsSettings).toMatchObject({
+      os: 'Windows',
+      osVersion: '11',
+      architecture: 'x86_64',
+      terminal: 'WindowsTerminal',
+    })
+    await wrapper.setProps({ modelValue: windowsSettings })
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain(
+      'codex_cli_rs/0.200.1 (Windows 11; x86_64) WindowsTerminal',
+    )
+
     await wrapper.get('[data-testid="device-name"]').setValue('Second workstation')
-    expect(wrapper.emitted('update:modelValue')?.[1]).toEqual([{ ...original, mode: 'manual', name: 'Second workstation' }])
+    const renamed = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as RegisteredDeviceSettings
+    expect(renamed).toMatchObject({ ...windowsSettings, name: 'Second workstation' })
     expect(original.name).toBe('')
+    wrapper.unmount()
+  })
+
+  it('exposes only selectors for constrained fields and keeps generated User-Agent read-only', async () => {
+    const wrapper = mount(OpenAIDeviceRegistrationField, {
+      props: { modelValue: { ...defaultRegisteredDeviceSettings(), mode: 'manual' } },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="device-os-profile"]').element.tagName).toBe('SELECT')
+    expect(wrapper.get('[data-testid="device-architecture"]').element.tagName).toBe('SELECT')
+    expect(wrapper.get('[data-testid="device-terminal"]').element.tagName).toBe('SELECT')
+    expect(wrapper.get('[data-testid="device-client-type"]').element.tagName).toBe('SELECT')
+    expect(wrapper.get('[data-testid="device-version-mode"]').element.tagName).toBe('SELECT')
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain('codex_cli_rs/0.200.1')
     wrapper.unmount()
   })
 })

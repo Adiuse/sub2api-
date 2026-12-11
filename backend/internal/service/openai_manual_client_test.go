@@ -538,13 +538,16 @@ func TestLegacyPinnedCodexProfileWithoutSavedUserAgentFallsBackToCredentialIdent
 		Credentials: map[string]any{"user_agent": credentialUA},
 	}
 
-	require.NoError(t, validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, account.Extra))
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, account.Extra); err != nil {
+		t.Fatalf("legacy pinned profile without a saved UA must remain valid: %v", err)
+	}
 	ua, configured, err := account.configuredOpenAICodexIdentityUA()
-	require.NoError(t, err)
-	require.False(t, configured, "legacy marker without a saved UA is not a complete manual identity")
-	require.Empty(t, ua)
+	if err != nil || configured || ua != "" {
+		t.Fatalf("legacy marker should defer to credential identity: (%q, %v, %v)", ua, configured, err)
+	}
 
 	resolved, err := (&OpenAIGatewayService{}).codexIdentityOverrideUA(account)
-	require.NoError(t, err)
-	require.Equal(t, credentialUA, resolved, "V5 fallback to the account credential UA must remain intact")
+	if err != nil || resolved != credentialUA {
+		t.Fatalf("V5 credential UA fallback was not preserved: (%q, %v)", resolved, err)
+	}
 }

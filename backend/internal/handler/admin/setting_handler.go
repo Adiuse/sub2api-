@@ -145,9 +145,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	}
 
 	payload := dto.SystemSettings{
-		OpenAICodexEffectiveClientVersion: h.settingService.GetOpenAICodexEffectiveClientVersion(c.Request.Context()),
-		OpenAICodexMinimumClientVersion:   service.CodexMinimumClientVersion(),
-		OpenAICodexDeviceProfiles:         codexProfileDTOs,
+		OpenAICodexEffectiveClientVersion:                      h.settingService.GetOpenAICodexEffectiveClientVersion(c.Request.Context()),
+		OpenAICodexMinimumClientVersion:                        service.CodexMinimumClientVersion(),
+		OpenAICodexDeviceProfiles:                              codexProfileDTOs,
 		RegistrationEnabled:                                    settings.RegistrationEnabled,
 		EmailVerifyEnabled:                                     settings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:                       settings.RegistrationEmailSuffixWhitelist,

@@ -521,3 +521,30 @@ func TestExplicitAutoCodexProfileUsesAutomaticIdentityPolicy(t *testing.T) {
 		t.Fatalf("ForceCodexCLI was not applied to explicit auto mode: (%q, %v)", ua, err)
 	}
 }
+
+
+func TestLegacyPinnedCodexProfileWithoutSavedUserAgentFallsBackToCredentialIdentity(t *testing.T) {
+	const credentialUA = "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"clientVersionMode": "pinned",
+				"client":            "codex_cli_rs",
+			},
+		},
+		Credentials: map[string]any{"user_agent": credentialUA},
+	}
+
+	require.NoError(t, validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, account.Extra))
+	ua, configured, err := account.configuredOpenAICodexIdentityUA()
+	require.NoError(t, err)
+	require.False(t, configured, "legacy marker without a saved UA is not a complete manual identity")
+	require.Empty(t, ua)
+
+	resolved, err := (&OpenAIGatewayService{}).codexIdentityOverrideUA(account)
+	require.NoError(t, err)
+	require.Equal(t, credentialUA, resolved, "V5 fallback to the account credential UA must remain intact")
+}

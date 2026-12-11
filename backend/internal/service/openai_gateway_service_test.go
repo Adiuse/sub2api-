@@ -4196,8 +4196,8 @@ func TestOpenAIBuildUpstreamRequestUsesStoredCodexProfileIdentity(t *testing.T) 
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"gpt-5","input":"hello"}`)))
 	cfg := &config.Config{}
 	cfg.Gateway.ForceCodexCLI = true
-	svc := &OpenAIGatewayService{cfg: cfg}
 	account := storedCodexManualProfileTestAccount()
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: &codexAccountIdentityRepoStub{account: account}}
 
 	req, err := svc.buildUpstreamRequest(c.Request.Context(), c, account, []byte(`{"model":"gpt-5","input":"hello"}`), "oauth-token", false, "", true)
 	require.NoError(t, err)

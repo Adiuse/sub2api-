@@ -505,6 +505,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	if err := validateOpenAICodexDeviceProfileForAccount(input.Platform, input.Type, accountExtra); err != nil {
+		return nil, err
+	}
 	accountExtra, err = normalizeGrokMediaEligibilityExtra(input.Platform, accountExtra)
 	if err != nil {
 		return nil, err
@@ -621,6 +624,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	prevOutboundSet := append([]string(nil), ollamaCloudOutboundModelNames(account)...)
 	prevSchedulable := ollamaCloudSchedulableBySave(account)
 	var normalizedExtra map[string]any
+	effectiveType := account.Type
+	if input.Type != "" {
+		effectiveType = input.Type
+	}
 	if input.Extra != nil {
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
 		if err != nil {
@@ -630,15 +637,20 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err != nil {
 			return nil, err
 		}
-		effectiveType := account.Type
-		if input.Type != "" {
-			effectiveType = input.Type
+		if err := validateOpenAICodexDeviceProfileForAccount(account.Platform, effectiveType, normalizedExtra); err != nil {
+			return nil, err
 		}
 		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
 		if err != nil {
 			return nil, err
 		}
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+	} else if input.Type != "" {
+		// A type change changes profile eligibility even when the caller does not
+		// submit Extra. Validate the stored profile against the effective type.
+		if err := validateOpenAICodexDeviceProfileForAccount(account.Platform, effectiveType, account.Extra); err != nil {
 			return nil, err
 		}
 	}

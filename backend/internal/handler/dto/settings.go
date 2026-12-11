@@ -26,6 +26,15 @@ type CustomEndpoint struct {
 	Description string `json:"description"`
 }
 
+// OpenAICodexDeviceProfile is one backend-approved device fingerprint tuple.
+type OpenAICodexDeviceProfile struct {
+	ID           string `json:"id"`
+	OS           string `json:"os"`
+	OSVersion    string `json:"os_version"`
+	Architecture string `json:"architecture"`
+	Terminal     string `json:"terminal"`
+}
+
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`
@@ -217,6 +226,9 @@ type SystemSettings struct {
 	OpenAICodexClientVersion               string `json:"openai_codex_client_version"`
 	OpenAICodexClientVersionSynced         string `json:"openai_codex_client_version_synced"`
 	OpenAICodexVersionAutoSyncEnabled      bool   `json:"openai_codex_version_auto_sync_enabled"`
+	OpenAICodexEffectiveClientVersion      string `json:"openai_codex_effective_client_version"`
+	OpenAICodexMinimumClientVersion       string `json:"openai_codex_minimum_client_version"`
+	OpenAICodexDeviceProfiles             []OpenAICodexDeviceProfile `json:"openai_codex_device_profiles"`
 	ClaudeCodeClientVersion                string `json:"claude_code_client_version"`
 	ClaudeCodeClientVersionSynced          string `json:"claude_code_client_version_synced"`
 	ClaudeCodeVersionAutoSyncEnabled       bool   `json:"claude_code_version_auto_sync_enabled"`

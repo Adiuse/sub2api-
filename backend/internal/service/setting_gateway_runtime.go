@@ -521,6 +521,12 @@ func (s *SettingService) GetOpenAICodexCanonicalUserAgent(ctx context.Context) s
 	return buildCodexCLIUserAgent(version)
 }
 
+// GetOpenAICodexEffectiveClientVersion returns the exact version that the
+// canonical outbound identity resolver will emit, including the upstream floor.
+func (s *SettingService) GetOpenAICodexEffectiveClientVersion(ctx context.Context) string {
+	return codexClientVersionFromUA(s.GetOpenAICodexCanonicalUserAgent(ctx))
+}
+
 var legacyClaudeCodeCodexWhitelistEntry = openai.AllowedClientEntry{
 	Originator: "Claude Code",
 	UAContains: []string{"Claude Code/"},

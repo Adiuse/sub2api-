@@ -73,7 +73,6 @@ func TestManualOpenAIClientOutboundIdentity(t *testing.T) {
 	}
 }
 
-
 func TestManualOpenAIClientLatestProfileUsesCanonicalVersion(t *testing.T) {
 	SetCodexCanonicalUserAgentResolver(func() string {
 		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
@@ -132,8 +131,8 @@ func TestManualOpenAIClientLatestProfileRejectsUnknownValuesWithoutLegacyFallbac
 				"clientVersionMode": "latest",
 				"os":                "Windows",
 				"osVersion":         "11",
-				"architecture":      "x86_64",
-				"terminal":          "Windows Terminal",
+				"architecture":      "arm64",
+				"terminal":          "WindowsTerminal",
 			},
 			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
 		},
@@ -145,5 +144,60 @@ func TestManualOpenAIClientLatestProfileRejectsUnknownValuesWithoutLegacyFallbac
 	}
 	if got := a.manualOpenAIClientVersion(); got != "" {
 		t.Fatalf("unsupported latest profile returned a version: %q", got)
+	}
+}
+
+func TestManualOpenAIClientLatestWindows11ProfileUsesCanonicalVersion(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Windows",
+				"osVersion":         "11",
+				"architecture":      "x86_64",
+				"terminal":          "WindowsTerminal",
+			},
+			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+		},
+		Credentials: map[string]any{"user_agent": "original"},
+	}
+
+	const want = "codex_cli_rs/0.200.1 (Windows 11; x86_64) WindowsTerminal"
+	if got := a.GetOpenAIUserAgent(); got != want {
+		t.Fatalf("Windows 11 profile User-Agent = %q, want %q", got, want)
+	}
+	if got := a.manualOpenAIClientVersion(); got != "0.200.1" {
+		t.Fatalf("Windows 11 profile version = %q, want 0.200.1", got)
+	}
+}
+
+func TestOpenAICodexDeviceProfilesReturnsDefensiveCopyAndWindowsProfile(t *testing.T) {
+	profiles := OpenAICodexDeviceProfiles()
+	foundWindows := false
+	for _, profile := range profiles {
+		if profile.OS == "Windows" && profile.OSVersion == "11" &&
+			profile.Architecture == "x86_64" && profile.Terminal == "WindowsTerminal" {
+			foundWindows = true
+			break
+		}
+	}
+	if !foundWindows {
+		t.Fatal("supported device catalogue is missing the repository's Windows 11 profile")
+	}
+	if len(profiles) == 0 {
+		t.Fatal("supported device catalogue is empty")
+	}
+	profiles[0].OS = "mutated"
+	if OpenAICodexDeviceProfiles()[0].OS == "mutated" {
+		t.Fatal("device profile catalogue exposed its mutable backing slice")
 	}
 }

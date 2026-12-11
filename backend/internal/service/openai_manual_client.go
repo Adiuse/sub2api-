@@ -11,6 +11,46 @@ const (
 	registeredDeviceKey     = "local_registered_device_v1"
 )
 
+// OpenAICodexDeviceProfile is one exact OS/architecture/terminal combination
+// already represented by this repository's Codex identity fixtures.
+type OpenAICodexDeviceProfile struct {
+	ID           string `json:"id"`
+	OS           string `json:"os"`
+	OSVersion    string `json:"os_version"`
+	Architecture string `json:"architecture"`
+	Terminal     string `json:"terminal"`
+}
+
+// Keep combinations, not independent value lists: independently valid values
+// can still form a device fingerprint that the project has never observed.
+var supportedOpenAICodexDeviceProfiles = []OpenAICodexDeviceProfile{
+	{ID: "ubuntu-22-4-x86_64-xterm", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "xterm-256color"},
+	{ID: "windows-11-x86_64-windows-terminal", OS: "Windows", OSVersion: "11", Architecture: "x86_64", Terminal: "WindowsTerminal"},
+	{ID: "macos-15-1-arm64-iterm-app", OS: "Mac OS X", OSVersion: "15.1.0", Architecture: "arm64", Terminal: "iTerm.app"},
+	{ID: "macos-14-arm64-iterm", OS: "Mac OS X", OSVersion: "14.0", Architecture: "arm64", Terminal: "iTerm"},
+	{ID: "ubuntu-22-4-x86_64-screen", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "screen"},
+	{ID: "linux-6-8-x86_64-no-terminal", OS: "Linux", OSVersion: "6.8", Architecture: "x86_64", Terminal: ""},
+}
+
+// OpenAICodexDeviceProfiles returns a copy of the supported device-profile
+// catalogue. The admin UI consumes this same catalogue; it must not invent
+// additional combinations on its own.
+func OpenAICodexDeviceProfiles() []OpenAICodexDeviceProfile {
+	return append([]OpenAICodexDeviceProfile(nil), supportedOpenAICodexDeviceProfiles...)
+}
+
+func isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, terminal string) bool {
+	for _, profile := range supportedOpenAICodexDeviceProfiles {
+		if profile.OS == osName &&
+			profile.OSVersion == osVersion &&
+			profile.Architecture == architecture &&
+			profile.Terminal == terminal {
+			return true
+		}
+	}
+	return false
+}
+
 // An administrator's explicit client configuration is a candidate for the
 // existing identity resolver, not a replacement for authentication or isolation.
 func (a *Account) manualOpenAIClientUA() string {
@@ -56,29 +96,15 @@ func (a *Account) manualOpenAIClientUAFromProfile() (string, bool) {
 		return "", false
 	}
 
-	// A latest-version profile is authoritative. If any selected value is
-	// unsupported, do not fall back to a possibly stale legacy User-Agent.
+	// A latest-version profile is authoritative. If its exact tuple is not in
+	// the project catalogue, do not fall back to a stale legacy User-Agent.
 	client := registeredDeviceProfileString(profile, "client")
 	osName := registeredDeviceProfileString(profile, "os")
 	osVersion := registeredDeviceProfileString(profile, "osVersion")
 	architecture := registeredDeviceProfileString(profile, "architecture")
 	terminal := registeredDeviceProfileString(profile, "terminal")
-	if client != openai.CodexCLIOriginator {
-		return "", true
-	}
-	switch osName + "|" + osVersion {
-	case "Ubuntu|22.4.0", "Linux|6.8", "Mac OS X|14.0":
-	default:
-		return "", true
-	}
-	switch architecture {
-	case "x86_64", "arm64":
-	default:
-		return "", true
-	}
-	switch terminal {
-	case "", "xterm-256color", "iTerm", "screen":
-	default:
+	if client != openai.CodexCLIOriginator ||
+		!isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, terminal) {
 		return "", true
 	}
 

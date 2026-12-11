@@ -29,7 +29,7 @@
             <span class="input-label">Operating system</span>
             <select class="input" :value="osProfileValue" data-testid="device-os-profile" :disabled="settingsLoading || !settingsReady" @change="changeOSProfile">
               <option v-for="profile in operatingSystemOptions" :key="profile.value" :value="profile.value">{{ profile.label }}</option>
-              <option v-if="!knownOSProfile" :value="osProfileValue">Saved profile: {{ modelValue.os }} {{ modelValue.osVersion }}</option>
+              <option v-if="!knownOSProfile" :value="osProfileValue" disabled>Saved profile: {{ modelValue.os }} {{ modelValue.osVersion }}</option>
             </select>
           </label>
 
@@ -37,7 +37,7 @@
             <span class="input-label">Architecture</span>
             <select class="input" :value="modelValue.architecture" data-testid="device-architecture" :disabled="settingsLoading || !settingsReady" @change="changeArchitecture">
               <option v-for="architecture in architectureOptions" :key="architecture" :value="architecture">{{ architectureLabel(architecture) }}</option>
-              <option v-if="modelValue.architecture && !architectureOptions.includes(modelValue.architecture)" :value="modelValue.architecture">Saved value: {{ modelValue.architecture }}</option>
+              <option v-if="modelValue.architecture && !architectureOptions.includes(modelValue.architecture)" :value="modelValue.architecture" disabled>Saved value: {{ modelValue.architecture }}</option>
             </select>
           </label>
 
@@ -45,7 +45,7 @@
             <span class="input-label">Terminal / environment</span>
             <select class="input" :value="modelValue.terminal" data-testid="device-terminal" :disabled="settingsLoading || !settingsReady" @change="changeTerminal">
               <option v-for="terminal in terminalOptions" :key="terminal" :value="terminal">{{ terminalLabel(terminal) }}</option>
-              <option v-if="!terminalOptions.includes(modelValue.terminal)" :value="modelValue.terminal">Saved value: {{ modelValue.terminal || 'No suffix' }}</option>
+              <option v-if="!terminalOptions.includes(modelValue.terminal)" :value="modelValue.terminal" disabled>Saved value: {{ modelValue.terminal || 'No suffix' }}</option>
             </select>
           </label>
         </div>

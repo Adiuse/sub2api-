@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	apperrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -187,7 +188,6 @@ func TestOpenAICodexDeviceProfilesReturnsVerifiedTuplesAndDefensiveCopy(t *testi
 	want := map[string]bool{
 		"Ubuntu|22.4.0|x86_64|xterm-256color": true,
 		"Windows|11|x86_64|WindowsTerminal":    true,
-		"Mac OS X|15.1.0|arm64|iTerm.app":      true,
 		"Mac OS X|14.0|arm64|iTerm":            true,
 		"Ubuntu|22.4.0|x86_64|screen":          true,
 		"Linux|6.8|x86_64|":                    true,
@@ -299,6 +299,21 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 		t.Fatalf("unsupported profile should be rejected as HTTP 400, got %v", err)
 	}
 
+	unverifiedMacOS := map[string]any{
+		registeredDeviceKey: map[string]any{
+			"mode":              "manual",
+			"client":            "codex_cli_rs",
+			"clientVersionMode": "latest",
+			"os":                "Mac OS X",
+			"osVersion":         "15.1.0",
+			"architecture":      "arm64",
+			"terminal":          "iTerm.app",
+		},
+	}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, unverifiedMacOS); err == nil || apperrors.Code(err) != http.StatusBadRequest {
+		t.Fatalf("unverified macOS profile should be rejected as HTTP 400, got %v", err)
+	}
+
 	// Existing automatic and legacy-pinned metadata remains compatible.
 	auto := map[string]any{registeredDeviceKey: map[string]any{"mode": "auto"}}
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, auto); err != nil {
@@ -324,5 +339,59 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 	malformedObject := map[string]any{registeredDeviceKey: "not-an-object"}
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, malformedObject); err == nil || apperrors.Code(err) != http.StatusBadRequest {
 		t.Fatalf("malformed profile object should be rejected as HTTP 400, got %v", err)
+	}
+}
+
+
+func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Mac OS X",
+				"osVersion":         "15.1.0",
+				"architecture":      "arm64",
+				"terminal":          "iTerm.app",
+			},
+			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+		},
+		Credentials: map[string]any{"user_agent": "original"},
+	}
+	if got := a.GetOpenAIUserAgent(); got != "original" {
+		t.Fatalf("unverified macOS profile used a stale override: %q", got)
+	}
+}
+
+func TestNewOpenAIGatewayServiceWiresSettingServiceCodexVersion(t *testing.T) {
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+	settingService := NewSettingService(&codexVersionSettingRepoStub{
+		values: map[string]string{
+			SettingKeyOpenAICodexClientVersion: "0.200.1",
+		},
+	}, nil)
+	cfg := &config.Config{}
+
+	NewOpenAIGatewayService(
+		nil, nil, nil, nil, nil, nil, nil,
+		cfg,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		settingService,
+		nil,
+	)
+
+	if got := CodexCanonicalClientVersion(); got != "0.200.1" {
+		t.Fatalf("gateway canonical version = %q, want SettingService version 0.200.1", got)
+	}
+	if got := CodexCanonicalUserAgent(); !strings.Contains(got, "/0.200.1 ") {
+		t.Fatalf("gateway canonical User-Agent does not use SettingService version: %q", got)
 	}
 }

@@ -103,8 +103,9 @@ If a future requirement specifically means the public OpenAI Platform API, imple
 OpenAI Client Identity Manager
 |
 +-- Client Type Registry
-|   +-- Codex CLI adapter
-|   +-- OpenAI Web / Browser adapter (only after protocol verification)
+|   +-- Codex OAuth inference adapter (current verified Sub2API path)
+|   +-- OpenAI Platform API adapter (separate API-key contract; separate scope)
+|   +-- ChatGPT Web/browser adapter (disabled until its contract is verified)
 |   +-- Future verified client adapters
 |
 +-- Client Profile
@@ -145,13 +146,13 @@ Unknown client types must be rejected by the backend.
 
 Profiles are client-specific. Potential fields include:
 
-| Field | Codex CLI | Web/browser client |
-|---|---|---|
-| Client version | Required when defined by the Codex contract | Only if the verified web-client contract requires it |
-| OS | Supported profile dimension in current V5 | Only if the verified contract uses it |
-| Architecture | Supported profile dimension in current V5 | Only if the verified contract uses it |
-| Runtime / terminal | Supported profile dimension in current V5 | Not assumed |
-| Browser family/version | Not applicable to the Codex CLI profile by default | Only if verified as part of the actual client contract |
+| Field | Codex OAuth inference | OpenAI Platform API | ChatGPT Web/browser |
+|---|---|---|---|
+| Authentication | ChatGPT OAuth credential | OpenAI API key | Not established for this gateway use case |
+| Client version | Supported Codex version policy | SDK/application version only if required by the chosen integration | No verified profile |
+| OS / architecture | Current Codex profile dimensions | Not assumed | No verified profile |
+| Runtime / terminal | Current Codex profile dimension | Not applicable by default | No verified profile |
+| Browser family/version | Not applicable | Not applicable by default | Do not expose until a real Web contract is established |
 
 The table describes candidate dimensions, not permission to fabricate values or headers.
 
@@ -294,9 +295,11 @@ Deliverables:
 - Map the current V5 settings path from frontend to persistence, runtime resolution, and outbound request.
 - Inventory the exact headers currently generated and sent for Codex.
 - Record reliable sources or reproducible fixtures for any proposed non-Codex client.
-- Decide whether an OpenAI Web / Browser adapter has enough evidence to implement.
+- The initial public-source review for ChatGPT Web is recorded in Section 2.1; it did not establish a supported Web identity contract for the Codex inference endpoint.
+- Complete the remaining frontend-to-persistence-to-runtime audit and verify the exact outbound header set with tests.
+- Keep ChatGPT Web disabled unless new authoritative evidence changes the current conclusion.
 
-Exit criteria: a reviewed client support matrix with evidence and explicit unknowns.
+Exit criteria: a reviewed client support matrix with evidence and explicit unknowns. The initial protocol review is complete; the full V5 settings-path audit remains a Phase 0 task.
 
 ### Phase 1 — Identity abstraction (Codex-only, no behavior change)
 

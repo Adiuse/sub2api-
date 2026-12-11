@@ -316,9 +316,12 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, auto); err != nil {
 		t.Fatalf("automatic profile should remain valid: %v", err)
 	}
-	legacy := map[string]any{registeredDeviceKey: map[string]any{
-		"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
-	}}
+	legacy := map[string]any{
+		registeredDeviceKey: map[string]any{
+			"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
+		},
+		manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+	}
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, legacy); err != nil {
 		t.Fatalf("legacy pinned profile should remain readable: %v", err)
 	}
@@ -396,5 +399,104 @@ func TestNewOpenAIGatewayServiceWiresSettingServiceCodexVersion(t *testing.T) {
 	}
 	if got := CodexCanonicalUserAgent(); !strings.Contains(got, "/0.200.1 ") {
 		t.Fatalf("gateway canonical User-Agent does not use SettingService version: %q", got)
+	}
+}
+
+
+func TestStoredCodexManualProfileIsAuthoritativeOverForceCodexCLI(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	const wantUA = "codex_cli_rs/0.200.1 (Mac OS X 14.0; arm64) iTerm"
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Mac OS X",
+				"osVersion":         "14.0",
+				"architecture":      "arm64",
+				"terminal":          "iTerm",
+			},
+		},
+		Credentials: map[string]any{
+			"access_token": "test-only",
+			"user_agent":   "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color",
+		},
+	}
+
+	ua, configured, err := account.configuredOpenAICodexIdentityUA()
+	if err != nil || !configured || ua != wantUA {
+		t.Fatalf("stored profile resolution = (%q, %v, %v), want (%q, true, nil)", ua, configured, err, wantUA)
+	}
+
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	gateway := &OpenAIGatewayService{cfg: cfg}
+	outboundUA, err := gateway.codexIdentityOverrideUA(account)
+	if err != nil || outboundUA != wantUA {
+		t.Fatalf("ForceCodexCLI replaced the explicit stored profile: (%q, %v)", outboundUA, err)
+	}
+
+	identity := resolveCodexOutboundIdentity(outboundUA, account.manualOpenAIClientVersion())
+	if identity.userAgent != wantUA || identity.originator != "codex_cli_rs" || identity.version != "0.200.1" {
+		t.Fatalf("outbound identity does not match stored profile: %+v", identity)
+	}
+}
+
+func TestInvalidStoredCodexManualProfileFailsClosed(t *testing.T) {
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Windows",
+				"osVersion":         "11",
+				"architecture":      "arm64",
+				"terminal":          "WindowsTerminal",
+			},
+		},
+		Credentials: map[string]any{"user_agent": "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"},
+	}
+	gateway := &OpenAIGatewayService{}
+
+	ua, configured, err := account.configuredOpenAICodexIdentityUA()
+	if err == nil || !configured || ua != "" {
+		t.Fatalf("invalid stored profile did not fail closed: (%q, %v, %v)", ua, configured, err)
+	}
+	if _, err := gateway.codexIdentityOverrideUA(account); err == nil {
+		t.Fatal("invalid stored profile silently fell back to the credential User-Agent")
+	}
+}
+
+func TestExplicitAutoCodexProfileUsesAutomaticIdentityPolicy(t *testing.T) {
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{"mode": "auto"},
+		},
+		Credentials: map[string]any{"user_agent": "credential-codex-ua"},
+	}
+	gateway := &OpenAIGatewayService{}
+	ua, err := gateway.codexIdentityOverrideUA(account)
+	if err != nil || ua != "credential-codex-ua" {
+		t.Fatalf("auto mode did not use the credential identity: (%q, %v)", ua, err)
+	}
+
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	gateway.cfg = cfg
+	ua, err = gateway.codexIdentityOverrideUA(account)
+	if err != nil || ua != "" {
+		t.Fatalf("ForceCodexCLI was not applied to explicit auto mode: (%q, %v)", ua, err)
 	}
 }

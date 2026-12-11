@@ -1,8 +1,8 @@
 # OpenAI Client Identity Manager — Design & Implementation Plan
 
-**Status:** Proposal / planning document  
+**Status:** Implementation in progress — Codex-only Phase 1 prerequisite  
 **Target baseline:** V5, commit `614afa334d07fe8ea42290cffaf16e3f7831e8c9`  
-**Implementation strategy:** Incremental, reviewable work across separate sessions and pull requests  
+**Implementation strategy:** Incremental, reviewable commits on this PR branch for the Codex-only implementation; future client adapters remain separately gated by protocol evidence  
 **Scope:** OpenAI client identity configuration and outbound request metadata
 
 ## 1. Purpose
@@ -218,7 +218,7 @@ Result: an unsupported or malformed profile can be accepted and persisted throug
 
 Evidence: [validator](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client.go#L58-L105), [validator calls in AccountService](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L228-L250) and [Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L338-L365), versus [admin Create](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L503-L568) and [admin Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L608-L780). The validator's current unit coverage is in [openai_manual_client_test.go](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client_test.go#L267-L340).
 
-**Required follow-up before Phase 1:** wire this validator into the AdminService create/update boundary used by account CRUD, Codex session import, and Codex PAT creation. Add endpoint/service integration tests proving unsupported tuples are rejected with HTTP 400, while auto and legacy pinned records remain compatible. Keep this as a small, separate fix rather than mixing it into the adapter refactor.
+**Implementation in this PR:** the validator is now wired into `adminServiceImpl.CreateAccount` and `UpdateAccount`, the shared boundary used by account CRUD, Codex session import, and Codex PAT creation. Update validates the effective account type, including a type change when `Extra` is omitted. New service tests cover rejected create/update payloads and ensure rejected changes are not persisted; handler-boundary tests cover forwarding the profile and propagating the HTTP 400 error. Existing validator tests continue to cover supported tuples, `auto`, legacy pinned metadata, and API-key non-applicability. This closes the persistence-boundary gap; it does not yet complete the Phase 1 adapter refactor or the runtime fail-closed requirement below.
 
 **Finding 2 — full Extra update semantics need to be respected. <medium priority>**
 
@@ -234,7 +234,7 @@ The frontend `openaiDeviceSettings.spec.ts` covers serialization, legacy behavio
 - The only selectable client type in the device component is `codex_cli_rs`; the backend catalogue contains five exact OS/architecture/terminal tuples. No Chrome/Firefox/Edge selector or browser UA mutation is justified.
 - Global version and User-Agent defaults are resolved centrally; per-account profiles can alter only an accepted Codex fingerprint while preserving a coherent `User-Agent` / `originator` / `version` tuple.
 - Normal HTTP, passthrough, and WebSocket Codex paths share the same final identity enforcement.
-- Phase 0 source audit is complete. The admin validation wiring issue above is the first required implementation fix. No runtime source files were changed as part of this audit.
+- Phase 0 source audit is complete. The AdminService validation wiring is the first implementation slice in this PR. No protocol identity format or outbound request behavior has been changed by that slice.
 
 ## 3. Product principles
 
@@ -246,6 +246,7 @@ The frontend `openaiDeviceSettings.spec.ts` covers serialization, legacy behavio
 6. **Backward compatibility.** Existing V5 settings and legacy stored values must remain readable and must not be silently reinterpreted as a different client type.
 7. **Minimal impact on transport.** Keep TLS behavior, OAuth/token handling, routing, and unrelated gateway behavior unchanged unless a separately reviewed requirement proves a change is necessary.
 8. **Observable, testable output.** The effective outbound headers should be testable without exposing credentials or logging sensitive request data.
+9. **Stored identity is authoritative.** An explicitly saved manual client profile is the source of truth for that account's outbound client identity. Its validated client type and profile fields must be reflected in the final outbound identity; a global default, credential User-Agent, or another adapter must not silently replace it. Invalid or unsupported saved manual profiles must fail closed rather than silently falling back. `auto` is the explicit opt-in to the configured automatic/global identity policy.
 
 ## 4. Target conceptual architecture
 
@@ -395,6 +396,7 @@ The current Codex form should remain familiar and functionally compatible during
 - Prefer an explicit client-type discriminator and versioned structured profile over a growing set of unrelated global fields.
 - Define defaults and migration behavior before adding persisted fields.
 - Existing V5 Codex settings must continue to resolve to the same effective identity.
+- An explicit manual per-account profile must take precedence over global force/default settings; automatic mode may use the configured global/credential identity policy.
 - Legacy values must remain readable according to the current compatibility policy; do not silently promote arbitrary legacy User-Agent strings into a verified adapter.
 - API validation must reject unknown client types and fields that do not belong to the selected adapter.
 - Ensure settings responses do not leak secrets.
@@ -453,7 +455,7 @@ Exit criteria: the V5 settings path and current support matrix are documented ag
 
 ### Phase 1 — Identity abstraction (Codex-only, no behavior change)
 
-**Prerequisite:** complete the separate admin API validation-wiring fix described in Section 2.2 and add endpoint-level regression tests. This should reject unsupported profile data at the same boundary used by the admin UI without changing valid outbound identities.
+**Prerequisite status:** AdminService validation wiring and its first regression tests are implemented on this PR branch (Section 2.2). Before considering this prerequisite complete, CI must pass. Phase 1 must also enforce the stored-identity-authoritative rule: invalid manual profiles fail closed, and a valid explicitly stored profile must not be silently replaced by a global/credential identity.
 
 Deliverables:
 
@@ -462,7 +464,7 @@ Deliverables:
 - Preserve valid API behavior, persisted settings, and generated outbound headers.
 - Add characterization tests proving byte-for-byte compatible Codex identity output.
 
-Exit criteria: all existing Codex tests pass, admin endpoints reject invalid new-style profiles, and no observable valid request-identity change occurs.
+Exit criteria: all existing Codex tests pass; admin endpoints reject invalid new-style profiles; a valid saved manual profile produces the matching final outbound identity on normal HTTP, passthrough, and WebSocket; invalid saved manual profiles fail closed; and automatic mode retains its explicitly documented behavior.
 
 ### Phase 2 — Generic settings contract and frontend structure
 

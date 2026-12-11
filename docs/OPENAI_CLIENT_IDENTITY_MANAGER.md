@@ -320,9 +320,9 @@ Deliverables:
 
 Exit criteria: frontend and backend agree on the structured profile contract; Codex remains unchanged.
 
-### Phase 3 — Web/browser adapter (conditional)
+### Phase 3 — ChatGPT Web/browser adapter (deferred; conditional)
 
-Deliverables, only if Phase 0 establishes a valid contract:
+**Current status: blocked by missing public/verified protocol contract.** Deliverables only if new evidence establishes a valid and supportable contract:
 
 - Implement a separate Web/browser identity adapter.
 - Add only evidence-backed browser and OS choices.

@@ -368,9 +368,12 @@ func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing
 }
 
 func TestNewOpenAIGatewayServiceWiresSettingServiceCodexVersion(t *testing.T) {
+	codexCanonicalUAMu.RLock()
+	previousResolver := codexCanonicalUAResolver
+	codexCanonicalUAMu.RUnlock()
 	previousEnforcement := codexIdentityEnforcement.Load()
 	t.Cleanup(func() {
-		SetCodexCanonicalUserAgentResolver(nil)
+		SetCodexCanonicalUserAgentResolver(previousResolver)
 		SetCodexIdentityEnforcementEnabled(previousEnforcement)
 	})
 	settingService := NewSettingService(&codexVersionSettingRepoStub{

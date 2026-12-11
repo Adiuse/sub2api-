@@ -312,10 +312,10 @@ func TestGetOpenAICodexClientVersionPriority(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repo := newCodexVersionSyncSettingRepoStub(map[string]string{
+			repo := &codexVersionSettingRepoStub{values: map[string]string{
 				SettingKeyOpenAICodexClientVersion:       tt.override,
 				SettingKeyOpenAICodexClientVersionSynced: tt.synced,
-			})
+			}}
 			svc := NewSettingService(repo, nil)
 
 			require.Equal(t, tt.want, svc.GetOpenAICodexClientVersion(context.Background()))

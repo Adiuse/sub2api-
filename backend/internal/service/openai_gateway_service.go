@@ -528,7 +528,8 @@ type OpenAIGatewayService struct {
 // UI displays the server-effective version.
 func configureCodexCanonicalUserAgentResolver(settingService *SettingService) {
 	if settingService == nil {
-		SetCodexCanonicalUserAgentResolver(nil)
+		// Preserve an explicitly installed process-level resolver when this
+		// gateway is constructed without a SettingService (tests/embedders).
 		return
 	}
 	SetCodexCanonicalUserAgentResolver(func() string {

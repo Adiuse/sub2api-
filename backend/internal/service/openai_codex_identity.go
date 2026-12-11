@@ -63,7 +63,7 @@ func SetCodexIdentityEnforcementEnabled(enabled bool) {
 }
 
 // codexCanonicalUserAgentResolver 返回当前生效的规范 Codex User-Agent（后台设置 / 自动同步版本号）。
-// 由 SettingService 在装配时注入；解析器内部自带 TTL 缓存，热路径不触库。
+// 由 OpenAIGatewayService 在装配时通过 SettingService 注入；解析器内部自带 TTL 缓存，热路径不触库。
 type codexCanonicalUserAgentResolver func() string
 
 var (

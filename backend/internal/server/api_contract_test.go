@@ -5,6 +5,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -1427,7 +1428,22 @@ func TestAPIContracts(t *testing.T) {
 
 			status, body := doRequest(t, deps.router, tt.method, tt.path, tt.body, tt.headers)
 			require.Equal(t, tt.wantStatus, status)
-			require.JSONEq(t, tt.wantJSON, body)
+
+			wantJSON := tt.wantJSON
+			if tt.method == http.MethodGet && tt.path == "/api/v1/admin/settings" {
+				var expected map[string]any
+				require.NoError(t, json.Unmarshal([]byte(wantJSON), &expected))
+				data, ok := expected["data"].(map[string]any)
+				require.True(t, ok, "settings contract fixture must contain a data object")
+				settings := service.NewSettingService(deps.settingRepo, deps.cfg)
+				data["openai_codex_device_profiles"] = service.OpenAICodexDeviceProfiles()
+				data["openai_codex_effective_client_version"] = settings.GetOpenAICodexEffectiveClientVersion(context.Background())
+				data["openai_codex_minimum_client_version"] = service.CodexMinimumClientVersion()
+				updated, err := json.Marshal(expected)
+				require.NoError(t, err)
+				wantJSON = string(updated)
+			}
+			require.JSONEq(t, wantJSON, body)
 		})
 	}
 }

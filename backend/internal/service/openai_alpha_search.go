@@ -307,6 +307,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	if identityErr != nil {
 		return nil, identityErr
 	}
+	if overrideUA != "" {
+		req.Header.Set("User-Agent", overrideUA)
+	}
 	enforceCodexIdentityHeadersWithUA(req.Header, overrideUA, account.manualOpenAIClientVersion())
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	return req, nil
@@ -449,6 +452,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 		overrideUA, identityErr := s.codexIdentityOverrideUA(account)
 		if identityErr != nil {
 			return nil, identityErr
+		}
+		if overrideUA != "" {
+			req.Header.Set("User-Agent", overrideUA)
 		}
 		enforceCodexIdentityHeadersWithUA(req.Header, overrideUA, account.manualOpenAIClientVersion())
 	}

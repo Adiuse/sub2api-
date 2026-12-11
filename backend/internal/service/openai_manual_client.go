@@ -143,8 +143,8 @@ func validateLegacyOpenAICodexUserAgent(raw any) (string, error) {
 	return ua, nil
 }
 
-// An administrator's explicit client configuration is a candidate for the
-// existing identity resolver, not a replacement for authentication or isolation.
+// An administrator-selected manual profile is authoritative for outbound
+// client identity; it never replaces the account's authentication or isolation.
 func (a *Account) manualOpenAIClientUA() string {
 	if a == nil || !a.IsOpenAIOAuth() {
 		return ""

@@ -3,6 +3,7 @@ package service
 import (
 	"strings"
 
+	apperrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
@@ -51,6 +52,37 @@ func isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, termin
 		}
 	}
 	return false
+}
+
+// validateOpenAICodexDeviceProfileForAccount rejects unsupported new-style
+// profiles at the account API boundary. Legacy pinned profiles remain readable.
+func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, extra map[string]any) error {
+	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || extra == nil {
+		return nil
+	}
+	profile, ok := extra[registeredDeviceKey].(map[string]any)
+	if !ok {
+		return nil
+	}
+	mode, _ := profile["mode"].(string)
+	versionMode, _ := profile["clientVersionMode"].(string)
+	if mode != "manual" || versionMode != "latest" {
+		return nil
+	}
+
+	client := registeredDeviceProfileString(profile, "client")
+	osName := registeredDeviceProfileString(profile, "os")
+	osVersion := registeredDeviceProfileString(profile, "osVersion")
+	architecture := registeredDeviceProfileString(profile, "architecture")
+	terminal := registeredDeviceProfileString(profile, "terminal")
+	if client != openai.CodexCLIOriginator ||
+		!isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, terminal) {
+		return apperrors.BadRequest(
+			"INVALID_OPENAI_DEVICE_PROFILE",
+			"Unsupported OpenAI Codex device profile. Select a supported client, operating system, architecture, and terminal combination.",
+		)
+	}
+	return nil
 }
 
 // An administrator's explicit client configuration is a candidate for the

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	apperrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 func TestManualOpenAIClientConfiguration(t *testing.T) {
@@ -263,3 +265,52 @@ func TestManualOpenAIClientProfileModePreventsStaleLegacyOverride(t *testing.T) 
 	}
 }
 
+
+
+func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
+	valid := map[string]any{
+		registeredDeviceKey: map[string]any{
+			"mode":              "manual",
+			"client":            "codex_cli_rs",
+			"clientVersionMode": "latest",
+			"os":                "Windows",
+			"osVersion":         "11",
+			"architecture":      "x86_64",
+			"terminal":          "WindowsTerminal",
+		},
+	}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, valid); err != nil {
+		t.Fatalf("supported Windows 11 profile was rejected: %v", err)
+	}
+
+	invalid := map[string]any{
+		registeredDeviceKey: map[string]any{
+			"mode":              "manual",
+			"client":            "codex_cli_rs",
+			"clientVersionMode": "latest",
+			"os":                "Windows",
+			"osVersion":         "11",
+			"architecture":      "arm64",
+			"terminal":          "WindowsTerminal",
+		},
+	}
+	err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, invalid)
+	if err == nil || apperrors.Code(err) != http.StatusBadRequest {
+		t.Fatalf("unsupported profile should be rejected as HTTP 400, got %v", err)
+	}
+
+	// Existing automatic and legacy-pinned metadata remains compatible.
+	auto := map[string]any{registeredDeviceKey: map[string]any{"mode": "auto"}}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, auto); err != nil {
+		t.Fatalf("automatic profile should remain valid: %v", err)
+	}
+	legacy := map[string]any{registeredDeviceKey: map[string]any{
+		"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
+	}}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, legacy); err != nil {
+		t.Fatalf("legacy pinned profile should remain readable: %v", err)
+	}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeAPIKey, invalid); err != nil {
+		t.Fatalf("device profile should not affect API-key accounts: %v", err)
+	}
+}

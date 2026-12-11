@@ -211,7 +211,6 @@ func TestOpenAICodexDeviceProfilesReturnsVerifiedTuplesAndDefensiveCopy(t *testi
 	}
 }
 
-
 func TestManualOpenAIClientPinnedBelowMinimumUsesCanonicalVersion(t *testing.T) {
 	SetCodexCanonicalUserAgentResolver(func() string {
 		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
@@ -264,8 +263,6 @@ func TestManualOpenAIClientProfileModePreventsStaleLegacyOverride(t *testing.T) 
 		}
 	}
 }
-
-
 
 func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 	valid := map[string]any{
@@ -341,7 +338,6 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 		t.Fatalf("malformed profile object should be rejected as HTTP 400, got %v", err)
 	}
 }
-
 
 func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing.T) {
 	SetCodexCanonicalUserAgentResolver(func() string {

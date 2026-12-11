@@ -35,6 +35,41 @@ func (a codexCLIIdentityAdapter) validateProfile(profile map[string]any) error {
 	return nil
 }
 
+func (a codexCLIIdentityAdapter) validatePinnedUserAgent(profile map[string]any, userAgent string) error {
+	client := registeredDeviceProfileString(profile, "client")
+	originator, _, ok := openai.PairCodexClientIdentity(userAgent)
+	if !ok {
+		return errors.New("legacy User-Agent is not a supported Codex identity")
+	}
+	if client != "" && (client != a.clientType() || originator != client) {
+		return errors.New("legacy User-Agent client does not match the saved profile")
+	}
+
+	osName := registeredDeviceProfileString(profile, "os")
+	osVersion := registeredDeviceProfileString(profile, "osVersion")
+	architecture := registeredDeviceProfileString(profile, "architecture")
+	terminal := registeredDeviceProfileString(profile, "terminal")
+	hasDeviceTuple := osName != "" || osVersion != "" || architecture != "" || terminal != ""
+	if !hasDeviceTuple {
+		return nil
+	}
+	if err := a.validateProfile(profile); err != nil {
+		return err
+	}
+	version := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(userAgent))
+	if version == "" {
+		return errors.New("legacy User-Agent has an invalid client version")
+	}
+	expected := a.clientType() + "/" + version + " (" + osName + " " + osVersion + "; " + architecture + ")"
+	if terminal != "" {
+		expected += " " + terminal
+	}
+	if userAgent != expected {
+		return errors.New("legacy User-Agent does not match the saved client/device profile")
+	}
+	return nil
+}
+
 func (a codexCLIIdentityAdapter) buildProfileUserAgent(profile map[string]any) (string, error) {
 	if err := a.validateProfile(profile); err != nil {
 		return "", err

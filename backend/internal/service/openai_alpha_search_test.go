@@ -843,7 +843,6 @@ func TestForwardAlphaSearchAPIKeyBadRequestUnrecognizedFailsOverWithoutAccountSt
 	require.False(t, c.Writer.Written())
 }
 
-
 func TestOpenAIAlphaSearchRequestsPreserveStoredCodexProfileWhenEnforcementDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previousEnforcement := codexIdentityEnforcement.Load()

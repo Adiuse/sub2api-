@@ -347,7 +347,6 @@ func TestCodexCanonicalUserAgentFallsBackWithoutResolver(t *testing.T) {
 	require.Equal(t, codexCLIVersion, CodexCanonicalClientVersion())
 }
 
-
 func TestEnforceCodexIdentityHeaders_EnforcementDisabledPairsVersionWithSelectedUA(t *testing.T) {
 	SetCodexIdentityEnforcementEnabled(false)
 	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(true) })

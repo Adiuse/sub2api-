@@ -4231,7 +4231,7 @@ func TestOpenAIWSHeadersUseStoredCodexProfileIdentity(t *testing.T) {
 	cfg.Gateway.ForceCodexCLI = true
 	account := storedCodexManualProfileTestAccount()
 	svc := &OpenAIGatewayService{
-		cfg: cfg,
+		cfg:        cfg,
 		accountRepo: &codexAccountIdentityRepoStub{account: account},
 	}
 

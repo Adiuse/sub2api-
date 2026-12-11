@@ -180,24 +180,112 @@ func TestManualOpenAIClientLatestWindows11ProfileUsesCanonicalVersion(t *testing
 	}
 }
 
-func TestOpenAICodexDeviceProfilesReturnsDefensiveCopyAndWindowsProfile(t *testing.T) {
+func TestOpenAICodexDeviceProfilesReturnsVerifiedTuplesAndDefensiveCopy(t *testing.T) {
 	profiles := OpenAICodexDeviceProfiles()
-	foundWindows := false
+	want := map[string]bool{
+		"Ubuntu|22.4.0|x86_64|xterm-256color": true,
+		"Windows|11|x86_64|WindowsTerminal":    true,
+		"Mac OS X|14.0|arm64|iTerm":            true,
+		"Ubuntu|22.4.0|x86_64|screen":          true,
+		"Linux|6.8|x86_64|":                    true,
+	}
+	if len(profiles) != len(want) {
+		t.Fatalf("supported device catalogue has %d entries, want %d", len(profiles), len(want))
+	}
 	for _, profile := range profiles {
-		if profile.OS == "Windows" && profile.OSVersion == "11" &&
-			profile.Architecture == "x86_64" && profile.Terminal == "WindowsTerminal" {
-			foundWindows = true
-			break
+		key := profile.OS + "|" + profile.OSVersion + "|" + profile.Architecture + "|" + profile.Terminal
+		if !want[key] {
+			t.Errorf("unexpected device profile without a matching project fixture: %q", key)
 		}
+		delete(want, key)
 	}
-	if !foundWindows {
-		t.Fatal("supported device catalogue is missing the repository's Windows 11 profile")
-	}
-	if len(profiles) == 0 {
-		t.Fatal("supported device catalogue is empty")
+	for missing := range want {
+		t.Errorf("missing verified project fixture profile: %q", missing)
 	}
 	profiles[0].OS = "mutated"
 	if OpenAICodexDeviceProfiles()[0].OS == "mutated" {
 		t.Fatal("device profile catalogue exposed its mutable backing slice")
+	}
+}
+
+
+func TestManualOpenAIClientPinnedBelowMinimumUsesCanonicalVersion(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	const oldUA = "codex_cli_rs/0.100.0 (Linux 6.8; x86_64)"
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "pinned",
+			},
+			manualOpenAIClientUAKey: oldUA,
+		},
+		Credentials: map[string]any{"user_agent": "original"},
+	}
+	if got := a.GetOpenAIUserAgent(); got != oldUA {
+		t.Fatalf("legacy profile should remain readable, got %q", got)
+	}
+	if got := a.manualOpenAIClientVersion(); got != "" {
+		t.Fatalf("below-minimum version must not be selected, got %q", got)
+	}
+	identity := resolveCodexOutboundIdentity(a.GetOpenAIUserAgent(), a.manualOpenAIClientVersion())
+	if identity.version != "0.200.1" || identity.userAgent != "codex_cli_rs/0.200.1 (Linux 6.8; x86_64)" {
+		t.Fatalf("below-minimum legacy version escaped the canonical resolver: %+v", identity)
+	}
+}
+
+func TestManualOpenAIClientProfileModePreventsStaleLegacyOverride(t *testing.T) {
+	for _, profile := range []map[string]any{
+		{"mode": "auto"},
+		{"mode": "invalid", "clientVersionMode": "latest"},
+		{"mode": "manual", "clientVersionMode": "invalid"},
+	} {
+		a := &Account{
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra: map[string]any{
+				registeredDeviceKey:     profile,
+				manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+			},
+			Credentials: map[string]any{"user_agent": "original"},
+		}
+		if got := a.GetOpenAIUserAgent(); got != "original" {
+			t.Fatalf("profile %v resurrected stale legacy override: %q", profile, got)
+		}
+	}
+}
+
+func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Mac OS X",
+				"osVersion":         "15.1.0",
+				"architecture":      "arm64",
+				"terminal":          "iTerm.app",
+			},
+			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+		},
+		Credentials: map[string]any{"user_agent": "original"},
+	}
+	if got := a.GetOpenAIUserAgent(); got != "original" {
+		t.Fatalf("unverified macOS profile used a stale override: %q", got)
 	}
 }

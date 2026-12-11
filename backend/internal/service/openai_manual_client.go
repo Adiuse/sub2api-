@@ -28,7 +28,6 @@ type OpenAICodexDeviceProfile struct {
 var supportedOpenAICodexDeviceProfiles = []OpenAICodexDeviceProfile{
 	{ID: "ubuntu-22-4-x86_64-xterm", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "xterm-256color"},
 	{ID: "windows-11-x86_64-windows-terminal", OS: "Windows", OSVersion: "11", Architecture: "x86_64", Terminal: "WindowsTerminal"},
-	{ID: "macos-15-1-arm64-iterm-app", OS: "Mac OS X", OSVersion: "15.1.0", Architecture: "arm64", Terminal: "iTerm.app"},
 	{ID: "macos-14-arm64-iterm", OS: "Mac OS X", OSVersion: "14.0", Architecture: "arm64", Terminal: "iTerm"},
 	{ID: "ubuntu-22-4-x86_64-screen", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "screen"},
 	{ID: "linux-6-8-x86_64-no-terminal", OS: "Linux", OSVersion: "6.8", Architecture: "x86_64", Terminal: ""},
@@ -93,9 +92,27 @@ func (a *Account) manualOpenAIClientUAFromProfile() (string, bool) {
 		return "", false
 	}
 	mode, _ := profile["mode"].(string)
+	switch mode {
+	case "auto":
+		// An explicit auto selection must disable any stale legacy override.
+		return "", true
+	case "manual":
+		// Continue below.
+	default:
+		// A present but malformed profile is authoritative; do not resurrect
+		// a legacy User-Agent from a separate field.
+		return "", true
+	}
+
 	versionMode, _ := profile["clientVersionMode"].(string)
-	if mode != "manual" || versionMode != "latest" {
+	switch versionMode {
+	case "latest":
+		// Resolve the current server version for each outbound request.
+	case "", "pinned":
+		// Old profiles stored the versioned User-Agent in the legacy key.
 		return "", false
+	default:
+		return "", true
 	}
 
 	// A latest-version profile is authoritative. If its exact tuple is not in

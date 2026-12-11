@@ -21,13 +21,13 @@
         <h4 class="text-sm font-semibold">Device Profile</h4>
         <label class="mt-2 block">
           <span class="input-label">Device name (local label)</span>
-          <input class="input" maxlength="100" :value="modelValue.name" data-testid="device-name" @input="change('name', $event)" />
+          <input class="input" maxlength="100" :value="modelValue.name" :disabled="settingsLoading || (settingsReady && !profileSupported)" data-testid="device-name" @input="change('name', $event)" />
         </label>
 
         <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="block">
             <span class="input-label">Operating system</span>
-            <select class="input" :value="osProfileValue" data-testid="device-os-profile" :disabled="settingsLoading || !deviceProfiles.length" @change="changeOSProfile">
+            <select class="input" :value="osProfileValue" data-testid="device-os-profile" :disabled="settingsLoading || !settingsReady" @change="changeOSProfile">
               <option v-for="profile in operatingSystemOptions" :key="profile.value" :value="profile.value">{{ profile.label }}</option>
               <option v-if="!knownOSProfile" :value="osProfileValue">Saved profile: {{ modelValue.os }} {{ modelValue.osVersion }}</option>
             </select>
@@ -35,7 +35,7 @@
 
           <label class="block">
             <span class="input-label">Architecture</span>
-            <select class="input" :value="modelValue.architecture" data-testid="device-architecture" :disabled="settingsLoading || !deviceProfiles.length" @change="changeArchitecture">
+            <select class="input" :value="modelValue.architecture" data-testid="device-architecture" :disabled="settingsLoading || !settingsReady" @change="changeArchitecture">
               <option v-for="architecture in architectureOptions" :key="architecture" :value="architecture">{{ architectureLabel(architecture) }}</option>
               <option v-if="modelValue.architecture && !architectureOptions.includes(modelValue.architecture)" :value="modelValue.architecture">Saved value: {{ modelValue.architecture }}</option>
             </select>
@@ -43,7 +43,7 @@
 
           <label class="block sm:col-span-2">
             <span class="input-label">Terminal / environment</span>
-            <select class="input" :value="modelValue.terminal" data-testid="device-terminal" :disabled="settingsLoading || !deviceProfiles.length" @change="changeTerminal">
+            <select class="input" :value="modelValue.terminal" data-testid="device-terminal" :disabled="settingsLoading || !settingsReady" @change="changeTerminal">
               <option v-for="terminal in terminalOptions" :key="terminal" :value="terminal">{{ terminalLabel(terminal) }}</option>
               <option v-if="!terminalOptions.includes(modelValue.terminal)" :value="modelValue.terminal">Saved value: {{ modelValue.terminal || 'No suffix' }}</option>
             </select>
@@ -58,7 +58,7 @@
         <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="block">
             <span class="input-label">Client type</span>
-            <select class="input" :value="modelValue.client" data-testid="device-client-type" @change="changeClient">
+            <select class="input" :value="modelValue.client" data-testid="device-client-type" :disabled="settingsLoading || (settingsReady && !profileSupported)" @change="changeClient">
               <option value="codex_cli_rs">Codex CLI</option>
               <option v-if="modelValue.client && modelValue.client !== 'codex_cli_rs'" :value="modelValue.client">Saved legacy client: {{ modelValue.client }}</option>
             </select>
@@ -66,7 +66,7 @@
 
           <label class="block">
             <span class="input-label">Client version</span>
-            <select class="input" :value="displayedVersionMode" data-testid="device-version-mode" @change="changeVersionMode">
+            <select class="input" :value="displayedVersionMode" data-testid="device-version-mode" :disabled="settingsLoading || (settingsReady && !profileSupported)" @change="changeVersionMode">
               <option value="latest">Server-selected supported version ({{ effectiveVersion || 'unavailable' }})</option>
               <option v-if="modelValue.clientVersion && legacyVersionSupported" value="pinned">Saved legacy version ({{ modelValue.clientVersion }})</option>
             </select>
@@ -106,7 +106,8 @@ const settingsLoading = ref(true)
 const settingsError = ref('')
 
 const settingsReady = computed(() =>
-  deviceProfiles.value.length > 0 && Boolean(effectiveVersion.value) && Boolean(minimumVersion.value)
+  deviceProfiles.value.length > 0 &&
+  versionAtLeast(effectiveVersion.value, minimumVersion.value)
 )
 
 const operatingSystemOptions = computed(() => {
@@ -201,8 +202,8 @@ onMounted(async () => {
       : []
     effectiveVersion.value = settings.openai_codex_effective_client_version || ''
     minimumVersion.value = settings.openai_codex_minimum_client_version || ''
-    if (!deviceProfiles.value.length || !effectiveVersion.value || !minimumVersion.value) {
-      settingsError.value = 'The backend did not return the supported Codex profile and version catalogue.'
+    if (!deviceProfiles.value.length || !versionAtLeast(effectiveVersion.value, minimumVersion.value)) {
+      settingsError.value = 'The backend did not return supported Codex profiles and a client version at or above the minimum.'
     }
   } catch {
     settingsError.value = 'Could not load the backend-supported Codex profile and version catalogue.'

@@ -82,9 +82,24 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	versionMode, _ := profile["clientVersionMode"].(string)
 	switch versionMode {
 	case "", "pinned":
-		// Legacy pinned profiles are only meaningful when their saved UA is valid.
-		if _, err := validateLegacyOpenAICodexUserAgent(extra[manualOpenAIClientUAKey]); err != nil {
+		// Legacy pinned profiles are only meaningful when their saved UA is valid
+		// and, when structured fields are present, matches the saved profile.
+		ua, err := validateLegacyOpenAICodexUserAgent(extra[manualOpenAIClientUAKey])
+		if err != nil {
 			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned OpenAI Codex profiles must include a valid saved User-Agent.")
+		}
+		client := registeredDeviceProfileString(profile, "client")
+		hasDeviceTuple := registeredDeviceProfileString(profile, "os") != "" ||
+			registeredDeviceProfileString(profile, "osVersion") != "" ||
+			registeredDeviceProfileString(profile, "architecture") != "" ||
+			registeredDeviceProfileString(profile, "terminal") != ""
+		if client != "" {
+			adapter, ok := openAIClientIdentityAdapterFor(client)
+			if !ok || adapter.validatePinnedUserAgent(profile, ua) != nil {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned User-Agent does not match a supported saved Codex profile.")
+			}
+		} else if hasDeviceTuple {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned device fields require an explicit supported client type.")
 		}
 		return nil
 	case "latest":

@@ -32,7 +32,7 @@ func TestAdminCreateAccountRejectsUnsupportedCodexDeviceProfile(t *testing.T) {
 		Platform:             PlatformOpenAI,
 		Type:                 AccountTypeOAuth,
 		Credentials:          map[string]any{"access_token": "test-token"},
-		Extra:                 unsupportedAdminCodexDeviceProfileExtra(),
+		Extra:                unsupportedAdminCodexDeviceProfileExtra(),
 		SkipDefaultGroupBind: true,
 	})
 

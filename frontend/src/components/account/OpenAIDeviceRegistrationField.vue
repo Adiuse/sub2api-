@@ -21,7 +21,7 @@
         <h4 class="text-sm font-semibold">Device Profile</h4>
         <label class="mt-2 block">
           <span class="input-label">Device name (local label)</span>
-          <input class="input" maxlength="100" :value="modelValue.name" :disabled="settingsLoading || (settingsReady && !profileSupported)" data-testid="device-name" @input="change('name', $event)" />
+          <input class="input" maxlength="100" :value="modelValue.name" :disabled="settingsLoading || !settingsReady || !profileSupported" data-testid="device-name" @input="change('name', $event)" />
         </label>
 
         <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -58,7 +58,7 @@
         <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label class="block">
             <span class="input-label">Client type</span>
-            <select class="input" :value="modelValue.client" data-testid="device-client-type" :disabled="settingsLoading || (settingsReady && !profileSupported)" @change="changeClient">
+            <select class="input" :value="modelValue.client" data-testid="device-client-type" :disabled="settingsLoading || !settingsReady || !profileSupported" @change="changeClient">
               <option value="codex_cli_rs">Codex CLI</option>
               <option v-if="modelValue.client && modelValue.client !== 'codex_cli_rs'" :value="modelValue.client">Saved legacy client: {{ modelValue.client }}</option>
             </select>
@@ -66,7 +66,7 @@
 
           <label class="block">
             <span class="input-label">Client version</span>
-            <select class="input" :value="displayedVersionMode" data-testid="device-version-mode" :disabled="settingsLoading || (settingsReady && !profileSupported)" @change="changeVersionMode">
+            <select class="input" :value="displayedVersionMode" data-testid="device-version-mode" :disabled="settingsLoading || !settingsReady || !profileSupported" @change="changeVersionMode">
               <option value="latest">Server-selected supported version ({{ effectiveVersion || 'unavailable' }})</option>
               <option v-if="modelValue.clientVersion && legacyVersionSupported" value="pinned">Saved legacy version ({{ modelValue.clientVersion }})</option>
             </select>

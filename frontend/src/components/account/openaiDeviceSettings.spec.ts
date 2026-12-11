@@ -186,7 +186,7 @@ describe('registration field', () => {
     expect((wrapper.get('[data-testid="device-name"]').element as HTMLInputElement).disabled).toBe(true)
     expect(wrapper.get('[data-testid="device-architecture"]').text()).toContain('x86_64')
     expect(wrapper.get('[data-testid="device-architecture"]').text()).toContain('Saved value: arm64')
-    await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
+    await wrapper.get('[data-testid="device-architecture"]').setValue('x86_64')
     const migrated = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as RegisteredDeviceSettings
     expect(migrated).toMatchObject({
       os: 'Windows',

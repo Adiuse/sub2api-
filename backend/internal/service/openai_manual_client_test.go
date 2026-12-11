@@ -72,3 +72,78 @@ func TestManualOpenAIClientOutboundIdentity(t *testing.T) {
 		t.Fatal("compatibility path without originator was altered")
 	}
 }
+
+
+func TestManualOpenAIClientLatestProfileUsesCanonicalVersion(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	profile := map[string]any{
+		"mode":              "manual",
+		"client":            "codex_cli_rs",
+		"clientVersionMode": "latest",
+		"os":                "Mac OS X",
+		"osVersion":         "14.0",
+		"architecture":      "arm64",
+		"terminal":          "iTerm",
+	}
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey:     profile,
+			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+			"openai_session_id":     "unchanged",
+		},
+		Credentials: map[string]any{"user_agent": "original", "access_token": "test-only"},
+	}
+
+	const wantUA = "codex_cli_rs/0.200.1 (Mac OS X 14.0; arm64) iTerm"
+	if got := a.GetOpenAIUserAgent(); got != wantUA {
+		t.Fatalf("server-managed User-Agent = %q, want %q", got, wantUA)
+	}
+	if got := a.manualOpenAIClientVersion(); got != "0.200.1" {
+		t.Fatalf("server-managed version = %q, want 0.200.1", got)
+	}
+	identity := resolveCodexOutboundIdentity(a.GetOpenAIUserAgent(), a.manualOpenAIClientVersion())
+	if identity.userAgent != wantUA || identity.version != "0.200.1" || identity.originator != "codex_cli_rs" {
+		t.Fatalf("outbound identity is not aligned: %+v", identity)
+	}
+	if a.GetOpenAISessionID() != "unchanged" || a.GetCredential("access_token") != "test-only" {
+		t.Fatal("device profile changed unrelated session or credential data")
+	}
+}
+
+func TestManualOpenAIClientLatestProfileRejectsUnknownValuesWithoutLegacyFallback(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	a := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Windows",
+				"osVersion":         "11",
+				"architecture":      "x86_64",
+				"terminal":          "Windows Terminal",
+			},
+			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+		},
+		Credentials: map[string]any{"user_agent": "original"},
+	}
+
+	if got := a.GetOpenAIUserAgent(); got != "original" {
+		t.Fatalf("unsupported latest profile used a stale override: %q", got)
+	}
+	if got := a.manualOpenAIClientVersion(); got != "" {
+		t.Fatalf("unsupported latest profile returned a version: %q", got)
+	}
+}

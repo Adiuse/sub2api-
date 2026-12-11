@@ -23,6 +23,8 @@ type OpenAICodexDeviceProfile struct {
 
 // Keep combinations, not independent value lists: independently valid values
 // can still form a device fingerprint that the project has never observed.
+// The tuples below are drawn from the repository's existing Codex identity,
+// request-normalization, version-sync, and manual-client test fixtures.
 var supportedOpenAICodexDeviceProfiles = []OpenAICodexDeviceProfile{
 	{ID: "ubuntu-22-4-x86_64-xterm", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "xterm-256color"},
 	{ID: "windows-11-x86_64-windows-terminal", OS: "Windows", OSVersion: "11", Architecture: "x86_64", Terminal: "WindowsTerminal"},

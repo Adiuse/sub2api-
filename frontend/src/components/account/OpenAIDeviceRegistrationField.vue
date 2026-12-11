@@ -204,7 +204,7 @@ onMounted(async () => {
 
 function emitUpdate(value: RegisteredDeviceSettings) {
   const next = { ...value }
-  if (next.clientVersionMode === 'pinned' && !versionAtLeast(next.clientVersion, minimumVersion.value)) {
+  if (minimumVersion.value && next.clientVersionMode === 'pinned' && !versionAtLeast(next.clientVersion, minimumVersion.value)) {
     next.clientVersionMode = 'latest'
     next.clientVersion = ''
   }

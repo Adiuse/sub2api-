@@ -104,6 +104,7 @@ export function readRegisteredDeviceSettings(extra?: Record<string, unknown> | n
 export function writeRegisteredDeviceSettings(extra: Record<string, unknown>, value: RegisteredDeviceSettings): void {
   const clean = readRegisteredDeviceSettings({ [REGISTERED_DEVICE_KEY]: value })
   validateProfileFields(clean)
+  if (clean.clientVersionMode === 'latest') clean.clientVersion = ''
   // Build and validate a legacy pinned UA before mutating either stored key.
   const manualUA = clean.mode === 'manual' && clean.clientVersionMode === 'pinned'
     ? buildRegisteredUserAgent(clean)

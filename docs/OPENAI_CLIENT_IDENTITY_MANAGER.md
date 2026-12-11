@@ -86,6 +86,156 @@ For the current V5 route, retain the verified Codex identity behavior. Keep the 
 If a future requirement specifically means the public OpenAI Platform API, implement and document that as a separate **OpenAI Platform API** adapter with its own API-key contract—not as "OpenAI Web". If it specifically means the ChatGPT Web application, first obtain an authoritative protocol contract or controlled, reproducible evidence for its actual inference path, identity fields, and authentication. Until then, its profile remains unsupported.
 
 
+## 2.2 V5 UI-to-backend audit (2026-12-11)
+
+**Audit baseline:** commit `614afa334d07fe8ea42290cffaf16e3f7831e8c9`. This is a source-code trace from the admin UI through HTTP handlers, services, persistence, runtime identity resolution, and the final HTTP/WebSocket request builders. It records current behavior; it does not change runtime code.
+
+### A. V5 has two distinct configuration scopes
+
+The existing implementation is not one global "device setting". It has two related but separate layers:
+
+1. **Global Codex defaults** in Admin → Settings. These determine the canonical Codex User-Agent fingerprint and effective client version used by the gateway.
+2. **Per-account device profile** in the OpenAI OAuth account form. This can override the OS / architecture / terminal fingerprint for one account while continuing to use the server's effective version.
+
+The public OpenAI Platform API account route is separate. The device-profile control is only rendered for `platform === "openai"` and `type === "oauth"`; it is not a browser profile and is not an API-key setting.
+
+### B. Global settings: UI → settings API → persistence → runtime
+
+**Read path**
+
+```text
+SettingsView.vue
+  -> adminAPI.settings.getSettings()
+  -> GET /admin/settings
+  -> SettingHandler.GetSettings
+  -> SettingService.GetAllSettings + Codex profile/version resolver
+```
+
+- The settings page reads and displays `openai_codex_user_agent`, `openai_codex_client_version`, the read-only synced version, and the auto-sync toggle.
+- The same response also returns `openai_codex_device_profiles`, `openai_codex_effective_client_version`, and `openai_codex_minimum_client_version`. These three fields are server-generated read data, not user-authored profile definitions.
+- Route, API client, UI, and response mapping: [admin routes](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/server/routes/admin.go#L578-L579), [frontend settings API](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/api/admin/settings.ts#L1113-L1134), [SettingsView Codex controls](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/views/admin/SettingsView.vue#L5700-L5825), [GetSettings DTO construction](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/setting_handler.go#L128-L151).
+
+**Save path**
+
+```text
+SettingsView.vue save payload
+  -> adminAPI.settings.updateSettings()
+  -> PUT /admin/settings
+  -> SettingHandler.UpdateSettings
+  -> UpdateSettingsWithAuthSourceDefaultsOmitting
+  -> SettingService.SetMultiple
+  -> settings repository
+```
+
+The settings page submits only the editable Codex fields: `openai_codex_user_agent`, `openai_codex_client_version`, and `openai_codex_version_auto_sync_enabled`. It does not submit the synced version or the backend profile catalogue. The handler preserves omitted fields, trims the User-Agent and applies a 512-character maximum, validates the manual version format, and carries the synced version forward unchanged. The service persists the three editable values and invalidates the relevant runtime caches. See [request handling and validation](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/setting_handler_update.go#L493-L535), [Codex validation](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/setting_handler_update.go#L1438-L1455), [settings mapping](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/setting_handler_update.go#L1774-L1793), and [persistence/cache refresh](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/setting_update.go#L35-L51).
+
+**Effective version policy**
+
+The runtime resolver uses this order:
+
+1. Admin's explicit `openai_codex_client_version`.
+2. `openai_codex_client_version_synced`, maintained by the background sync service.
+3. The compiled-in Codex CLI fallback version.
+
+The sync service is started by the service provider, checks the official `openai/codex` release stream, filters stable `rust-v*` client tags, and runs on a six-hour interval when auto-sync is enabled. The manual version always takes precedence over the synced value. Turning auto-sync off stops future refreshes; it does **not** delete the last synced value, which remains the fallback if the manual version is blank. The synced setting is deliberately not overwritten by the Admin settings save. See [version selection/cache](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/setting_gateway_runtime.go#L290-L405), [sync service](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_codex_version_sync_service.go#L10-L160), and [service startup](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/wire.go#L415-L424).
+
+The global User-Agent setting contributes a candidate Codex identity/fingerprint, not an immutable literal header. The canonical resolver checks it with the Codex identity parser, replaces its version segment with the effective server version, and falls back to the built-in Codex CLI identity if the configured value is not a recognized Codex identity. The upstream minimum at this V5 baseline is `0.144.0`; the effective-version response includes the same floor used by outbound validation. [Canonical resolver and minimum](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/setting_gateway_runtime.go#L502-L527), [minimum-version constant](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_codex_identity.go#L14-L20).
+
+### C. Per-account profile: UI → account API → account Extra
+
+**Eligibility and UI**
+
+- `supportsOpenAITLS` is exactly `platform === "openai" && type === "oauth"`. The device-profile control is hidden for API-key and setup-token accounts; Edit also hides it for Spark shadow accounts.
+- Create and Edit render `OpenAIDeviceRegistrationField`. The component loads the backend profile catalogue, effective version, and minimum version using `GET /admin/settings`. It derives the OS, architecture, and terminal selectors from the returned tuples and shows a read-only User-Agent preview.
+- The component explicitly says that it does not detect or change the physical device running the admin panel. The profile is an administrator-selected, self-reported request identity, not browser/device detection.
+- See [eligibility helper](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/openaiAdvancedSettings.ts#L1-L20), [profile component](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/OpenAIDeviceRegistrationField.vue#L1-L220), [Create form](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/CreateAccountModal.vue#L3387-L3403), and [Edit form](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/EditAccountModal.vue#L1960-L1978).
+
+**Serialization and save semantics**
+
+The frontend helper stores the profile under `extra.local_registered_device_v1`. The legacy versioned User-Agent is stored separately under `extra.openai_manual_client_ua` only for pinned/legacy compatibility. `extra.openai_device_id` is a separate installation identifier; TLS fingerprint settings, credentials, and session IDs are also separate.
+
+- `auto`: stores an explicit auto mode and clears the legacy manual-UA key. Runtime then uses the existing credential identity/global canonical fallback.
+- `manual + latest`: stores structured profile fields and no versioned manual UA. The backend resolves the current effective version at request time, avoiding a stale persisted version.
+- `manual + pinned`: retained for legacy compatibility; the helper builds the old versioned UA key. The current selector exposes a saved pinned version only when it is already present and still meets the minimum; it does not provide a general free-form version editor.
+- Device name is a local label; it is not included in the outbound User-Agent.
+
+Create has a separate apply checkbox; unchecked means imported account metadata is preserved. The Codex Session and Codex PAT import helpers call `buildOpenAICodexImportExtra()`, which reuses `buildOpenAIExtra()`, so an explicitly applied profile is included in those import payloads too. Edit loads the saved profile from `account.extra` and only writes it when the field has been changed. See [serialization helpers](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/openaiDeviceSettings.ts#L1-L150), [Create payload builder/import paths](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/CreateAccountModal.vue#L6065-L6177), and [Edit load/save](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/components/account/EditAccountModal.vue#L4965-L4990).
+
+**Account API and persistence**
+
+```text
+Create:
+  POST /admin/accounts
+  or POST /admin/accounts/import/codex-session
+  or POST /admin/openai/create-from-codex-pat
+
+Edit:
+  PUT /admin/accounts/:id
+
+All paths pass Extra to adminServiceImpl.CreateAccount / UpdateAccount
+  -> accountRepo.Create / Update
+  -> account Extra JSONB
+```
+
+The regular Create/Edit calls are made by `adminAPI.accounts.create/update`; Codex session and PAT import use their dedicated endpoints. The handlers pass the submitted `Extra` map into `adminService`. Admin account creation persists the resulting `Extra`; Edit normalizes the supplied map and replaces `account.Extra` after restoring a defined set of server-managed keys. A separate `UpdateAccountExtra` method performs key-level JSONB merging, but the account Edit modal uses the general account update request. See [frontend account API](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/frontend/src/api/admin/accounts.ts#L175-L245), [account routes](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/server/routes/admin.go#L366-L386), [Create/Update handlers](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/account_handler.go#L1020-L1080), [session import handler](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/account_codex_import.go#L118-L157), [PAT import handler](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/handler/admin/openai_oauth_handler.go#L379-L467), and [AdminService persistence/update semantics](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L503-L568).
+
+### D. Runtime resolution and final outbound headers
+
+The account getter selects a valid manual profile User-Agent first and otherwise falls back to the account credential's existing `user_agent`. New-style `latest` profiles are rebuilt by the backend on each request. The backend requires `client === "codex_cli_rs"` and an exact tuple from its own five-entry catalogue:
+
+| OS | Version | Architecture | Terminal |
+|---|---|---|---|
+| Ubuntu | 22.4.0 | x86_64 | xterm-256color |
+| Windows | 11 | x86_64 | WindowsTerminal |
+| Mac OS X | 14.0 | arm64 | iTerm |
+| Ubuntu | 22.4.0 | x86_64 | screen |
+| Linux | 6.8 | x86_64 | *(none)* |
+
+For a latest profile, the backend obtains the current canonical version and constructs the UA itself. A present but unsupported/malformed new-style profile is not converted into an arbitrary UA; it is ignored by the runtime profile builder and falls back to the existing credential/global identity. Legacy pinned profiles use the separate legacy UA key and are still parsed/checked before use. [Catalogue, validation, and runtime builder](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client.go#L1-L210), [account User-Agent getter](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account.go#L1990-L2000).
+
+The final Codex identity is resolved as a coherent tuple: `User-Agent`, `originator`, and `version`. The account override contributes only a recognized Codex client/OS/architecture/terminal fingerprint; the version is rebuilt from the effective server version. An account-pinned version is accepted only when it matches the version in the candidate UA and meets the upstream minimum. If `ForceCodexCLI` is enabled, the per-account override is ignored.
+
+The same final identity enforcement is present in:
+- Normal HTTP forwarding: [target selection and final headers](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_gateway_forward.go#L1473-L1508) and [identity enforcement](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_gateway_forward.go#L1590-L1662).
+- HTTP passthrough: [final identity enforcement](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_gateway_passthrough.go#L650-L698).
+- WebSocket handshakes: [shared WebSocket header builder](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_ws_forwarder_payload.go#L78-L181).
+
+OAuth accounts use `https://chatgpt.com/backend-api/codex/responses`; API-key accounts use `https://api.openai.com/v1/responses` or their configured compatible base URL. The Codex identity enforcement applies to the ChatGPT/Codex protocol path when `originator` is present. Compatibility-message bridge paths deliberately remove `originator` and are not rewritten as Codex identity traffic. [Gateway URLs](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_gateway_service.go#L29-L44), [identity resolver](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_codex_identity.go#L136-L250).
+
+### E. Audit findings and follow-up
+
+**Finding 1 — Admin API profile validation is not wired into the paths used by the UI. <high priority>**
+
+The backend helper `validateOpenAICodexDeviceProfileForAccount` exists and has unit tests for valid tuples, unsupported tuples, malformed modes, auto mode, legacy pinned mode, and API-key non-applicability. It is also called by `AccountService.Create/Update`.
+
+However, the actual admin UI routes use `adminServiceImpl`, not `AccountService`:
+- `AccountHandler.Create/Update` pass the Extra map to `adminService.CreateAccount/UpdateAccount` without calling the device-profile validator.
+- The Codex session import handler also passes the merged Extra map to `adminService.CreateAccount/UpdateAccount` without calling it.
+- The Codex PAT creation handler passes Extra to `adminService.CreateAccount` without calling it.
+- `adminServiceImpl.CreateAccount/UpdateAccount` do not invoke the validator.
+
+Result: an unsupported or malformed profile can be accepted and persisted through the admin APIs. The runtime profile builder still checks the exact catalogue before generating a UA, so this does not mean an arbitrary UA is emitted; instead the invalid profile is silently ignored and the account falls back to its credential/global identity. The UI can therefore save a value that the runtime will not apply.
+
+Evidence: [validator](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client.go#L58-L105), [validator calls in AccountService](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L228-L250) and [Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L338-L365), versus [admin Create](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L503-L568) and [admin Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L608-L780). The validator's current unit coverage is in [openai_manual_client_test.go](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client_test.go#L267-L340).
+
+**Required follow-up before Phase 1:** wire this validator into the AdminService create/update boundary used by account CRUD, Codex session import, and Codex PAT creation. Add endpoint/service integration tests proving unsupported tuples are rejected with HTTP 400, while auto and legacy pinned records remain compatible. Keep this as a small, separate fix rather than mixing it into the adapter refactor.
+
+**Finding 2 — full Extra update semantics need to be respected. <medium priority>**
+
+The Edit modal copies the account's existing `extra` snapshot, changes the device keys, and submits the full map. AdminService normalizes and replaces the account Extra map while restoring a defined set of server-managed fields. A separate key-level merge method exists for runtime-only updates. Future identity settings should avoid accidentally overwriting unrelated runtime metadata if the edit flow is changed or made asynchronous.
+
+**Finding 3 — test coverage is strongest at helper/component level, not end-to-end UI/API wiring. <medium priority>**
+
+The frontend `openaiDeviceSettings.spec.ts` covers serialization, legacy behavior, supported catalogue selectors, and preview. Backend tests cover the profile validator and outbound identity resolver. In the reviewed Create/Edit modal test files, I did not find assertions that a selected profile is carried through each create/edit/import API request and then rejected/accepted by the actual admin endpoint. Add those tests alongside Finding 1.
+
+### F. Audit conclusion
+
+- The current V5 implementation already has a server-owned Codex identity pipeline and a per-account Codex CLI fingerprint override; it does **not** have a general OpenAI Web/browser identity adapter.
+- The only selectable client type in the device component is `codex_cli_rs`; the backend catalogue contains five exact OS/architecture/terminal tuples. No Chrome/Firefox/Edge selector or browser UA mutation is justified.
+- Global version and User-Agent defaults are resolved centrally; per-account profiles can alter only an accepted Codex fingerprint while preserving a coherent `User-Agent` / `originator` / `version` tuple.
+- Normal HTTP, passthrough, and WebSocket Codex paths share the same final identity enforcement.
+- Phase 0 source audit is complete. The admin validation wiring issue above is the first required implementation fix. No runtime source files were changed as part of this audit.
+
 ## 3. Product principles
 
 1. **Client types are distinct.** Codex CLI/Desktop, the OpenAI Platform API, and the ChatGPT Web application are different request surfaces and must not be represented by one interchangeable profile.
@@ -288,29 +438,31 @@ A UI preview alone is not sufficient evidence that the final outbound request us
 
 Each phase should be independently reviewable. Do not combine all phases into one large implementation PR.
 
-### Phase 0 — Protocol and code-path research
+### Phase 0 — Protocol and code-path research (completed)
 
-Deliverables:
+Deliverables completed:
 
-- Map the current V5 settings path from frontend to persistence, runtime resolution, and outbound request.
-- Inventory the exact headers currently generated and sent for Codex.
-- Record reliable sources or reproducible fixtures for any proposed non-Codex client.
-- The initial public-source review for ChatGPT Web is recorded in Section 2.1; it did not establish a supported Web identity contract for the Codex inference endpoint.
-- Complete the remaining frontend-to-persistence-to-runtime audit and verify the exact outbound header set with tests.
-- Keep ChatGPT Web disabled unless new authoritative evidence changes the current conclusion.
+- Reviewed the official/public protocol evidence for Codex and the proposed ChatGPT Web adapter (Section 2.1).
+- Traced global Admin settings from UI/API through handler, service persistence, caches, and the version-sync service.
+- Traced per-account profile settings from Create/Edit/import UI through admin routes and Extra persistence.
+- Traced runtime profile resolution and the final identity headers for normal HTTP, passthrough, and WebSocket requests.
+- Recorded the admin API validation wiring gap and the required follow-up in Section 2.2.
+- Kept ChatGPT Web disabled because no reliable browser identity contract was established.
 
-Exit criteria: a reviewed client support matrix with evidence and explicit unknowns. The initial protocol review is complete; the full V5 settings-path audit remains a Phase 0 task.
+Exit criteria: the V5 settings path and current support matrix are documented against the pinned V5 commit. Phase 0 is complete; the validation wiring fix is a prerequisite before starting the adapter refactor.
 
 ### Phase 1 — Identity abstraction (Codex-only, no behavior change)
+
+**Prerequisite:** complete the separate admin API validation-wiring fix described in Section 2.2 and add endpoint-level regression tests. This should reject unsupported profile data at the same boundary used by the admin UI without changing valid outbound identities.
 
 Deliverables:
 
 - Introduce the client-type/adapter boundary.
 - Move current Codex profile validation and identity generation behind the Codex adapter.
-- Preserve API behavior, persisted settings, and generated outbound headers.
+- Preserve valid API behavior, persisted settings, and generated outbound headers.
 - Add characterization tests proving byte-for-byte compatible Codex identity output.
 
-Exit criteria: all existing Codex tests pass and no observable request-identity change occurs.
+Exit criteria: all existing Codex tests pass, admin endpoints reject invalid new-style profiles, and no observable valid request-identity change occurs.
 
 ### Phase 2 — Generic settings contract and frontend structure
 

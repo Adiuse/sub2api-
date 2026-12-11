@@ -145,9 +145,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	}
 
 	payload := dto.SystemSettings{
-		OpenAICodexEffectiveClientVersion: h.settingService.GetOpenAICodexEffectiveClientVersion(c.Request.Context()),
-		OpenAICodexMinimumClientVersion:   service.CodexMinimumClientVersion(),
-		OpenAICodexDeviceProfiles:         codexProfileDTOs,
+		OpenAICodexEffectiveClientVersion:                      h.settingService.GetOpenAICodexEffectiveClientVersion(c.Request.Context()),
+		OpenAICodexMinimumClientVersion:                        service.CodexMinimumClientVersion(),
+		OpenAICodexDeviceProfiles:                              codexProfileDTOs,
 		RegistrationEnabled:                                    settings.RegistrationEnabled,
 		EmailVerifyEnabled:                                     settings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:                       settings.RegistrationEmailSuffixWhitelist,
@@ -393,29 +393,29 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentAlipayForceQRCode:                               paymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   paymentCfg.AlipayMobilePrecreateDeepLink,
 
-		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   settings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         settings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        settings.ChannelMonitorHideUserRanking,
+		ChannelMonitorEnabled:                                  settings.ChannelMonitorEnabled,
+		ChannelMonitorMode:                                     settings.ChannelMonitorMode,
+		ChannelMonitorDefaultIntervalSeconds:                   settings.ChannelMonitorDefaultIntervalSeconds,
+		ChannelMonitorHideThroughput:                           settings.ChannelMonitorHideThroughput,
+		ChannelMonitorShowQuota:                                settings.ChannelMonitorShowQuota,
+		ChannelMonitorHideUserRanking:                          settings.ChannelMonitorHideUserRanking,
 
-		GrokDefaultTextModel:           settings.GrokDefaultTextModel,
-		GrokCrossClientModelMapEnabled: settings.GrokCrossClientModelMapEnabled,
-		GrokDefaultBaseURLMode:         settings.GrokDefaultBaseURLMode,
+		GrokDefaultTextModel:                                   settings.GrokDefaultTextModel,
+		GrokCrossClientModelMapEnabled:                         settings.GrokCrossClientModelMapEnabled,
+		GrokDefaultBaseURLMode:                                 settings.GrokDefaultBaseURLMode,
 
-		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,
-		SubscriptionEnabled:      settings.SubscriptionEnabled,
+		AvailableChannelsEnabled:                               settings.AvailableChannelsEnabled,
+		SubscriptionEnabled:                                    settings.SubscriptionEnabled,
 
-		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
-		ModelPlazaRequireAuth:   settings.ModelPlazaRequireAuth,
-		PluginManagementEnabled: settings.PluginManagementEnabled,
-		ModelPlazaDescription:   settings.ModelPlazaDescription,
+		ModelPlazaEnabled:                                      settings.ModelPlazaEnabled,
+		ModelPlazaRequireAuth:                                  settings.ModelPlazaRequireAuth,
+		PluginManagementEnabled:                                settings.PluginManagementEnabled,
+		ModelPlazaDescription:                                  settings.ModelPlazaDescription,
 
-		AffiliateEnabled: settings.AffiliateEnabled,
+		AffiliateEnabled:                                       settings.AffiliateEnabled,
 
-		AccountSchedulingThresholds: settings.AccountSchedulingThresholds,
-		AllowUserViewErrorRequests:  settings.AllowUserViewErrorRequests,
+		AccountSchedulingThresholds:                            settings.AccountSchedulingThresholds,
+		AllowUserViewErrorRequests:                             settings.AllowUserViewErrorRequests,
 	}
 
 	// OpenAI fast policy (stored under a dedicated setting key)

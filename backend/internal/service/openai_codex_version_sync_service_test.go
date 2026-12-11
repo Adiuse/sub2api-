@@ -541,7 +541,6 @@ func TestGetOpenAICodexCanonicalUserAgentOutboundIdentity(t *testing.T) {
 	}
 }
 
-
 func TestGetOpenAICodexEffectiveClientVersionUsesOutboundFloor(t *testing.T) {
 	tests := []struct {
 		name     string

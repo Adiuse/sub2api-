@@ -248,6 +248,9 @@ func (a *Account) configuredOpenAICodexIdentityUA() (string, bool, error) {
 		return ua, true, nil
 	}
 	if raw, exists := a.Extra[manualOpenAIClientUAKey]; exists {
+		if value, ok := raw.(string); ok && strings.TrimSpace(value) == "" {
+			return "", false, nil
+		}
 		ua, err := validateLegacyOpenAICodexUserAgent(raw)
 		if err != nil {
 			return "", true, apperrors.New(http.StatusInternalServerError, "INVALID_STORED_OPENAI_DEVICE_PROFILE", "The stored OpenAI Codex User-Agent is invalid. Update the account profile before retrying.")

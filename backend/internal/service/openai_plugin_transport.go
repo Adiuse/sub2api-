@@ -1,9 +1,17 @@
 package service
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+)
 
 func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
+}
+
+func (s *OpenAIGatewayService) SetTLSFingerprintProfileService(svc *TLSFingerprintProfileService) {
+	s.tlsFPProfileService = svc
 }
 
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
@@ -20,7 +28,15 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
-	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	var explicitProfile *tlsfingerprint.Profile
+	if s.tlsFPProfileService != nil {
+		explicitProfile = s.tlsFPProfileService.ResolveTLSProfile(account)
+	}
+	profile := resolveOpenAICodexTLSProfile(explicitProfile, account)
+	if profile == nil {
+		return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	}
+	return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
 }
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。

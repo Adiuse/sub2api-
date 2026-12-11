@@ -36,6 +36,7 @@
         </span>
       </div>
 
+      <OpenAICacheDiagnostics v-if="show && account && account.platform === 'openai'" :key="account.id" :account-id="account.id" />
       <!-- Loading State -->
       <div v-if="loading" class="flex items-center justify-center py-12">
         <LoadingSpinner />
@@ -484,6 +485,7 @@
 </template>
 
 <script setup lang="ts">
+import OpenAICacheDiagnostics from './OpenAICacheDiagnostics.vue'
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {

@@ -1,0 +1,74 @@
+//go:build unit
+
+package service
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestManualOpenAIClientConfiguration(t *testing.T) {
+	ua := "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)"
+	a := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Extra:       map[string]any{"openai_manual_client_ua": ua, "openai_session_id": "unchanged"},
+		Credentials: map[string]any{"user_agent": "original", "access_token": "test-only"}}
+	if got := a.GetOpenAIUserAgent(); got != ua {
+		t.Fatalf("manual UA not selected: %q", got)
+	}
+	if got := a.manualOpenAIClientVersion(); got != "0.144.0" {
+		t.Fatalf("manual version = %q", got)
+	}
+	for _, bad := range []string{"", "bad\r\nheader", "unrecognized/0.144.0 (Linux 6.8; x86_64)"} {
+		a.Extra["openai_manual_client_ua"] = bad
+		if got := a.GetOpenAIUserAgent(); got != "original" {
+			t.Fatalf("fallback not preserved for %q: %q", bad, got)
+		}
+		if a.manualOpenAIClientVersion() != "" {
+			t.Fatal("invalid UA gave a manual version")
+		}
+	}
+	if a.GetOpenAISessionID() != "unchanged" || a.GetCredential("access_token") != "test-only" {
+		t.Fatal("unrelated account data changed")
+	}
+	a.Extra["openai_manual_client_ua"] = ua
+	a.Type = AccountTypeAPIKey
+	if a.GetOpenAIUserAgent() != "original" || a.manualOpenAIClientVersion() != "" {
+		t.Fatal("non-OAuth account changed")
+	}
+}
+
+func TestManualOpenAIClientOutboundIdentity(t *testing.T) {
+	canonical := resolveCodexOutboundIdentity("")
+	version := "0.144.0"
+	if canonical.version == version {
+		version = "0.144.1"
+	}
+	ua := "codex_cli_rs/" + version + " (Linux 6.8; x86_64)"
+	identity := resolveCodexOutboundIdentity(ua, version)
+	if identity.version != version || !strings.Contains(identity.userAgent, "(Linux 6.8; x86_64)") || identity.originator == "" {
+		t.Fatalf("unexpected identity: %+v", identity)
+	}
+	if got := resolveCodexOutboundIdentity("", version); got != canonical {
+		t.Fatal("empty override changed canonical identity")
+	}
+	if got := resolveCodexOutboundIdentity(ua, "0.145.0"); got != resolveCodexOutboundIdentity(ua) {
+		t.Fatal("mismatched override changed identity")
+	}
+	if got := resolveCodexOutboundIdentity(ua, "0.1.0"); got != resolveCodexOutboundIdentity(ua) {
+		t.Fatal("incompatible version changed identity")
+	}
+	h := make(http.Header)
+	h.Set("originator", "test")
+	if codexIdentityEnforcement.Load() {
+		enforceCodexIdentityHeadersWithUA(h, ua, version)
+		if h.Get("User-Agent") != identity.userAgent || h.Get("Version") != identity.version || h.Get("Originator") != identity.originator {
+			t.Fatal("outbound headers inconsistent")
+		}
+	}
+	empty := make(http.Header)
+	enforceCodexIdentityHeadersWithUA(empty, ua, version)
+	if len(empty) != 0 {
+		t.Fatal("compatibility path without originator was altered")
+	}
+}

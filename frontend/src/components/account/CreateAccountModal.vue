@@ -3382,6 +3382,26 @@
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
+      <OpenAIAdvancedConnectionField
+        v-if="supportsOpenAITLS(form.platform, form.type)"
+        v-model="openaiTLSSettings"
+        :profiles="tlsFingerprintProfiles"
+        @update:model-value="openaiTLSTouched = true"
+      />
+      <label v-if="supportsOpenAITLS(form.platform, form.type)" class="flex items-center gap-2 text-sm">
+        <input v-model="openaiTLSTouched" type="checkbox" data-testid="openai-tls-apply" />
+        Send these TLS settings on creation/import (otherwise existing imported accounts retain their settings).
+      </label>
+
+      <OpenAIDeviceRegistrationField
+        v-if="supportsOpenAITLS(form.platform, form.type)"
+        v-model="openaiRegisteredDevice"
+      />
+      <label v-if="supportsOpenAITLS(form.platform, form.type)" class="flex items-center gap-2 text-sm">
+        <input v-model="openaiRegisteredDeviceApply" type="checkbox" data-testid="openai-device-apply" />
+        Apply device/client configuration on creation/import (all accounts in this operation). Leave unchecked to preserve existing imported settings.
+      </label>
+
       <UpstreamRequestIdHeaderField
         v-model="upstreamRequestIdHeader"
         :platform="form.platform"
@@ -4304,6 +4324,10 @@
 </template>
 
 <script setup lang="ts">
+import OpenAIAdvancedConnectionField from './OpenAIAdvancedConnectionField.vue'
+import OpenAIDeviceRegistrationField from './OpenAIDeviceRegistrationField.vue'
+import { defaultRegisteredDeviceSettings, applyCreateRegisteredDeviceSettings } from './openaiDeviceSettings'
+import { defaultOpenAITLSSettings, supportsOpenAITLS, applyCreateOpenAITLSSettings } from './openaiAdvancedSettings'
 import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -5166,6 +5190,10 @@ const umqModeOptions = computed(() => [
   { value: 'throttle', label: t('admin.accounts.quotaControl.rpmLimit.umqModeThrottle') },
   { value: 'serialize', label: t('admin.accounts.quotaControl.rpmLimit.umqModeSerialize') },
 ])
+const openaiTLSSettings = ref(defaultOpenAITLSSettings())
+const openaiTLSTouched = ref(false)
+const openaiRegisteredDevice = ref(defaultRegisteredDeviceSettings())
+const openaiRegisteredDeviceApply = ref(false)
 const tlsFingerprintEnabled = ref(false)
 const tlsFingerprintProfileId = ref<number | null>(null)
 const tlsFingerprintProfiles = ref<{ id: number; name: string }[]>([])
@@ -5406,6 +5434,14 @@ watch(
   { immediate: true }
 )
 
+watch([() => form.platform, () => form.type], ([platform, type]) => {
+  if (!supportsOpenAITLS(platform, type)) {
+    openaiTLSSettings.value = defaultOpenAITLSSettings()
+    openaiTLSTouched.value = false
+    openaiRegisteredDevice.value = defaultRegisteredDeviceSettings()
+    openaiRegisteredDeviceApply.value = false
+  }
+})
 // Reset platform-specific settings when platform changes
 watch(
   () => form.platform,
@@ -5893,6 +5929,10 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 
 // Methods
 const resetForm = () => {
+  openaiTLSSettings.value = defaultOpenAITLSSettings()
+  openaiTLSTouched.value = false
+  openaiRegisteredDevice.value = defaultRegisteredDeviceSettings()
+  openaiRegisteredDeviceApply.value = false
   step.value = 1
   form.name = ''
   form.notes = ''
@@ -6033,6 +6073,15 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   }
 
   const extra: Record<string, unknown> = { ...(base || {}) }
+  if (supportsOpenAITLS(form.platform, form.type)) {
+    applyCreateOpenAITLSSettings(extra, openaiTLSSettings.value, openaiTLSTouched.value)
+    applyCreateRegisteredDeviceSettings(extra, openaiRegisteredDevice.value, openaiRegisteredDeviceApply.value)
+  } else {
+    delete extra.enable_tls_fingerprint
+    delete extra.tls_fingerprint_profile_id
+    delete extra.local_registered_device_v1
+    delete extra.openai_manual_client_ua
+  }
   if (accountCategory.value === 'oauth-based') {
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)

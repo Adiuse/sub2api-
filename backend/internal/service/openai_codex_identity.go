@@ -137,7 +137,7 @@ type codexOutboundIdentity struct {
 // 其自带的版本段一律用当前生效版本重建：一条填写于某个历史版本的 UA 否则会把出站身份
 // 永久钉死在陈旧版本上，绕过版本自动同步，落回上游身份风控更严格的一侧。
 // 需要固定版本请填「Codex 客户端版本号」并关闭自动同步。
-func resolveCodexOutboundIdentity(candidateUA string) codexOutboundIdentity {
+func resolveCodexOutboundIdentity(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity {
 	canonical := codexCanonicalUserAgent()
 	if _, _, ok := openai.PairCodexClientIdentity(canonical); !ok {
 		canonical = codexCLIUserAgent
@@ -158,6 +158,16 @@ func resolveCodexOutboundIdentity(candidateUA string) codexOutboundIdentity {
 	// 生效版本只有一个来源：规范身份（面板版本号 → 自动同步值 → 内置常量，见
 	// SettingService.GetOpenAICodexClientVersion）。UA 与 version 头由此同源派生。
 	version := codexClientVersionFromUA(canonical)
+	// An explicitly configured, compatible account version is opt-in. An empty
+	// or rejected candidate (including ForceCodexCLI) keeps the canonical version.
+	if len(explicitAccountVersion) > 0 && strings.TrimSpace(candidateUA) != "" {
+		if _, _, valid := openai.PairCodexClientIdentity(candidateUA); valid {
+			v := NormalizeCodexClientVersion(explicitAccountVersion[0])
+			if v != "" && v == NormalizeCodexClientVersion(openai.CodexUserAgentVersion(candidateUA)) && CompareVersions(v, codexUpstreamMinVersion) >= 0 {
+				version = v
+			}
+		}
+	}
 	if rebuilt := openai.SetCodexUserAgentVersion(pairedUA, version); rebuilt != "" {
 		pairedUA = rebuilt
 	}
@@ -222,7 +232,7 @@ func enforceCodexIdentityHeaders(h http.Header) {
 // 仅对携带 originator 的请求生效：compat 桥接等非 ChatGPT 内部接口路径会显式删除 originator，
 // 不应被补回。需要从缺失身份头恢复的调用方应先调用 ensureCodexIdentityHeaders。
 // 必须在所有 User-Agent 改写之后调用。
-func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string) {
+func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string, explicitAccountVersion ...string) {
 	if h == nil || h.Get("originator") == "" {
 		return
 	}
@@ -230,7 +240,7 @@ func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string) {
 		pairCodexIdentityHeaders(h)
 		return
 	}
-	identity := resolveCodexOutboundIdentity(overrideUA)
+	identity := resolveCodexOutboundIdentity(overrideUA, explicitAccountVersion...)
 	h.Set("user-agent", identity.userAgent)
 	h.Set("originator", identity.originator)
 	h.Set("version", identity.version)

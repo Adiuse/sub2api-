@@ -166,3 +166,86 @@ issues/
 .vite/
 # 本地闭源插件开发目录及构建产物不进入 Sub2API 仓库
 /plugins/
+
+# --- Sub2API local safety rules ---
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.sample
+!**/.env.template
+!**/.env.*.example
+
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+id_rsa
+id_ed25519
+secrets/
+credentials/
+
+# Runtime data
+**/data/
+**/storage/
+**/uploads/
+**/backups/
+**/volumes/
+**/logs/
+*.log
+*.pid
+*.sock
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+
+# Go build artifacts
+**/bin/
+*.test
+*.out
+coverage.txt
+
+# Frontend dependencies and build output
+**/node_modules/
+**/dist/
+**/.nuxt/
+**/.output/
+**/.vite/
+**/coverage/
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+
+# Build and temporary files
+**/build/
+**/release/
+**/tmp/
+**/temp/
+**/.cache/
+
+# Local configuration
+**/docker-compose.override.yml
+**/docker-compose.override.yaml
+**/compose.override.yml
+**/compose.override.yaml
+
+# IDE and operating system
+.idea/
+.DS_Store
+Thumbs.db
+
+# Compiled binaries
+*.exe
+*.dll
+*.so
+*.dylib

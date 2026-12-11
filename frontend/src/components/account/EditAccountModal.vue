@@ -1954,6 +1954,32 @@
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
+      <OpenAIAdvancedConnectionField
+        v-if="supportsOpenAITLS(account.platform, account.type) && !isSparkShadow"
+        v-model="openaiTLSSettings"
+        :profiles="tlsFingerprintProfiles"
+        @update:model-value="openaiTLSTouched = true"
+      />
+
+      <OpenAIDeviceRegistrationField
+        v-if="supportsOpenAITLS(account.platform, account.type) && !isSparkShadow"
+        v-model="openaiRegisteredDevice"
+        @update:model-value="openaiRegisteredDeviceApply = true"
+      />
+      <section v-if="supportsOpenAITLS(account.platform, account.type) && !isSparkShadow" class="space-y-2 rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+        <h3 class="font-semibold">Registered Installation ID</h3>
+        <label class="flex items-center gap-2 text-sm">
+          <input v-model="openaiRegisteredInstallationApply" type="checkbox" data-testid="installation-apply" />
+          Explicitly change the existing installation ID for this account
+        </label>
+        <label class="block">
+          <span class="input-label">Actual client installation identifier</span>
+          <input v-model="openaiRegisteredInstallationID" class="input" autocomplete="off" spellcheck="false" :disabled="!openaiRegisteredInstallationApply" :aria-invalid="openaiRegisteredInstallationApply && !validRegisteredInstallationID(openaiRegisteredInstallationID)" data-testid="registered-installation-id" />
+        </label>
+        <p v-if="openaiRegisteredInstallationApply && !validRegisteredInstallationID(openaiRegisteredInstallationID)" class="text-xs text-red-600 dark:text-red-400">Invalid installation identifier. Uncheck to leave the existing value unchanged.</p>
+        <p class="text-xs text-gray-600 dark:text-gray-300">Use only an identifier actually issued to your client. Leave blank and explicitly apply to clear it. Existing upstream metadata and convergence behavior remain governed by the existing backend. The identifier is not independently verified. This control does not change session or thread IDs.</p>
+      </section>
+
       <UpstreamRequestIdHeaderField
         v-model="upstreamRequestIdHeader"
         :platform="account.platform"
@@ -3449,6 +3475,10 @@
 </template>
 
 <script setup lang="ts">
+import OpenAIAdvancedConnectionField from './OpenAIAdvancedConnectionField.vue'
+import OpenAIDeviceRegistrationField from './OpenAIDeviceRegistrationField.vue'
+import { defaultRegisteredDeviceSettings, readRegisteredDeviceSettings, writeRegisteredDeviceSettings, readRegisteredInstallationID, validRegisteredInstallationID, writeRegisteredInstallationID } from './openaiDeviceSettings'
+import { defaultOpenAITLSSettings, supportsOpenAITLS, readOpenAITLSSettings, writeOpenAITLSSettings } from './openaiAdvancedSettings'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4234,6 +4264,12 @@ const umqModeOptions = computed(() => [
   { value: 'throttle', label: t('admin.accounts.quotaControl.rpmLimit.umqModeThrottle') },
   { value: 'serialize', label: t('admin.accounts.quotaControl.rpmLimit.umqModeSerialize') },
 ])
+const openaiTLSSettings = ref(defaultOpenAITLSSettings())
+const openaiTLSTouched = ref(false)
+const openaiRegisteredDevice = ref(defaultRegisteredDeviceSettings())
+const openaiRegisteredDeviceApply = ref(false)
+const openaiRegisteredInstallationID = ref('')
+const openaiRegisteredInstallationApply = ref(false)
 const tlsFingerprintEnabled = ref(false)
 const tlsFingerprintProfileId = ref<number | null>(null)
 const tlsFingerprintProfiles = ref<{ id: number; name: string }[]>([])
@@ -4934,6 +4970,18 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 
   // Load quota control settings (Anthropic OAuth/SetupToken only)
   loadQuotaControlSettings(newAccount)
+  openaiTLSTouched.value = false
+  openaiTLSSettings.value = supportsOpenAITLS(newAccount.platform, newAccount.type)
+    ? readOpenAITLSSettings(newAccount.extra as Record<string, unknown> | undefined)
+    : defaultOpenAITLSSettings()
+  openaiRegisteredDeviceApply.value = false
+  openaiRegisteredInstallationApply.value = false
+  openaiRegisteredDevice.value = supportsOpenAITLS(newAccount.platform, newAccount.type)
+    ? readRegisteredDeviceSettings(newAccount.extra as Record<string, unknown> | undefined)
+    : defaultRegisteredDeviceSettings()
+  openaiRegisteredInstallationID.value = supportsOpenAITLS(newAccount.platform, newAccount.type)
+    ? readRegisteredInstallationID(newAccount.extra as Record<string, unknown> | undefined)
+    : ''
 
   loadTempUnschedRules(credentials)
   loadAccountSchedulingThresholdOverride(newAccount.platform, credentials)
@@ -6374,6 +6422,13 @@ const handleSubmit = async () => {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
+      if (openaiTLSTouched.value && supportsOpenAITLS(props.account.platform, props.account.type) && !isSparkShadow.value) {
+        writeOpenAITLSSettings(newExtra, openaiTLSSettings.value)
+      }
+      if (supportsOpenAITLS(props.account.platform, props.account.type) && !isSparkShadow.value) {
+        if (openaiRegisteredDeviceApply.value) writeRegisteredDeviceSettings(newExtra, openaiRegisteredDevice.value)
+        writeRegisteredInstallationID(newExtra, openaiRegisteredInstallationID.value, openaiRegisteredInstallationApply.value)
+      }
       const hadCodexRequestCompression = currentExtra.codex_request_compression === true
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value

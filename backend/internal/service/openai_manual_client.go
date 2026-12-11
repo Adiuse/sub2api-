@@ -28,6 +28,7 @@ type OpenAICodexDeviceProfile struct {
 var supportedOpenAICodexDeviceProfiles = []OpenAICodexDeviceProfile{
 	{ID: "ubuntu-22-4-x86_64-xterm", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "xterm-256color"},
 	{ID: "windows-11-x86_64-windows-terminal", OS: "Windows", OSVersion: "11", Architecture: "x86_64", Terminal: "WindowsTerminal"},
+	{ID: "macos-15-1-arm64-iterm-app", OS: "Mac OS X", OSVersion: "15.1.0", Architecture: "arm64", Terminal: "iTerm.app"},
 	{ID: "macos-14-arm64-iterm", OS: "Mac OS X", OSVersion: "14.0", Architecture: "arm64", Terminal: "iTerm"},
 	{ID: "ubuntu-22-4-x86_64-screen", OS: "Ubuntu", OSVersion: "22.4.0", Architecture: "x86_64", Terminal: "screen"},
 	{ID: "linux-6-8-x86_64-no-terminal", OS: "Linux", OSVersion: "6.8", Architecture: "x86_64", Terminal: ""},

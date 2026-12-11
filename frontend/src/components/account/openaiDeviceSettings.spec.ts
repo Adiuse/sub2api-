@@ -17,6 +17,7 @@ vi.mock('@/api/admin', () => ({
         openai_codex_device_profiles: [
           { id: 'ubuntu-22-4-x86_64-xterm', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'xterm-256color' },
           { id: 'windows-11-x86_64-windows-terminal', os: 'Windows', os_version: '11', architecture: 'x86_64', terminal: 'WindowsTerminal' },
+          { id: 'macos-15-1-arm64-iterm-app', os: 'Mac OS X', os_version: '15.1.0', architecture: 'arm64', terminal: 'iTerm.app' },
           { id: 'macos-14-arm64-iterm', os: 'Mac OS X', os_version: '14.0', architecture: 'arm64', terminal: 'iTerm' },
           { id: 'ubuntu-22-4-x86_64-screen', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'screen' },
           { id: 'linux-6-8-x86_64-no-terminal', os: 'Linux', os_version: '6.8', architecture: 'x86_64', terminal: '' },
@@ -174,16 +175,17 @@ describe('registration field', () => {
     const unsupported = {
       ...defaultRegisteredDeviceSettings(),
       mode: 'manual' as const,
-      os: 'Mac OS X',
-      osVersion: '15.1.0',
+      os: 'Windows',
+      osVersion: '11',
       architecture: 'arm64',
-      terminal: 'iTerm.app',
+      terminal: 'WindowsTerminal',
     }
     const wrapper = mount(OpenAIDeviceRegistrationField, { props: { modelValue: unsupported } })
     await flushPromises()
     expect(wrapper.get('[data-testid="device-profile-warning"]').exists()).toBe(true)
     expect((wrapper.get('[data-testid="device-name"]').element as HTMLInputElement).disabled).toBe(true)
-    expect(wrapper.get('[data-testid="device-os-profile"]').text()).not.toContain('Mac OS X 15.1.0')
+    expect(wrapper.get('[data-testid="device-architecture"]').text()).toContain('x86_64')
+    expect(wrapper.get('[data-testid="device-architecture"]').text()).toContain('Saved value: arm64')
     await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
     const migrated = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as RegisteredDeviceSettings
     expect(migrated).toMatchObject({

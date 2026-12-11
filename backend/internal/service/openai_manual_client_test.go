@@ -185,6 +185,7 @@ func TestOpenAICodexDeviceProfilesReturnsVerifiedTuplesAndDefensiveCopy(t *testi
 	want := map[string]bool{
 		"Ubuntu|22.4.0|x86_64|xterm-256color": true,
 		"Windows|11|x86_64|WindowsTerminal":    true,
+		"Mac OS X|15.1.0|arm64|iTerm.app":      true,
 		"Mac OS X|14.0|arm64|iTerm":            true,
 		"Ubuntu|22.4.0|x86_64|screen":          true,
 		"Linux|6.8|x86_64|":                    true,
@@ -262,30 +263,3 @@ func TestManualOpenAIClientProfileModePreventsStaleLegacyOverride(t *testing.T) 
 	}
 }
 
-func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing.T) {
-	SetCodexCanonicalUserAgentResolver(func() string {
-		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
-	})
-	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
-
-	a := &Account{
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeOAuth,
-		Extra: map[string]any{
-			registeredDeviceKey: map[string]any{
-				"mode":              "manual",
-				"client":            "codex_cli_rs",
-				"clientVersionMode": "latest",
-				"os":                "Mac OS X",
-				"osVersion":         "15.1.0",
-				"architecture":      "arm64",
-				"terminal":          "iTerm.app",
-			},
-			manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
-		},
-		Credentials: map[string]any{"user_agent": "original"},
-	}
-	if got := a.GetOpenAIUserAgent(); got != "original" {
-		t.Fatalf("unverified macOS profile used a stale override: %q", got)
-	}
-}

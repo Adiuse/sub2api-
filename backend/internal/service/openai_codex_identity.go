@@ -263,10 +263,18 @@ func pairCodexIdentityHeaders(h http.Header) {
 		identity := resolveCodexOutboundIdentity("")
 		originator, pairedUA = identity.originator, identity.userAgent
 		h.Set("version", identity.version)
+	} else {
+		// The version header is part of the same identity tuple; never preserve a
+		// conflicting inbound value when the selected User-Agent is authoritative.
+		uaVersion := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(pairedUA))
+		if uaVersion == "" || CompareVersions(uaVersion, codexUpstreamMinVersion) < 0 {
+			identity := resolveCodexOutboundIdentity("")
+			originator, pairedUA = identity.originator, identity.userAgent
+			h.Set("version", identity.version)
+		} else {
+			h.Set("version", uaVersion)
+		}
 	}
 	h.Set("user-agent", pairedUA)
 	h.Set("originator", originator)
-	if v := strings.TrimSpace(h.Get("version")); v != "" && CompareVersions(v, codexUpstreamMinVersion) < 0 {
-		h.Set("version", resolveCodexOutboundIdentity("").version)
-	}
 }

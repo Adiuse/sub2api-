@@ -423,6 +423,17 @@ export function deriveWeChatConnectStoredMode(
 }
 
 /**
+ * Backend-approved OpenAI Codex device profile.
+ */
+export interface OpenAICodexDeviceProfile {
+  id: string;
+  os: string;
+  os_version: string;
+  architecture: string;
+  terminal: string;
+}
+
+/**
  * System settings interface
  */
 export interface SystemSettings {
@@ -667,6 +678,9 @@ export interface SystemSettings {
   openai_codex_client_version: string;
   openai_codex_client_version_synced: string;
   openai_codex_version_auto_sync_enabled: boolean;
+  openai_codex_effective_client_version?: string;
+  openai_codex_minimum_client_version?: string;
+  openai_codex_device_profiles?: OpenAICodexDeviceProfile[];
   claude_code_client_version: string;
   claude_code_client_version_synced: string;
   claude_code_version_auto_sync_enabled: boolean;

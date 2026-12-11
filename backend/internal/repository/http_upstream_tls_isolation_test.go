@@ -18,7 +18,8 @@ func TestTLSProfileCacheIsolation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Gateway.ConnectionPoolIsolation = mode
-			svc := NewHTTPUpstream(cfg).(*httpUpstreamService)
+			svc, ok := NewHTTPUpstream(cfg).(*httpUpstreamService)
+			require.True(t, ok, "NewHTTPUpstream should return the repository implementation")
 
 			t.Cleanup(func() {
 				for _, entry := range svc.clients {

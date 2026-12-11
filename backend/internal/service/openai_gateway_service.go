@@ -522,6 +522,21 @@ type OpenAIGatewayService struct {
 	openaiCodexTurnStateWrites  atomic.Uint64
 }
 
+// configureCodexCanonicalUserAgentResolver binds account-level identity resolution
+// to the same SettingService used by the admin preview endpoint. Without this
+// wiring, account profiles can fall back to the compile-time version while the
+// UI displays the server-effective version.
+func configureCodexCanonicalUserAgentResolver(settingService *SettingService) {
+	if settingService == nil {
+		// Preserve an explicitly installed process-level resolver when this
+		// gateway is constructed without a SettingService (tests/embedders).
+		return
+	}
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return settingService.GetOpenAICodexCanonicalUserAgent(context.Background())
+	})
+}
+
 // NewOpenAIGatewayService creates a new OpenAIGatewayService
 func NewOpenAIGatewayService(
 	accountRepo AccountRepository,
@@ -547,6 +562,8 @@ func NewOpenAIGatewayService(
 	settingService *SettingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) *OpenAIGatewayService {
+	configureCodexCanonicalUserAgentResolver(settingService)
+
 	// enforceCodexIdentityHeaders 是 HTTP / 透传 / WS / 探针 等出站路径共用的纯函数收口点，
 	// 拿不到配置，故在此发布进程级开关快照。配置取反义，零值即「强制统一出口开启」。
 	if cfg != nil {

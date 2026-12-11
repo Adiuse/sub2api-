@@ -132,7 +132,22 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	}
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
+	codexProfiles := service.OpenAICodexDeviceProfiles()
+	codexProfileDTOs := make([]dto.OpenAICodexDeviceProfile, 0, len(codexProfiles))
+	for _, profile := range codexProfiles {
+		codexProfileDTOs = append(codexProfileDTOs, dto.OpenAICodexDeviceProfile{
+			ID:           profile.ID,
+			OS:           profile.OS,
+			OSVersion:    profile.OSVersion,
+			Architecture: profile.Architecture,
+			Terminal:     profile.Terminal,
+		})
+	}
+
 	payload := dto.SystemSettings{
+		OpenAICodexEffectiveClientVersion:                      h.settingService.GetOpenAICodexEffectiveClientVersion(c.Request.Context()),
+		OpenAICodexMinimumClientVersion:                        service.CodexMinimumClientVersion(),
+		OpenAICodexDeviceProfiles:                              codexProfileDTOs,
 		RegistrationEnabled:                                    settings.RegistrationEnabled,
 		EmailVerifyEnabled:                                     settings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:                       settings.RegistrationEmailSuffixWhitelist,

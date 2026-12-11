@@ -312,10 +312,11 @@ func TestGetOpenAICodexClientVersionPriority(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := NewSettingService(&codexVersionSettingRepoStub{values: map[string]string{
+			repo := &codexVersionSettingRepoStub{values: map[string]string{
 				SettingKeyOpenAICodexClientVersion:       tt.override,
 				SettingKeyOpenAICodexClientVersionSynced: tt.synced,
-			}}, nil)
+			}}
+			svc := NewSettingService(repo, nil)
 
 			require.Equal(t, tt.want, svc.GetOpenAICodexClientVersion(context.Background()))
 		})
@@ -537,5 +538,29 @@ func TestGetOpenAICodexCanonicalUserAgentOutboundIdentity(t *testing.T) {
 				require.Equal(t, version.want, identity.version)
 			})
 		}
+	}
+}
+
+func TestGetOpenAICodexEffectiveClientVersionUsesOutboundFloor(t *testing.T) {
+	tests := []struct {
+		name     string
+		override string
+		synced   string
+		want     string
+	}{
+		{name: "effective synced version", synced: "0.200.1", want: "0.200.1"},
+		{name: "manual override", override: "0.150.0", synced: "0.200.1", want: "0.150.0"},
+		{name: "below minimum falls back to built-in", override: "0.100.0", want: codexCLIVersion},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := NewSettingService(&codexVersionSettingRepoStub{values: map[string]string{
+				SettingKeyOpenAICodexClientVersion:       tt.override,
+				SettingKeyOpenAICodexClientVersionSynced: tt.synced,
+			}}, nil)
+			if got := svc.GetOpenAICodexEffectiveClientVersion(context.Background()); got != tt.want {
+				t.Fatalf("effective client version = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

@@ -15,6 +15,9 @@ import (
 // 若请求携带 version 且低于该值，上游直接 404（issue #3901，2026-07 实测）。
 const codexUpstreamMinVersion = "0.144.0"
 
+// CodexMinimumClientVersion exposes the upstream minimum used by outbound identity validation.
+func CodexMinimumClientVersion() string { return codexUpstreamMinVersion }
+
 // codexClientVersionMaxLen 官方版本号均为短 ASCII 串，远低于此上限。
 const codexClientVersionMaxLen = 64
 
@@ -60,7 +63,7 @@ func SetCodexIdentityEnforcementEnabled(enabled bool) {
 }
 
 // codexCanonicalUserAgentResolver 返回当前生效的规范 Codex User-Agent（后台设置 / 自动同步版本号）。
-// 由 SettingService 在装配时注入；解析器内部自带 TTL 缓存，热路径不触库。
+// 由 OpenAIGatewayService 在装配时通过 SettingService 注入；解析器内部自带 TTL 缓存，热路径不触库。
 type codexCanonicalUserAgentResolver func() string
 
 var (

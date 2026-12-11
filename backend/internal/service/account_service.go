@@ -232,6 +232,9 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 	if req.Platform == PlatformTypeSafe && req.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
+	if err := validateOpenAICodexDeviceProfileForAccount(req.Platform, req.Type, req.Extra); err != nil {
+		return nil, err
+	}
 	// 验证分组是否存在（如果指定了分组）
 	if len(req.GroupIDs) > 0 {
 		if err := s.validateGroupIDsExist(ctx, req.GroupIDs); err != nil {
@@ -335,6 +338,12 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get account: %w", err)
+	}
+
+	if req.Extra != nil {
+		if err := validateOpenAICodexDeviceProfileForAccount(account.Platform, account.Type, *req.Extra); err != nil {
+			return nil, err
+		}
 	}
 
 	// B2-③ 保存期无价门禁的触发判定快照：必须在应用本次请求的变更之前采集。

@@ -71,8 +71,7 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	mode, _ := profile["mode"].(string)
 	switch mode {
 	case "":
-		// Older imported metadata without an explicit mode remains compatible.
-		return nil
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode is required.")
 	case "auto":
 		return nil
 	case "manual":

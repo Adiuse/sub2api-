@@ -60,14 +60,35 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || extra == nil {
 		return nil
 	}
-	profile, ok := extra[registeredDeviceKey].(map[string]any)
-	if !ok {
+	rawProfile, exists := extra[registeredDeviceKey]
+	if !exists {
 		return nil
 	}
+	profile, ok := rawProfile.(map[string]any)
+	if !ok {
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile must be an object.")
+	}
 	mode, _ := profile["mode"].(string)
-	versionMode, _ := profile["clientVersionMode"].(string)
-	if mode != "manual" || versionMode != "latest" {
+	switch mode {
+	case "":
+		// Older imported metadata without an explicit mode remains compatible.
 		return nil
+	case "auto":
+		return nil
+	case "manual":
+		// Continue to the version-mode validation below.
+	default:
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode must be auto or manual.")
+	}
+	versionMode, _ := profile["clientVersionMode"].(string)
+	switch versionMode {
+	case "", "pinned":
+		// Legacy versioned User-Agents are kept readable for existing accounts.
+		return nil
+	case "latest":
+		// New profiles must match the backend-owned catalogue.
+	default:
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI Codex client-version mode.")
 	}
 
 	client := registeredDeviceProfileString(profile, "client")

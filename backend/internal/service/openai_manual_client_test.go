@@ -313,4 +313,12 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeAPIKey, invalid); err != nil {
 		t.Fatalf("device profile should not affect API-key accounts: %v", err)
 	}
+	malformedMode := map[string]any{registeredDeviceKey: map[string]any{"mode": "unexpected"}}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, malformedMode); err == nil || apperrors.Code(err) != http.StatusBadRequest {
+		t.Fatalf("malformed profile mode should be rejected as HTTP 400, got %v", err)
+	}
+	malformedObject := map[string]any{registeredDeviceKey: "not-an-object"}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, malformedObject); err == nil || apperrors.Code(err) != http.StatusBadRequest {
+		t.Fatalf("malformed profile object should be rejected as HTTP 400, got %v", err)
+	}
 }

@@ -368,7 +368,11 @@ func TestManualOpenAIClientLatestProfileRejectsUnverifiedMacOS15Tuple(t *testing
 }
 
 func TestNewOpenAIGatewayServiceWiresSettingServiceCodexVersion(t *testing.T) {
-	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+	previousEnforcement := codexIdentityEnforcement.Load()
+	t.Cleanup(func() {
+		SetCodexCanonicalUserAgentResolver(nil)
+		SetCodexIdentityEnforcementEnabled(previousEnforcement)
+	})
 	settingService := NewSettingService(&codexVersionSettingRepoStub{
 		values: map[string]string{
 			SettingKeyOpenAICodexClientVersion: "0.200.1",

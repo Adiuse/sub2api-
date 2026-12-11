@@ -202,7 +202,6 @@ func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAILongContextBillingValu
 	require.Equal(t, "OPENAI_LONG_CONTEXT_BILLING_INVALID", responseBody.Reason)
 }
 
-
 func TestAccountAdminBoundariesForwardCodexDeviceProfileValidationErrors(t *testing.T) {
 	invalidProfile := `"extra":{"local_registered_device_v1":{"mode":"manual","client":"codex_cli_rs","clientVersionMode":"latest","os":"Windows","osVersion":"11","architecture":"arm64","terminal":"WindowsTerminal"}}`
 	tests := []struct {

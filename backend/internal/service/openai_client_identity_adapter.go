@@ -61,6 +61,10 @@ func (a codexCLIIdentityAdapter) validatePinnedUserAgent(profile map[string]any,
 	if version == "" {
 		return errors.New("legacy User-Agent has an invalid client version")
 	}
+	if savedVersion := registeredDeviceProfileString(profile, "clientVersion"); savedVersion != "" &&
+		NormalizeCodexClientVersion(savedVersion) != version {
+		return errors.New("legacy User-Agent version does not match the saved pinned version")
+	}
 	expected := a.clientType() + "/" + version + " (" + osName + " " + osVersion + "; " + architecture + ")"
 	if terminal != "" {
 		expected += " " + terminal

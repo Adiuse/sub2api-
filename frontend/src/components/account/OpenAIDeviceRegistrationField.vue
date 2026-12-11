@@ -66,14 +66,14 @@
 
           <label class="block">
             <span class="input-label">Client version</span>
-            <select class="input" :value="modelValue.clientVersionMode" data-testid="device-version-mode" @change="changeVersionMode">
+            <select class="input" :value="displayedVersionMode" data-testid="device-version-mode" @change="changeVersionMode">
               <option value="latest">Server-selected supported version ({{ effectiveVersion || 'unavailable' }})</option>
-              <option v-if="modelValue.clientVersion" value="pinned" :disabled="!legacyVersionSupported">Saved legacy version ({{ modelValue.clientVersion }}){{ legacyVersionSupported ? '' : ' — below minimum' }}</option>
+              <option v-if="modelValue.clientVersion && legacyVersionSupported" value="pinned">Saved legacy version ({{ modelValue.clientVersion }})</option>
             </select>
           </label>
         </div>
         <p class="mt-2 text-xs text-gray-600 dark:text-gray-300">New profiles always use the server's effective Codex version: administrator override, latest synced stable release, or built-in fallback. The backend resolves it again for every request.</p>
-        <p v-if="modelValue.clientVersionMode === 'pinned' && !legacyVersionSupported" class="mt-2 text-xs text-amber-700 dark:text-amber-300" data-testid="device-version-warning">The saved version is below the current minimum ({{ minimumVersion }}). It will not be sent; choose the server-selected version or change a device field to migrate this profile.</p>
+        <p v-if="modelValue.clientVersionMode === 'pinned' && !legacyVersionSupported" class="mt-2 text-xs text-amber-700 dark:text-amber-300" data-testid="device-version-warning">The saved version ({{ modelValue.clientVersion }}) is below the current minimum ({{ minimumVersion }}) and is intentionally omitted from the version selector. The backend will use its current supported version.</p>
       </div>
 
       <div class="border-t border-gray-200 pt-3 dark:border-dark-600">
@@ -133,12 +133,16 @@ const terminalOptions = computed(() => [...new Set(
     )
     .map(profile => profile.terminal)
 )])
-const profileSupported = computed(() => deviceProfiles.value.some(profile =>
-  profile.os === props.modelValue.os &&
-  profile.os_version === props.modelValue.osVersion &&
-  profile.architecture === props.modelValue.architecture &&
-  profile.terminal === props.modelValue.terminal
-))
+function isSupportedProfile(value: RegisteredDeviceSettings): boolean {
+  return deviceProfiles.value.some(profile =>
+    profile.os === value.os &&
+    profile.os_version === value.osVersion &&
+    profile.architecture === value.architecture &&
+    profile.terminal === value.terminal
+  )
+}
+
+const profileSupported = computed(() => isSupportedProfile(props.modelValue))
 
 function versionAtLeast(version: string, minimum: string): boolean {
   const parse = (value: string) => {
@@ -159,6 +163,11 @@ function versionAtLeast(version: string, minimum: string): boolean {
 const legacyVersionSupported = computed(() =>
   Boolean(props.modelValue.clientVersion) &&
   versionAtLeast(props.modelValue.clientVersion, minimumVersion.value)
+)
+const displayedVersionMode = computed(() =>
+  props.modelValue.clientVersionMode === 'pinned' && !legacyVersionSupported.value
+    ? 'latest'
+    : props.modelValue.clientVersionMode
 )
 const previewVersion = computed(() =>
   props.modelValue.clientVersionMode === 'pinned' && legacyVersionSupported.value
@@ -204,7 +213,8 @@ onMounted(async () => {
 
 function emitUpdate(value: RegisteredDeviceSettings) {
   const next = { ...value }
-  if (minimumVersion.value && next.clientVersionMode === 'pinned' && !versionAtLeast(next.clientVersion, minimumVersion.value)) {
+  if (minimumVersion.value && next.clientVersionMode === 'pinned' &&
+      !versionAtLeast(next.clientVersion, minimumVersion.value) && isSupportedProfile(next)) {
     next.clientVersionMode = 'latest'
     next.clientVersion = ''
   }

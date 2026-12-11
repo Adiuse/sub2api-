@@ -184,3 +184,27 @@ describe('registration field', () => {
     wrapper.unmount()
   })
 })
+
+
+describe('legacy version floor in the device selector', () => {
+  it('does not offer a saved version below the backend minimum and previews the current version', async () => {
+    const settings = {
+      ...defaultRegisteredDeviceSettings(),
+      mode: 'manual' as const,
+      clientVersionMode: 'pinned' as const,
+      clientVersion: '0.100.0',
+    }
+    const wrapper = mount(OpenAIDeviceRegistrationField, { props: { modelValue: settings } })
+    await flushPromises()
+    const versionSelect = wrapper.get('[data-testid="device-version-mode"]')
+    expect((versionSelect.element as HTMLSelectElement).value).toBe('latest')
+    expect(versionSelect.find('option[value="pinned"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="device-version-warning"]').text()).toContain('below the current minimum')
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain('codex_cli_rs/0.200.1')
+    await wrapper.get('[data-testid="device-name"]').setValue('Migrated workstation')
+    const updated = wrapper.emitted('update:modelValue')?.at(-1)?.[0] as RegisteredDeviceSettings
+    expect(updated.clientVersionMode).toBe('latest')
+    expect(updated.clientVersion).toBe('')
+    wrapper.unmount()
+  })
+})

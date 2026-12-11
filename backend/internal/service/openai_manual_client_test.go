@@ -319,11 +319,22 @@ func TestValidateOpenAICodexDeviceProfileForAccount(t *testing.T) {
 	legacy := map[string]any{
 		registeredDeviceKey: map[string]any{
 			"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
+			"os": "Linux", "osVersion": "6.8", "architecture": "x86_64", "terminal": "",
 		},
 		manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
 	}
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, legacy); err != nil {
 		t.Fatalf("legacy pinned profile should remain readable: %v", err)
+	}
+	mismatchedLegacy := map[string]any{
+		registeredDeviceKey: map[string]any{
+			"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
+			"os": "Windows", "osVersion": "11", "architecture": "x86_64", "terminal": "WindowsTerminal",
+		},
+		manualOpenAIClientUAKey: "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)",
+	}
+	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeOAuth, mismatchedLegacy); err == nil || apperrors.Code(err) != http.StatusBadRequest {
+		t.Fatalf("mismatched legacy profile and User-Agent should be rejected, got %v", err)
 	}
 	if err := validateOpenAICodexDeviceProfileForAccount(PlatformOpenAI, AccountTypeAPIKey, invalid); err != nil {
 		t.Fatalf("device profile should not affect API-key accounts: %v", err)

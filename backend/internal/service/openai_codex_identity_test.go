@@ -346,3 +346,21 @@ func TestCodexCanonicalUserAgentFallsBackWithoutResolver(t *testing.T) {
 	require.Equal(t, codexCLIUserAgent, CodexCanonicalUserAgent())
 	require.Equal(t, codexCLIVersion, CodexCanonicalClientVersion())
 }
+
+
+func TestEnforceCodexIdentityHeaders_EnforcementDisabledPairsVersionWithSelectedUA(t *testing.T) {
+	SetCodexIdentityEnforcementEnabled(false)
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(true) })
+
+	const selectedUA = "codex-tui/0.145.2 (Mac OS X 14.0; arm64) iTerm (codex-tui; 0.145.2)"
+	h := make(http.Header)
+	h.Set("originator", "codex-tui")
+	h.Set("user-agent", selectedUA)
+	h.Set("version", "0.200.1")
+
+	enforceCodexIdentityHeaders(h)
+
+	require.Equal(t, selectedUA, h.Get("user-agent"))
+	require.Equal(t, "codex-tui", h.Get("originator"))
+	require.Equal(t, "0.145.2", h.Get("version"), "version must be derived from the selected User-Agent")
+}

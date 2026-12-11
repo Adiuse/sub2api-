@@ -1,6 +1,6 @@
 # OpenAI Client Identity Manager — Design & Implementation Plan
 
-**Status:** Implementation in progress — Codex-only Phase 1 prerequisite  
+**Status:** Implementation in progress — Codex-only Phase 1  
 **Target baseline:** V5, commit `614afa334d07fe8ea42290cffaf16e3f7831e8c9`  
 **Implementation strategy:** Incremental, reviewable commits on this PR branch for the Codex-only implementation; future client adapters remain separately gated by protocol evidence  
 **Scope:** OpenAI client identity configuration and outbound request metadata
@@ -218,7 +218,7 @@ Result: an unsupported or malformed profile can be accepted and persisted throug
 
 Evidence: [validator](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client.go#L58-L105), [validator calls in AccountService](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L228-L250) and [Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/account_service.go#L338-L365), versus [admin Create](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L503-L568) and [admin Update](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/admin_account.go#L608-L780). The validator's current unit coverage is in [openai_manual_client_test.go](https://github.com/Adiuse/sub2api-/blob/614afa334d07fe8ea42290cffaf16e3f7831e8c9/backend/internal/service/openai_manual_client_test.go#L267-L340).
 
-**Implementation in this PR:** the validator is now wired into `adminServiceImpl.CreateAccount` and `UpdateAccount`, the shared boundary used by account CRUD, Codex session import, and Codex PAT creation. Update validates the effective account type, including a type change when `Extra` is omitted. New service tests cover rejected create/update payloads and ensure rejected changes are not persisted; handler-boundary tests cover forwarding the profile and propagating the HTTP 400 error. Existing validator tests continue to cover supported tuples, `auto`, legacy pinned metadata, and API-key non-applicability. This closes the persistence-boundary gap; it does not yet complete the Phase 1 adapter refactor or the runtime fail-closed requirement below.
+**Implementation in this PR:** the validator is now wired into `adminServiceImpl.CreateAccount` and `UpdateAccount`, the shared boundary used by account CRUD, Codex session import, and Codex PAT creation. Update validates the effective account type, including a type change when `Extra` is omitted. New service tests cover rejected create/update payloads and ensure rejected changes are not persisted; handler-boundary tests cover forwarding the profile and propagating the HTTP 400 error. Existing validator tests continue to cover supported tuples, `auto`, legacy pinned metadata, and API-key non-applicability. This closes the persistence-boundary gap. The same PR now routes the verified Codex profile through a Codex-only adapter, resolves explicit per-account manual profiles for normal HTTP, passthrough, and WebSocket inference, fails closed when a stored manual profile is invalid, and gives an explicit manual profile precedence over `ForceCodexCLI`. `auto` remains the explicit opt-in to the existing credential/global identity policy. Helper-level regression tests are added; exact final-request integration assertions and CI verification remain outstanding.
 
 **Finding 2 — full Extra update semantics need to be respected. <medium priority>**
 
@@ -234,7 +234,7 @@ The frontend `openaiDeviceSettings.spec.ts` covers serialization, legacy behavio
 - The only selectable client type in the device component is `codex_cli_rs`; the backend catalogue contains five exact OS/architecture/terminal tuples. No Chrome/Firefox/Edge selector or browser UA mutation is justified.
 - Global version and User-Agent defaults are resolved centrally; per-account profiles can alter only an accepted Codex fingerprint while preserving a coherent `User-Agent` / `originator` / `version` tuple.
 - Normal HTTP, passthrough, and WebSocket Codex paths share the same final identity enforcement.
-- Phase 0 source audit is complete. The AdminService validation wiring is the first implementation slice in this PR. No protocol identity format or outbound request behavior has been changed by that slice.
+- Phase 0 source audit is complete. This PR now includes the AdminService validation boundary, a Codex-only adapter registry, and authoritative runtime resolution for stored manual profiles across HTTP, passthrough, and WebSocket. No ChatGPT Web or Platform API adapter has been enabled.
 
 ## 3. Product principles
 
@@ -453,16 +453,18 @@ Deliverables completed:
 
 Exit criteria: the V5 settings path and current support matrix are documented against the pinned V5 commit. Phase 0 is complete; the validation wiring fix is a prerequisite before starting the adapter refactor.
 
-### Phase 1 — Identity abstraction (Codex-only, no behavior change)
+### Phase 1 — Identity abstraction (Codex-only; preserve supported formats and honor stored identity)
 
-**Prerequisite status:** AdminService validation wiring and its first regression tests are implemented on this PR branch (Section 2.2). Before considering this prerequisite complete, CI must pass. Phase 1 must also enforce the stored-identity-authoritative rule: invalid manual profiles fail closed, and a valid explicitly stored profile must not be silently replaced by a global/credential identity.
+**Implementation progress on this PR branch:** AdminService validation is wired and covered by service/handler-boundary tests. The Codex-only adapter owns supported-profile validation, latest-version User-Agent construction, and Codex outbound identity resolution. Explicit stored manual profiles now take precedence over `ForceCodexCLI`; invalid stored profiles fail closed instead of falling back to credential/global identity. `auto` explicitly delegates to the automatic policy. CI is pending, and transport-level assertions still need to verify the exact final `User-Agent`, `originator`, and `version` on HTTP, passthrough, and WebSocket request builders.
 
 Deliverables:
 
-- Introduce the client-type/adapter boundary.
-- Move current Codex profile validation and identity generation behind the Codex adapter.
-- Preserve valid API behavior, persisted settings, and generated outbound headers.
-- Add characterization tests proving byte-for-byte compatible Codex identity output.
+- [x] Introduce the client-type/adapter boundary with Codex CLI as the only enabled adapter.
+- [x] Move current Codex profile validation and latest-version User-Agent construction behind the Codex adapter.
+- [x] Validate profiles at the AdminService persistence boundary.
+- [x] Make explicit stored manual profiles authoritative at runtime and fail closed for invalid stored profiles.
+- [ ] Add request-builder characterization tests proving the final outbound header tuple on HTTP, passthrough, and WebSocket.
+- [ ] Confirm byte-for-byte compatibility for supported existing profile fixtures and complete CI.
 
 Exit criteria: all existing Codex tests pass; admin endpoints reject invalid new-style profiles; a valid saved manual profile produces the matching final outbound identity on normal HTTP, passthrough, and WebSocket; invalid saved manual profiles fail closed; and automatic mode retains its explicitly documented behavior.
 

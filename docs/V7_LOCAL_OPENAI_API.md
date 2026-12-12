@@ -58,7 +58,7 @@ existing API key row and verify active ownership, serialize per-key limits and
 commit atomically. The key/group scope is shared across replicas through SQL,
 so there is no separate Redis cache of sensitive objects. Explicit caps:
 25 MiB per file/upload, 2 MiB metadata, 128 MiB and 1000 objects per key,
-100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless an upload specifies a shorter/other valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
+100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless Files Create or Upload specifies a different valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
 both lazily on the next successful owner mutation and by a scheduled cleanup
 worker. The worker also purges objects belonging to soft-deleted API keys;
 hard deletion of a key/group continues to cascade. Cleanup runs in bounded

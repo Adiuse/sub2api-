@@ -174,7 +174,9 @@ func TestAdminCodexProfileCreateUpdateReloadAndResolve(t *testing.T) {
 	requireStoredCodexProfileOutboundIdentity(t, buildRequest(stored))
 
 	windows := mergeMap(nil, stored.Extra)
-	profile := mergeMap(nil, windows[registeredDeviceKey].(map[string]any))
+	storedProfile, ok := windows[registeredDeviceKey].(map[string]any)
+	require.True(t, ok)
+	profile := mergeMap(nil, storedProfile)
 	profile["os"] = "Windows"
 	profile["osVersion"] = "11"
 	profile["architecture"] = "x86_64"

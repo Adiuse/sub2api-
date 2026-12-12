@@ -91,7 +91,7 @@ func validateOpenAICodexDeviceProfile(platform, accountType string, extra map[st
 	rawProfile, exists := extra[registeredDeviceKey]
 	rawUA, hasSavedUA := extra[manualOpenAIClientUAKey]
 	savedUA, isStringUA := rawUA.(string)
-	hasUA := hasSavedUA && !(isStringUA && strings.TrimSpace(savedUA) == "")
+	hasUA := hasSavedUA && (!isStringUA || strings.TrimSpace(savedUA) != "")
 	if !exists {
 		if hasUA {
 			_, err := validateLegacyOpenAICodexUserAgent(rawUA)

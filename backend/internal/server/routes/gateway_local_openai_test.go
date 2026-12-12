@@ -54,11 +54,13 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, form.WriteField("model", "forbidden-model"))
 	require.NoError(t, form.Close())
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/variations", &body)
-	req.Header.Set("Authorization", "Bearer test-key")
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "forbidden-model")
+	for _, routePath := range []string{"/v1/images/variations", "/images/variations"} {
+		req := httptest.NewRequest(http.MethodPost, routePath, bytes.NewReader(body.Bytes()))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNotFound, rec.Code, routePath+": "+rec.Body.String())
+		require.Contains(t, rec.Body.String(), "forbidden-model")
+	}
 }

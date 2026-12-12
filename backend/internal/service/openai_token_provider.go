@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -270,6 +271,166 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	return accessToken, nil
 }
 
+// RefreshAccessToken invalidates the cached access token and forces one coordinated
+// OAuth refresh after ChatGPT Web has returned HTTP 401. It is intentionally
+// unavailable to PAT, agent-identity and credential-shadow accounts.
+func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *Account) (string, error) {
+	if p == nil {
+		return "", errors.New("OpenAI token provider is not configured")
+	}
+	p.ensureMetrics()
+	if account == nil {
+		return "", errors.New("account is nil")
+	}
+	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() ||
+		account.IsOpenAIAgentIdentity() {
+		return "", errors.New("forced access-token refresh requires a regular OpenAI OAuth account")
+	}
+	if strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI OAuth refresh token is missing")
+	}
+	if p.refreshAPI == nil || p.executor == nil {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI OAuth refresh API is not configured")
+	}
+
+	cacheKey := OpenAITokenCacheKey(account)
+	if p.tokenCache != nil {
+		if err := p.tokenCache.DeleteAccessToken(ctx, cacheKey); err != nil {
+			slog.Warn("openai_token_forced_refresh_cache_delete_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	p.metrics.refreshRequests.Add(1)
+	p.metrics.touchNow()
+
+	result, err := p.refreshAPI.ForceRefresh(ctx, account, p.executor)
+	if err != nil {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", fmt.Errorf("force OpenAI OAuth token refresh: %w", err)
+	}
+	if result == nil {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI OAuth refresh returned no result")
+	}
+
+	freshAccount := result.Account
+	if result.LockHeld {
+		if p.tokenCache == nil {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			return "", errors.New("OpenAI OAuth refresh lock is held but token cache is unavailable")
+		}
+		p.metrics.lockContention.Add(1)
+		p.metrics.touchNow()
+		cachedToken, waitErr := p.waitForRotatedTokenAfterLockRace(ctx, cacheKey, account.GetOpenAIAccessToken())
+		if waitErr != nil {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			return "", waitErr
+		}
+		if p.accountRepo != nil {
+			latest, readErr := p.accountRepo.GetByID(ctx, account.ID)
+			if readErr != nil && cachedToken == "" {
+				p.metrics.refreshFailure.Add(1)
+				p.metrics.touchNow()
+				return "", fmt.Errorf("read OpenAI account after concurrent token refresh: %w", readErr)
+			}
+			if latest != nil {
+				freshAccount = latest
+			}
+		}
+		if freshAccount == nil && cachedToken != "" {
+			freshAccount = account
+		}
+		if freshAccount == nil {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			return "", errors.New("OpenAI account is unavailable after concurrent token refresh")
+		}
+		latestToken := freshAccount.GetOpenAIAccessToken()
+		if cachedToken != "" && cachedToken != account.GetOpenAIAccessToken() && latestToken == account.GetOpenAIAccessToken() {
+			latestCopy := *freshAccount
+			latestCopy.Credentials = shallowCopyMap(freshAccount.Credentials)
+			latestCopy.Credentials["access_token"] = cachedToken
+			freshAccount = &latestCopy
+			latestToken = cachedToken
+		}
+		if latestToken == "" || latestToken == account.GetOpenAIAccessToken() {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			return "", errors.New("concurrent OpenAI OAuth refresh did not publish a new access token")
+		}
+	} else if freshAccount == nil {
+		if p.accountRepo == nil {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			return "", errors.New("OpenAI account repository is not configured after token refresh")
+		}
+		freshAccount, err = p.accountRepo.GetByID(ctx, account.ID)
+		if err != nil || freshAccount == nil {
+			p.metrics.refreshFailure.Add(1)
+			p.metrics.touchNow()
+			if err != nil {
+				return "", fmt.Errorf("read OpenAI account after token refresh: %w", err)
+			}
+			return "", errors.New("OpenAI account is unavailable after token refresh")
+		}
+	}
+
+	if !freshAccount.IsActive() {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI account is no longer active after token refresh")
+	}
+	if freshAccount.Platform != PlatformOpenAI || freshAccount.Type != AccountTypeOAuth ||
+		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() ||
+		freshAccount.IsOpenAIAgentIdentity() {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI account changed authentication type during token refresh")
+	}
+	if freshAccount.GetOpenAIAccessToken() == account.GetOpenAIAccessToken() {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("OpenAI OAuth refresh did not produce a new access token")
+	}
+	accessToken := freshAccount.GetOpenAIAccessToken()
+	if strings.TrimSpace(accessToken) == "" {
+		p.metrics.refreshFailure.Add(1)
+		p.metrics.touchNow()
+		return "", errors.New("access_token not found after forced refresh")
+	}
+
+	if result.Refreshed {
+		p.metrics.refreshSuccess.Add(1)
+		p.metrics.touchNow()
+	}
+	if p.tokenCache != nil {
+		ttl := 30 * time.Minute
+		if expiresAt := freshAccount.GetCredentialAsTime("expires_at"); expiresAt != nil {
+			until := time.Until(*expiresAt)
+			switch {
+			case until > openAITokenCacheSkew:
+				ttl = until - openAITokenCacheSkew
+			case until > 0:
+				ttl = until
+			default:
+				ttl = time.Minute
+			}
+		}
+		if err := p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl); err != nil {
+			slog.Warn("openai_token_forced_refresh_cache_set_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	return accessToken, nil
+}
+
 // disableAccountMissingRefreshToken 在请求路径上发现 OpenAI OAuth 账号
 // 凭证已过期且 refresh_token 缺失时，将账号标记为 error 状态。
 // 这是一种永久性故障：仅靠后续请求或 TokenRefreshService 不会自愈
@@ -350,6 +511,58 @@ func (p *OpenAITokenProvider) waitForTokenAfterLockRace(ctx context.Context, cac
 		}
 	}
 
+	p.metrics.lockWaitMiss.Add(1)
+	if totalWaitMs >= openAILockWarnThresholdMs {
+		slog.Warn("openai_token_lock_wait_high", "wait_ms", totalWaitMs, "attempts", openAILockMaxAttempts)
+	}
+	return "", nil
+}
+
+func (p *OpenAITokenProvider) waitForRotatedTokenAfterLockRace(ctx context.Context, cacheKey, rejectedToken string) (string, error) {
+	if p == nil || p.tokenCache == nil {
+		return "", errors.New("OpenAI token cache is not configured")
+	}
+	wait := openAILockInitialWait
+	totalWaitMs := int64(0)
+	for i := 0; i < openAILockMaxAttempts; i++ {
+		actualWait := jitterLockWait(wait)
+		timer := time.NewTimer(actualWait)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+
+		waitMs := actualWait.Milliseconds()
+		if waitMs < 0 {
+			waitMs = 0
+		}
+		totalWaitMs += waitMs
+		p.metrics.lockWaitSamples.Add(1)
+		p.metrics.lockWaitTotalMs.Add(waitMs)
+		p.metrics.touchNow()
+
+		token, err := p.tokenCache.GetAccessToken(ctx, cacheKey)
+		if err == nil && strings.TrimSpace(token) != "" && token != rejectedToken {
+			p.metrics.lockWaitHit.Add(1)
+			if totalWaitMs >= openAILockWarnThresholdMs {
+				slog.Warn("openai_token_lock_wait_high", "wait_ms", totalWaitMs, "attempts", i+1)
+			}
+			return token, nil
+		}
+		if wait < openAILockMaxWait {
+			wait *= 2
+			if wait > openAILockMaxWait {
+				wait = openAILockMaxWait
+			}
+		}
+	}
 	p.metrics.lockWaitMiss.Add(1)
 	if totalWaitMs >= openAILockWarnThresholdMs {
 		slog.Warn("openai_token_lock_wait_high", "wait_ms", totalWaitMs, "attempts", openAILockMaxAttempts)

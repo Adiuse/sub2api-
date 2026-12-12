@@ -30,6 +30,9 @@ type Config struct {
 	ProxyURL           string
 	AccountID           int64
 	AccountConcurrency int
+	Requirements       RequirementsProvider
+	Timezone           string
+	TimezoneOffsetMin  int
 }
 
 type Client struct {
@@ -42,6 +45,9 @@ type Client struct {
 	proxyURL            string
 	accountID           int64
 	accountConcurrency  int
+	requirements        RequirementsProvider
+	timezone            string
+	timezoneOffsetMin   int
 }
 
 type Model struct {
@@ -93,6 +99,14 @@ func New(cfg Config) (*Client, error) {
 	if deviceID == "" {
 		deviceID = newUUID()
 	}
+	requirements := cfg.Requirements
+	if requirements == nil {
+		requirements = NoopRequirements{}
+	}
+	timezone := strings.TrimSpace(cfg.Timezone)
+	if timezone == "" {
+		timezone = "UTC"
+	}
 	return &Client{
 		upstream:            cfg.Upstream,
 		baseURL:             baseURL,
@@ -103,6 +117,9 @@ func New(cfg Config) (*Client, error) {
 		proxyURL:            cfg.ProxyURL,
 		accountID:           cfg.AccountID,
 		accountConcurrency:  cfg.AccountConcurrency,
+		requirements:        requirements,
+		timezone:            timezone,
+		timezoneOffsetMin:   cfg.TimezoneOffsetMin,
 	}, nil
 }
 
@@ -114,6 +131,9 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	resp, err := c.upstream.Do(req, c.proxyURL, c.accountID, c.accountConcurrency)
 	if err != nil {
 		return nil, fmt.Errorf("request ChatGPT Web model catalog: %w", err)
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, errors.New("ChatGPT Web model catalog returned an empty HTTP response")
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -144,18 +164,43 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, e
 	if emit == nil {
 		return errors.New("ChatGPT Web stream callback is nil")
 	}
-	payload, err := json.Marshal(buildConversationPayload(model, messages))
+	payload, err := json.Marshal(buildConversationPayloadWithTimezone(model, messages, c.timezone, c.timezoneOffsetMin))
 	if err != nil {
 		return fmt.Errorf("encode ChatGPT Web conversation request: %w", err)
+	}
+	sessionID := newUUID()
+	turnTraceID := newUUID()
+	requirementHeaders, err := c.requirements.Headers(ctx, RequirementsInput{
+		ContractVersion: requirementsContractVersion,
+		BaseURL:         c.baseURL,
+		Model:           model,
+		Headers: map[string]string{
+			"OAI-Device-Id":       c.deviceID,
+			"OAI-Language":        "en-US",
+			"OAI-Session-Id":      sessionID,
+			"X-OAI-Turn-Trace-Id": turnTraceID,
+		},
+		PrepareContext: buildPrepareContext(model, c.timezone, c.timezoneOffsetMin),
+	})
+	if err != nil {
+		return &RequirementsBrokerError{Err: err}
 	}
 	req, err := c.newRequest(ctx, http.MethodPost, c.baseURL+"/backend-api/f/conversation", bytes.NewReader(payload), "text/event-stream")
 	if err != nil {
 		return err
 	}
+	req.Header.Set("OAI-Session-Id", sessionID)
+	req.Header.Set("X-OAI-Turn-Trace-Id", turnTraceID)
+	for name, value := range requirementHeaders {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.upstream.Do(req, c.proxyURL, c.accountID, c.accountConcurrency)
 	if err != nil {
 		return fmt.Errorf("request ChatGPT Web conversation: %w", err)
+	}
+	if resp == nil || resp.Body == nil {
+		return errors.New("ChatGPT Web conversation returned an empty HTTP response")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -193,6 +238,13 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body i
 }
 
 func buildConversationPayload(model string, messages []Message) map[string]any {
+	return buildConversationPayloadWithTimezone(model, messages, "UTC", 0)
+}
+
+func buildConversationPayloadWithTimezone(model string, messages []Message, timezone string, timezoneOffsetMin int) map[string]any {
+	if strings.TrimSpace(timezone) == "" {
+		timezone = "UTC"
+	}
 	wireMessages := make([]map[string]any, 0, len(messages))
 	for _, message := range messages {
 		role := strings.TrimSpace(message.Role)
@@ -220,8 +272,8 @@ func buildConversationPayload(model string, messages []Message) map[string]any {
 		"parent_message_id":                    "client-created-root",
 		"model":                                model,
 		"client_prepare_state":                 "none",
-		"timezone_offset_min":                  0,
-		"timezone":                             "UTC",
+		"timezone_offset_min":                  timezoneOffsetMin,
+		"timezone":                             timezone,
 		"history_and_training_disabled":        true,
 		"conversation_mode":                    map[string]any{"kind": "primary_assistant"},
 		"enable_message_followups":             true,

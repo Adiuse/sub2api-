@@ -1068,6 +1068,10 @@ type GatewayConfig struct {
 	// OpenAIResponseHeaderTimeout: OpenAI/Codex 上游等待响应头的超时时间（秒），0表示无超时
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
 	OpenAIResponseHeaderTimeout         int  `mapstructure:"openai_response_header_timeout"`
+	// Optional operator-managed service that returns short-lived, allowlisted ChatGPT Web request headers.
+	ChatGPTWebRequirementsBrokerURL             string `mapstructure:"chatgpt_web_requirements_broker_url"`
+	ChatGPTWebRequirementsBrokerKey             string `mapstructure:"chatgpt_web_requirements_broker_key"`
+	ChatGPTWebRequirementsBrokerTimeoutSeconds int    `mapstructure:"chatgpt_web_requirements_broker_timeout_seconds"`
 	DisableOpenAITransportErrorCooldown bool `mapstructure:"disable_openai_transport_error_cooldown"`
 	// GrokResponseHeaderTimeout bounds the pre-first-byte wait for xAI/Grok.
 	// A zero value uses the provider-safe default instead of the generic gateway timeout.
@@ -2165,6 +2169,9 @@ func configureConfigSource(setConfigFile, addConfigPath func(string)) {
 func setDefaults() {
 	viper.SetDefault("run_mode", RunModeStandard)
 	viper.SetDefault("gateway.min_output_tokens", 128)
+	viper.SetDefault("gateway.chatgpt_web_requirements_broker_url", "")
+	viper.SetDefault("gateway.chatgpt_web_requirements_broker_key", "")
+	viper.SetDefault("gateway.chatgpt_web_requirements_broker_timeout_seconds", 10)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
 	viper.SetDefault("simple_mode.group_isolation", false)
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
@@ -2856,6 +2863,24 @@ func setEnvReachableDefaults() {
 func (c *Config) Validate() error {
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
+	}
+	brokerURL := strings.TrimSpace(c.Gateway.ChatGPTWebRequirementsBrokerURL)
+	brokerKey := strings.TrimSpace(c.Gateway.ChatGPTWebRequirementsBrokerKey)
+	if brokerURL == "" && brokerKey != "" {
+		return fmt.Errorf("gateway.chatgpt_web_requirements_broker_key requires chatgpt_web_requirements_broker_url")
+	}
+	if c.Gateway.ChatGPTWebRequirementsBrokerTimeoutSeconds < 0 || c.Gateway.ChatGPTWebRequirementsBrokerTimeoutSeconds > 60 {
+		return fmt.Errorf("gateway.chatgpt_web_requirements_broker_timeout_seconds must be between 0 and 60")
+	}
+	if brokerURL != "" {
+		parsed, err := url.Parse(brokerURL)
+		if err != nil || parsed == nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("gateway.chatgpt_web_requirements_broker_url must be an absolute HTTP(S) URL without user info, query parameters, or a fragment")
+		}
+	}
+	if strings.ContainsAny(brokerKey, "\r\n") || len(brokerKey) > 4096 {
+		return fmt.Errorf("gateway.chatgpt_web_requirements_broker_key is invalid")
 	}
 	forwardedClientIPHeaders, err := NormalizeForwardedClientIPHeaders(c.Security.ForwardedClientIPHeaders)
 	if err != nil {

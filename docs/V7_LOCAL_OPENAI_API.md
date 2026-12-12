@@ -13,15 +13,41 @@ for actual generation.
 
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
-| Independent ChatGPT Web transport | V6 service/openai_gateway_service.go; the reference uses private Web endpoints and challenge handling | Not implemented: no supported authorized transport contract or live evidence |
-| Web models for a real account | Existing V6 Codex discovery is not a Web catalog | Not implemented for the same reason |
+| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
+| Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus message CRUD; unary Responses text-message conversation replay, optimistic conflict detection; tools, multimodal and streaming conversation generation not supported |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | Explicit store:true on non-streaming /v1/responses in OpenAI groups, original response IDs scoped locally; default and streaming storage semantics unchanged |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete |
 | Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, cancel; one-hour expiry |
 | Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for OpenAI requests; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
 | Text Batch | Existing V6 image worker is not a text worker | Not implemented; durable dispatch must revalidate authorization, account scheduling, rate limits and billing without retaining plaintext client credentials |
-| Image variations | handler/local_openai_variations.go | One supplied PNG/JPEG/WebP, explicit model, n=1, b64_json; rewrites before group model policy to the existing image edits route |
+| Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1, b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
+
+## ChatGPT Web requirements and authentication
+
+The Web transport is isolated from Codex and is selected only when the caller
+explicitly sends `X-ChatGPT-Web-Transport: true` to the OpenAI chat-completions
+route. It accepts regular OpenAI OAuth accounts only; PAT, agent-identity and
+shadow credentials are rejected. A Web HTTP 401 invalidates the cached access
+token and enters the existing distributed OAuth refresh/CAS path. The request
+is retried once only when no response text has been emitted. A 403, 429, broker
+failure or partial stream is not retried as an authentication refresh.
+
+An optional operator-managed Requirements Broker can provide short-lived
+allowlisted request headers. Configure it with:
+
+- `GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_URL`
+- `GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_KEY` (optional bearer key)
+- `GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_TIMEOUT_SECONDS` (default 10, max 60)
+
+Leave the URL and key empty to disable the broker. Its response contract is
+`{"headers":{...}}`; unsupported header names, duplicate names, CR/LF values,
+oversized values, redirects and oversized responses are rejected. Broker input
+contains only the model, non-credential prepare context and a small header
+allowlist. Prompts, OAuth access/refresh tokens, cookies, account IDs, User-Agent,
+Origin and Referer are never sent to the broker. The broker itself is an
+operator-managed dependency and must be secured and monitored separately.
+No challenge solver or credential harvesting is included.
 
 ## Local storage
 
@@ -50,7 +76,9 @@ upstream model or a native variation contract.
 
 - Unit: local upload part ordering, duplicate/missing parts and cancellation;
   message role preservation, unsupported content rejection, unauthenticated
-  access, variation rewrite and validation, delayed unary response.
+  access, variation rewrite/route aliases and real image decoding; Requirements
+  Broker allowlist, redirect/error/size handling and credential non-disclosure;
+  OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403.
 - PostgreSQL integration: isolation between keys in the same group, scoped
   pagination, cross-key delete denial, rollback, expired uploads and deletion.
 - No live ChatGPT Web credentials, authorized Web protocol, or live model list

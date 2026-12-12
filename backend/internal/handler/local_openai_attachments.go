@@ -12,13 +12,12 @@ import (
 	"net/http"
 	"strings"
 
-	_ "golang.org/x/image/webp"
-
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	_ "golang.org/x/image/webp"
 )
 
 // localOpenAIImageMediaType fully decodes a bounded raster image before it is

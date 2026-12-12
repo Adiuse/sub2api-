@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/tidwall/gjson"
+	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/transform"
 )
 
 func ExtractContentModerationText(protocol string, body []byte) string {
@@ -479,22 +482,47 @@ func (collector moderationTextCollector) collectInlineModerationFile(dataURL str
 	if !isModerationInlineTextMediaType(mediaType) {
 		return
 	}
-	charset := strings.ToLower(strings.TrimSpace(params["charset"]))
-	if charset != "" && charset != "utf-8" && charset != "utf8" && charset != "us-ascii" && charset != "ascii" {
+	encoded, err := base64.StdEncoding.Strict().DecodeString(data)
+	if err != nil || len(encoded) > localopenai.MaxFileBytes {
 		return
 	}
-	decoded, err := base64.StdEncoding.Strict().DecodeString(data)
-	if err != nil || len(decoded) > localopenai.MaxFileBytes || !utf8.Valid(decoded) {
+	decoded, ok := decodeModerationInlineText(encoded, params["charset"])
+	if !ok {
 		return
-	}
-	if charset == "us-ascii" || charset == "ascii" {
-		for _, b := range decoded {
-			if b >= utf8.RuneSelf {
-				return
-			}
-		}
 	}
 	collector.addModerationText(parts, string(decoded))
+}
+
+// decodeModerationInlineText honors the declared Data URL charset and bounds
+// the expanded UTF-8 representation. Unknown or invalid encodings are ignored
+// rather than being interpreted as arbitrary UTF-8.
+func decodeModerationInlineText(data []byte, charset string) ([]byte, bool) {
+	charset = strings.ToLower(strings.TrimSpace(charset))
+	switch charset {
+	case "", "utf-8", "utf8":
+		if !utf8.Valid(data) {
+			return nil, false
+		}
+		return data, true
+	case "us-ascii", "ascii":
+		for _, b := range data {
+			if b >= utf8.RuneSelf {
+				return nil, false
+			}
+		}
+		return data, true
+	}
+
+	enc, err := ianaindex.MIME.Encoding(charset)
+	if err != nil || enc == nil {
+		return nil, false
+	}
+	reader := transform.NewReader(bytes.NewReader(data), enc.NewDecoder())
+	decoded, err := io.ReadAll(io.LimitReader(reader, localopenai.MaxFileBytes+1))
+	if err != nil || len(decoded) > localopenai.MaxFileBytes || !utf8.Valid(decoded) {
+		return nil, false
+	}
+	return decoded, true
 }
 
 func isModerationInlineImageMediaType(mediaType string) bool {

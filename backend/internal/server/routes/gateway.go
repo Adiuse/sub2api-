@@ -207,8 +207,19 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	// Local object operations have no upstream model to route or bill.
+	// They still traverse the same body limit, API-key authentication,
+	// group assignment and request logging as the existing gateway.
+	if h.LocalOpenAI != nil {
+		local := gateway.Group("", requireGroupAnthropic)
+		h.LocalOpenAI.Register(local)
+	}
+	gateway.Use(handler.PrepareImageVariation)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
+	if h.LocalOpenAI != nil {
+		gateway.Use(h.LocalOpenAI.ResolveFileReferences(cfg.Gateway.MaxBodySize))
+	}
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
 	{
@@ -232,8 +243,15 @@ func RegisterGatewayRoutes(
 		gateway.POST("/live", h.OpenAIGateway.Live)
 		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
 		// OpenAI Responses API: auto-route based on group platform
-		gateway.POST("/responses", func(c *gin.Context) {
+		responsesHandler := func(c *gin.Context) {
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
+		}
+		gateway.POST("/responses", func(c *gin.Context) {
+			if h.LocalOpenAI != nil && getGroupPlatform(c) == service.PlatformOpenAI {
+				h.LocalOpenAI.WrapResponses(responsesHandler)(c)
+				return
+			}
+			responsesHandler(c)
 		})
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
@@ -261,6 +279,7 @@ func RegisterGatewayRoutes(
 		})
 		gateway.POST("/images/generations", imagesHandler)
 		gateway.POST("/images/edits", imagesHandler)
+		gateway.POST("/images/variations", imagesHandler)
 		gateway.POST("/images/generations/async", h.AsyncImage.Submit)
 		gateway.POST("/images/edits/async", h.AsyncImage.Submit)
 		gateway.GET("/images/tasks/:task_id", h.AsyncImage.Get)

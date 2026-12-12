@@ -69,6 +69,7 @@ type Handlers struct {
 	ModelPlaza       *ModelPlazaHandler
 	AsyncImage       *AsyncImageHandler
 	BatchImage       *BatchImageHandler
+	LocalOpenAI      *LocalOpenAIHandler
 }
 
 // BuildInfo contains build-time information

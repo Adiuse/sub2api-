@@ -12,42 +12,46 @@ import (
 )
 
 const (
-	MaxFileBytes = 25 << 20
+	MaxFileBytes     = 25 << 20
 	MaxMetadataBytes = 2 << 20
-	maxOwnerBytes = 128 << 20
-	maxOwnerObjects = 1000
+	maxOwnerBytes    = 128 << 20
+	maxOwnerObjects  = 1000
 )
 
 var (
 	ErrNotFound = errors.New("object not found")
-	ErrLimit = errors.New("local storage limit exceeded")
-	ErrInvalid = errors.New("invalid object operation")
+	ErrLimit    = errors.New("local storage limit exceeded")
+	ErrInvalid  = errors.New("invalid object operation")
 )
 
-type Owner struct { KeyID, GroupID int64 }
+type Owner struct{ KeyID, GroupID int64 }
 type Object struct {
-	ID string
-	Kind string
+	ID       string
+	Kind     string
 	Metadata json.RawMessage
-	Content []byte
-	Created time.Time
-	Expires *time.Time
+	Content  []byte
+	Created  time.Time
+	Expires  *time.Time
 }
 
-type Store struct { db *sql.DB }
+type Store struct{ db *sql.DB }
 
 func New(db *sql.DB) *Store { return &Store{db: db} }
 
 func ID(prefix string) (string, error) {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil { return "", err }
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
 	return prefix + hex.EncodeToString(b[:]), nil
 }
 
 func scan(row interface{ Scan(...any) error }) (Object, error) {
 	var o Object
 	err := row.Scan(&o.ID, &o.Kind, &o.Metadata, &o.Content, &o.Created, &o.Expires)
-	if errors.Is(err, sql.ErrNoRows) { err = ErrNotFound }
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
 	return o, err
 }
 
@@ -61,20 +65,30 @@ func (s *Store) Get(ctx context.Context, owner Owner, kind, id string) (Object, 
 
 // List does not load file contents into memory. A stable cursor is optional.
 func (s *Store) List(ctx context.Context, owner Owner, kind, after string, limit int) ([]json.RawMessage, error) {
-	if limit < 1 || limit > 101 { return nil, ErrInvalid }
+	if limit < 1 || limit > 101 {
+		return nil, ErrInvalid
+	}
 	if after != "" {
 		var exists bool
 		err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+")", owner.KeyID, owner.GroupID, kind, after).Scan(&exists)
-		if err != nil { return nil, err }
-		if !exists { return nil, ErrNotFound }
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, ErrNotFound
+		}
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT metadata FROM local_openai_objects WHERE "+owned+" AND kind=$3"+alive+" AND ($4='' OR (created_at,id)<(SELECT created_at,id FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4)) ORDER BY created_at DESC,id DESC LIMIT $5", owner.KeyID, owner.GroupID, kind, after, limit)
-	if err != nil { return nil, err }
-	defer rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
 	out := make([]json.RawMessage, 0)
 	for rows.Next() {
 		var raw json.RawMessage
-		if err := rows.Scan(&raw); err != nil { return nil, err }
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
 		out = append(out, raw)
 	}
 	return out, rows.Err()
@@ -84,41 +98,71 @@ func (s *Store) List(ctx context.Context, owner Owner, kind, after string, limit
 // The transaction also verifies that a key has not been deleted or moved.
 func (s *Store) Mutate(ctx context.Context, owner Owner, fn func(*Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil { return err }
-	defer func(){ _ = tx.Rollback() }()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var id int64
 	err = tx.QueryRowContext(ctx, "SELECT id FROM api_keys WHERE id=$1 AND group_id=$2 AND deleted_at IS NULL AND status='active' FOR UPDATE", owner.KeyID, owner.GroupID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) { return ErrNotFound }
-	if err != nil { return err }
-	if _, err = tx.ExecContext(ctx, "DELETE FROM local_openai_objects WHERE "+owned+" AND expires_at <= NOW()", owner.KeyID, owner.GroupID); err != nil { return err }
-	if err = fn(&Tx{ctx: ctx, tx: tx, owner: owner}); err != nil { return err }
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM local_openai_objects WHERE "+owned+" AND expires_at <= NOW()", owner.KeyID, owner.GroupID); err != nil {
+		return err
+	}
+	if err = fn(&Tx{ctx: ctx, tx: tx, owner: owner}); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-type Tx struct { ctx context.Context; tx *sql.Tx; owner Owner }
+type Tx struct {
+	ctx   context.Context
+	tx    *sql.Tx
+	owner Owner
+}
 
 func (t *Tx) Get(kind, id string) (Object, error) {
 	return scan(t.tx.QueryRowContext(t.ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive, t.owner.KeyID, t.owner.GroupID, kind, id))
 }
 
 func (t *Tx) Put(o Object) error {
-	if len(o.Content)>MaxFileBytes || len(o.Metadata)>MaxMetadataBytes || !json.Valid(o.Metadata) { return ErrLimit }
+	if len(o.Content) > MaxFileBytes || len(o.Metadata) > MaxMetadataBytes || !json.Valid(o.Metadata) {
+		return ErrLimit
+	}
 	var bytes, count int64
-	err := t.tx.QueryRowContext(t.ctx,"SELECT COALESCE(SUM(octet_length(content)+octet_length(metadata::text)),0),COUNT(*) FROM local_openai_objects WHERE api_key_id=$1 AND NOT (group_id=$3 AND kind=$4 AND id=$2)", t.owner.KeyID,o.ID,t.owner.GroupID,o.Kind).Scan(&bytes,&count)
-	if err != nil { return err }
-	if bytes+int64(len(o.Content)+len(o.Metadata))>maxOwnerBytes || count>=maxOwnerObjects { return ErrLimit }
-	if o.Content==nil { o.Content=[]byte{} }
-	result, err := t.tx.ExecContext(t.ctx, "INSERT INTO local_openai_objects(id,api_key_id,group_id,kind,metadata,content,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(api_key_id,group_id,kind,id) DO UPDATE SET metadata=EXCLUDED.metadata,content=EXCLUDED.content,expires_at=EXCLUDED.expires_at WHERE local_openai_objects.api_key_id=EXCLUDED.api_key_id AND local_openai_objects.group_id=EXCLUDED.group_id AND local_openai_objects.kind=EXCLUDED.kind",o.ID,t.owner.KeyID,t.owner.GroupID,o.Kind,string(o.Metadata),o.Content,o.Created,o.Expires)
-	if err != nil { return err }
+	err := t.tx.QueryRowContext(t.ctx, "SELECT COALESCE(SUM(octet_length(content)+octet_length(metadata::text)),0),COUNT(*) FROM local_openai_objects WHERE api_key_id=$1 AND NOT (group_id=$3 AND kind=$4 AND id=$2)", t.owner.KeyID, o.ID, t.owner.GroupID, o.Kind).Scan(&bytes, &count)
+	if err != nil {
+		return err
+	}
+	if bytes+int64(len(o.Content)+len(o.Metadata)) > maxOwnerBytes || count >= maxOwnerObjects {
+		return ErrLimit
+	}
+	if o.Content == nil {
+		o.Content = []byte{}
+	}
+	result, err := t.tx.ExecContext(t.ctx, "INSERT INTO local_openai_objects(id,api_key_id,group_id,kind,metadata,content,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(api_key_id,group_id,kind,id) DO UPDATE SET metadata=EXCLUDED.metadata,content=EXCLUDED.content,expires_at=EXCLUDED.expires_at WHERE local_openai_objects.api_key_id=EXCLUDED.api_key_id AND local_openai_objects.group_id=EXCLUDED.group_id AND local_openai_objects.kind=EXCLUDED.kind", o.ID, t.owner.KeyID, t.owner.GroupID, o.Kind, string(o.Metadata), o.Content, o.Created, o.Expires)
+	if err != nil {
+		return err
+	}
 	n, err := result.RowsAffected()
-	if err == nil && n != 1 { return ErrNotFound }
+	if err == nil && n != 1 {
+		return ErrNotFound
+	}
 	return err
 }
 
-func (t *Tx) Delete(kind,id string) error {
-	result,err:=t.tx.ExecContext(t.ctx,"DELETE FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4",t.owner.KeyID,t.owner.GroupID,kind,id)
-	if err!=nil{return err}
-	n,err:=result.RowsAffected()
-	if err==nil && n!=1{return ErrNotFound}
+func (t *Tx) Delete(kind, id string) error {
+	result, err := t.tx.ExecContext(t.ctx, "DELETE FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4", t.owner.KeyID, t.owner.GroupID, kind, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrNotFound
+	}
 	return err
 }

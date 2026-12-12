@@ -55,6 +55,6 @@ upstream model or a native variation contract.
   pagination, cross-key delete denial, rollback, expired uploads and deletion.
 - No live ChatGPT Web credentials, authorized Web protocol, or live model list
   are available. No live-provider acceptance is claimed.
-- Local environment lacks the Go compiler required by backend/go.mod; the
-  existing GitHub Actions workflow is the compilation/test/lint gate. This
-  draft is not a release or production acceptance.
+- The exact Go 1.27.5 toolchain was obtained from the release used by CI.
+  The existing GitHub Actions workflow remains the compilation/test/lint gate.
+  This draft is not a release or production acceptance.

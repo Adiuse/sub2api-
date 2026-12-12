@@ -3,9 +3,9 @@ package handler
 import (
 	"database/sql"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 

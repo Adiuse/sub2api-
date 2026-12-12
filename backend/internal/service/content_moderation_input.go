@@ -3,10 +3,10 @@ package service
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"io"
-	"mime"
 	"fmt"
+	"io"
 	"math/big"
+	"mime"
 	"strings"
 	"unicode/utf8"
 
@@ -523,7 +523,7 @@ func isModerationInlineTextMediaType(mediaType string) bool {
 func validModerationInlineBase64(data string) bool {
 	decoder := base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(data))
 	n, err := io.Copy(io.Discard, decoder)
-	return err == nil && n <= localopenai.MaxFileBytes
+	return err == nil && n > 0 && n <= localopenai.MaxFileBytes
 }
 
 func addGeminiModerationImage(images *[]string, part gjson.Result) {

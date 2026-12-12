@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -212,4 +213,38 @@ func (h *OpenAIGatewayHandler) writeCodexModelsResponse(c *gin.Context, group *s
 		h.gatewayService.RecordCodexModelsManifestETag(group.ID, manifest)
 	}
 	writeOpenAIModelsResponse(c, manifest)
+}
+
+
+// ChatGPTWebModels exposes the authenticated ChatGPT Web model catalog separately
+// from the Codex manifest endpoint.
+func (h *OpenAIGatewayHandler) ChatGPTWebModels(c *gin.Context) {
+	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+	if !ok || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformOpenAI {
+		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "An OpenAI API key group is required")
+		return
+	}
+	selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
+		c.Request.Context(), apiKey.GroupID, "", "", "",
+		nil, service.OpenAIUpstreamTransportAny,
+		service.OpenAIEndpointCapabilityChatGPTWeb, false, false, false,
+		service.PlatformOpenAI,
+	)
+	if err != nil || selection == nil || selection.Account == nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No eligible ChatGPT Web OAuth account is available")
+		return
+	}
+	if selection.ReleaseFunc != nil {
+		defer selection.ReleaseFunc()
+	}
+	models, err := h.gatewayService.FetchChatGPTWebModels(c.Request.Context(), selection.Account)
+	if err != nil {
+		h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Failed to retrieve ChatGPT Web model catalog")
+		return
+	}
+	data := make([]gin.H, 0, len(models))
+	for _, model := range models {
+		data = append(data, gin.H{"id": model.ID, "object": "model", "owned_by": "openai", "name": model.Name})
+	}
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
 }

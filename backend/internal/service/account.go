@@ -95,6 +95,7 @@ const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 
 const (
 	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
+	OpenAIEndpointCapabilityChatGPTWeb OpenAIEndpointCapability = "chatgpt_web"
 	OpenAIEndpointCapabilityEmbeddings      OpenAIEndpointCapability = "embeddings"
 	OpenAIEndpointCapabilityAlphaSearch     OpenAIEndpointCapability = "alpha_search"
 	OpenAIEndpointCapabilityLive            OpenAIEndpointCapability = "live"
@@ -2057,6 +2058,9 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	if capability == "" {
 		return true
+	}
+	if capability == OpenAIEndpointCapabilityChatGPTWeb {
+		return a.Platform == PlatformOpenAI && a.IsOpenAIOAuth() && !a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity()
 	}
 	if !a.IsOpenAICompatible() {
 		return false

@@ -75,6 +75,10 @@ func RegisterGatewayRoutes(
 		dispatchCodexModelsGateway(c, h.OpenAIGateway.CodexModels, h.Gateway.CodexModels)
 	}
 	modelsHandler := func(c *gin.Context) {
+		if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Models")), "true") {
+			h.OpenAIGateway.ChatGPTWebModels(c)
+			return
+		}
 		// The download UI selects the manifest format without pinning a client
 		// version; the service then uses its automatically maintained identity.
 		if c.Query("format") == "codex" || c.Query("client_version") != "" {
@@ -200,14 +204,6 @@ func RegisterGatewayRoutes(
 	}
 
 	// API网关（Claude API兼容）
-	// Local object operations have no upstream model to route or bill.
-	// They still traverse the same body limit, API-key authentication,
-	// group assignment and request logging as the existing gateway.
-	if h.LocalOpenAI != nil {
-		local := r.Group("/v1", groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
-		h.LocalOpenAI.Register(local)
-	}
-
 	gateway := r.Group("/v1")
 	gateway.Use(groupBodyLimit)
 	gateway.Use(clientRequestID)
@@ -215,14 +211,10 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
-	gateway.Use(handler.PrepareImageVariation)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
-	if h.LocalOpenAI != nil {
-		gateway.Use(h.LocalOpenAI.ResolveFileReferences(cfg.Gateway.MaxBodySize))
-	}
 	{
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {
@@ -244,15 +236,8 @@ func RegisterGatewayRoutes(
 		gateway.POST("/live", h.OpenAIGateway.Live)
 		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
 		// OpenAI Responses API: auto-route based on group platform
-		responsesHandler := func(c *gin.Context) {
-			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
-		}
 		gateway.POST("/responses", func(c *gin.Context) {
-			if h.LocalOpenAI != nil && getGroupPlatform(c) == service.PlatformOpenAI {
-				h.LocalOpenAI.WrapResponses(responsesHandler)(c)
-				return
-			}
-			responsesHandler(c)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		})
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
@@ -280,7 +265,6 @@ func RegisterGatewayRoutes(
 		})
 		gateway.POST("/images/generations", imagesHandler)
 		gateway.POST("/images/edits", imagesHandler)
-		gateway.POST("/images/variations", imagesHandler)
 		gateway.POST("/images/generations/async", h.AsyncImage.Submit)
 		gateway.POST("/images/edits/async", h.AsyncImage.Submit)
 		gateway.GET("/images/tasks/:task_id", h.AsyncImage.Get)

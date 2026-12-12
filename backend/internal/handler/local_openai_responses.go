@@ -628,6 +628,10 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			convID = ref.ID
 		}
 		localConv := strings.HasPrefix(convID, "conv_local_")
+		if localConv && c.GetHeader(localLongContextHeader) != "" {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
 		if !localConv && !store {
 			next(c)
 			return

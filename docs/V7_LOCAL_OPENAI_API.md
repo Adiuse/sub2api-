@@ -19,14 +19,14 @@ for actual generation.
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go; pkg/localopenai/blob.go; migration 256 | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; uploads up to 8 GiB with bounded 1 MiB SQL chunks and 64 MiB parts; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
-| Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction, including user image file IDs as inline image_url; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
+| Very long text via attachments and chunk aggregation | handler/local_openai_attachments.go; local_openai_long_context.go; pkg/localopenai/long_context.go; migration 257 | Explicit local file_id becomes inline file_data; opt-in long user text becomes an inline UTF-8 text file. Scoped long-context Batch splits a text file, executes each chunk, then runs a final synthesis over complete text results. Attachment routing requires positively configured native Responses capability. No claim of exceeding a model's context window |
 | Text Batch | handler/local_openai_batch.go; pkg/localopenai/batch.go; migration 255 | Scoped create/list/get/cancel, immutable JSONL input, 24-hour window, cross-replica claims/leases, ordinary gateway dispatch, terminal output/error Files, bounded local quota and no automatic redispatch after an ambiguous interruption. Unit and integration fixtures; no live acceptance claimed |
 | Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1–10 (subject to the existing native image capability/scheduler), b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
 
 ## ChatGPT Web requirements and authentication
 
 The Web transport is isolated from Codex and is selected only when the caller
-explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream and store; unsupported parameters are rejected. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks the adapter's estimated usage. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
+explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream and store; unsupported parameters are rejected. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks estimated usage on both Chat Completions and Responses, in unary and streaming modes. Unknown Web Chat fields are rejected rather than silently ignored. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The retry
 compares against the exact bearer token used by the rejected request, not an
 older scheduler snapshot or a mutable Account pointer. The request
@@ -103,6 +103,43 @@ Files, staging rows are deleted and reservations are released. Terminal jobs
 and result files are retained 30 days. These local resource limits are
 deliberate and not advertised as full public Batch service capacity.
 
+## Long-context request extensions
+
+For ordinary OpenAI Chat Completions and Responses (including root aliases),
+send `X-Sub2API-Long-Context: attachment` to convert user text parts of at
+least 64 KiB into inline UTF-8 text attachments, preserving original bytes,
+short task instructions and other roles. The gateway still enforces its body
+budget and the 25 MiB local attachment cap. This is an explicit representation
+change, not transparent model context expansion. It is rejected for the private
+text-only Web transport and local conversation replay, rather than changing
+previously stored history silently.
+
+Local file-data rewriting, including explicit local file IDs, marks the
+request for scheduling to a native OpenAI API-key account with positive
+Responses endpoint support and operator-confirmed account extra
+`openai_local_file_input_confirmed: true`. This flag is an operator assertion
+based on testing the account's models, not an automatic provider discovery
+claim. Unknown, Web/OAuth, non-OpenAI and incompatible conversion paths are
+not eligible; local image references retain the pre-existing image path.
+The flag is preserved in the scheduling projection.
+
+For text requiring multiple model calls, POST `/v1/sub2api/long-context/batches`
+with `input_file_id` (local UTF-8 file, purpose user_data or assistants),
+`endpoint` (/v1/responses or /v1/chat/completions), `completion_window` (24h),
+`model`, `chunk_task`, and `aggregate_task`. Optional `chunk_bytes` defaults
+to 32768 (1024–131072); `aggregate_bytes` defaults to 262144 (4096–2097152).
+The user chooses these bounds for the model; they are byte limits, not
+token guarantees. All source bytes are retained in order, with chunk
+boundaries at valid UTF-8 and nearby newlines when available. Migration 257
+designates precisely one final reducer item. The worker performs map requests
+through the ordinary gateway, then claims the aggregation request only when
+all chunks have complete text output. Rejected, interrupted, incomplete,
+nontext or oversize chunks/results prevent synthesis and appear in the error
+file, rather than silently dropping context. The ordered output JSONL includes
+each chunk and the final `aggregate` item; ordinary Batch get/list/cancel
+apply. The map and reduce calls are separately billable; this is not a
+lossless semantic substitute for a single full-context inference.
+
 ## Verification
 
 - Unit: local upload part ordering, duplicate/missing parts and cancellation;
@@ -121,7 +158,10 @@ deliberate and not advertised as full public Batch service capacity.
   integration fixtures cover cross-key denial, replica claim exclusion, late
   completion denial, cancellation and output/error finalization. Chunked
   upload integration fixtures cover ordered download, checksum rollback,
-  scoped access, and cascading deletion. Execution against a live PostgreSQL
+  scoped access, and cascading deletion. Long-context unit fixtures cover
+  byte-exact attachment conversion, UTF-8 splitting, ordered aggregation,
+  incomplete result rejection and fail-closed file capability; the integration
+  fixture claims the final reducer after map results commit. Execution against a live PostgreSQL
   deployment and full-size throughput/retention validation remain required.
 - PostgreSQL integration: isolation between keys in the same group, scoped
   pagination, Files purpose filtering and both cursor directions, cross-key delete denial, rollback, expired uploads and deletion. Scheduled retention
@@ -177,7 +217,8 @@ Release blockers and limitations must not be represented as implemented:
 - Long-context automation must not promise to exceed a model's own context
   window. Local attachment resolution does not make Web or other providers
   support files. Inline UTF-8 plain-text and image attachments are included in the existing current-user moderation extraction; format-specific binary document extraction and live policy acceptance are not established. Automatic prompt-to-file conversion and chunk aggregation
-  remain unimplemented.
+  are implemented as explicit opt-in local extensions above; no live provider
+  compatibility or arbitrary-context accuracy is asserted.
 - Text Batch is implemented for self-contained, non-streaming text requests
   through Chat Completions and Responses; live-provider and PostgreSQL
   acceptance remain pending. The bounded local worker is not the public

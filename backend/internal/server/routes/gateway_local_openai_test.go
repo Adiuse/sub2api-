@@ -47,9 +47,14 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 	}})
 	// The newly registered object GET and DELETE routes must coexist with
 	// the existing Responses POST and WebSocket handlers and require auth.
-	for _, path := range []string{"/v1/files", "/v1/responses/resp_test", "/v1/conversations/conv_local_test/items"} {
+	for _, path := range []string{"/v1/files", "/v1/responses/resp_test", "/v1/conversations/conv_local_test/items", "/v1/batches", "/v1/batches/batch_local_test"} {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusUnauthorized, rec.Code, path)
+	}
+	for _, path := range []string{"/v1/batches", "/v1/batches/batch_local_test/cancel", "/v1/sub2api/long-context/batches", "/v1/uploads/upload_local_test/parts"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}")))
 		require.Equal(t, http.StatusUnauthorized, rec.Code, path)
 	}
 	// Both local generation hooks must execute before the upstream handler.

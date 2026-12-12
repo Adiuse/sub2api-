@@ -187,21 +187,48 @@ func (s *Store) ListBatches(ctx context.Context, owner Owner, after string, limi
 	return out, rows.Err()
 }
 func (s *Store) CreateBatch(ctx context.Context, owner Owner, fileID, endpoint, clientIP string, metadata json.RawMessage) (Batch, error) {
+	return s.createBatch(ctx, owner, fileID, endpoint, clientIP, metadata, false, func(file Object) ([]BatchLine, error) {
+		var meta struct {
+			Purpose string `json:"purpose"`
+		}
+		if json.Unmarshal(file.Metadata, &meta) != nil || meta.Purpose != "batch" {
+			return nil, ErrInvalid
+		}
+		return ParseBatchInput(file.Content, endpoint)
+	})
+}
+
+// CreateLongContextBatch snapshots text chunks and one final reducer. The
+// same durable worker performs all billed requests in sequence.
+func (s *Store) CreateLongContextBatch(ctx context.Context, owner Owner, fileID, endpoint, clientIP string, metadata json.RawMessage, req LongContextRequest) (Batch, error) {
+	return s.createBatch(ctx, owner, fileID, endpoint, clientIP, metadata, true, func(file Object) ([]BatchLine, error) {
+		var meta struct {
+			Purpose string `json:"purpose"`
+		}
+		if json.Unmarshal(file.Metadata, &meta) != nil || (meta.Purpose != "user_data" && meta.Purpose != "assistants") {
+			return nil, ErrInvalid
+		}
+		return buildLongContextLines(file.Content, endpoint, req)
+	})
+}
+
+func (s *Store) createBatch(ctx context.Context, owner Owner, fileID, endpoint, clientIP string, metadata json.RawMessage, reduce bool, prepare func(Object) ([]BatchLine, error)) (Batch, error) {
 	var id string
 	err := s.Mutate(ctx, owner, func(t *Tx) error {
 		file, err := t.Get("file", fileID)
 		if err != nil {
 			return err
 		}
-		var meta struct {
-			Purpose string `json:"purpose"`
-		}
-		if json.Unmarshal(file.Metadata, &meta) != nil || meta.Purpose != "batch" {
-			return ErrInvalid
-		}
-		lines, err := ParseBatchInput(file.Content, endpoint)
+		lines, err := prepare(file)
 		if err != nil {
 			return err
+		}
+		snapshotBytes := 0
+		for _, line := range lines {
+			snapshotBytes += len(line.Body) + len(line.CustomID)
+		}
+		if snapshotBytes > MaxFileBytes {
+			return ErrLimit
 		}
 		// The owner row is locked; reservations participate in the same quota
 		// as ordinary objects. This also reserves the eventual output files.
@@ -212,7 +239,7 @@ func (s *Store) CreateBatch(ctx context.Context, owner Owner, fileID, endpoint, 
 		if active >= 2 || jobs >= maxOwnerObjects {
 			return ErrLimit
 		}
-		reserve := int64(len(file.Content) + MaxBatchOutputBytes + (1 << 20))
+		reserve := int64(snapshotBytes + MaxBatchOutputBytes + (1 << 20))
 		used, count, err := t.usage("", "")
 		if err != nil {
 			return err
@@ -228,7 +255,7 @@ func (s *Store) CreateBatch(ctx context.Context, owner Owner, fileID, endpoint, 
 			return err
 		}
 		for i, line := range lines {
-			if _, err = t.tx.ExecContext(ctx, "INSERT INTO local_openai_text_batch_items(batch_id,ordinal,custom_id,body,state) VALUES($1,$2,$3,$4,'pending')", id, i, line.CustomID, []byte(line.Body)); err != nil {
+			if _, err = t.tx.ExecContext(ctx, "INSERT INTO local_openai_text_batch_items(batch_id,ordinal,custom_id,body,state,is_reducer) VALUES($1,$2,$3,$4,'pending',$5)", id, i, line.CustomID, []byte(line.Body), reduce && i == len(lines)-1); err != nil {
 				return err
 			}
 		}
@@ -311,7 +338,8 @@ func (s *Store) ClaimBatch(ctx context.Context) (*BatchClaim, error) {
 		}
 		return nil, tx.Commit()
 	}
-	err = tx.QueryRowContext(ctx, "SELECT ordinal,custom_id,body FROM local_openai_text_batch_items WHERE batch_id=$1 AND state='pending' ORDER BY ordinal LIMIT 1", c.BatchID).Scan(&c.Ordinal, &c.CustomID, &c.Body)
+	var isReducer bool
+	err = tx.QueryRowContext(ctx, "SELECT ordinal,custom_id,body,is_reducer FROM local_openai_text_batch_items WHERE batch_id=$1 AND state='pending' ORDER BY ordinal LIMIT 1", c.BatchID).Scan(&c.Ordinal, &c.CustomID, &c.Body, &isReducer)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.Finalize = true
 		_, err = tx.ExecContext(ctx, "UPDATE local_openai_text_batches SET next_action_at=NOW()+INTERVAL '30 seconds' WHERE id=$1", c.BatchID)
@@ -322,6 +350,62 @@ func (s *Store) ClaimBatch(ctx context.Context) (*BatchClaim, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if isReducer {
+		var reducer longReducer
+		if err = json.Unmarshal(c.Body, &reducer); err != nil {
+			return nil, err
+		}
+		rows, e := tx.QueryContext(ctx, "SELECT state,result FROM local_openai_text_batch_items WHERE batch_id=$1 AND ordinal<$2 ORDER BY ordinal", c.BatchID, c.Ordinal)
+		if e != nil {
+			return nil, e
+		}
+		var parts []string
+		var total int
+		code := ""
+		for rows.Next() {
+			var state string
+			var line []byte
+			if e = rows.Scan(&state, &line); e != nil {
+				_ = rows.Close()
+				return nil, e
+			}
+			if state != "completed" {
+				code = "chunk_failed"
+				break
+			}
+			text, decodeErr := chunkResultText(c.Endpoint, line)
+			if decodeErr != nil {
+				code = "non_text_or_incomplete_chunk"
+				break
+			}
+			total += len(text)
+			if total > reducer.MaxBytes {
+				code = "aggregation_limit"
+				break
+			}
+			parts = append(parts, text)
+		}
+		e = rows.Err()
+		_ = rows.Close()
+		if e != nil {
+			return nil, e
+		}
+		if code == "" {
+			c.Body, e = reduceContextBody(c.Endpoint, reducer, parts)
+			if e != nil {
+				code = "aggregation_limit"
+			}
+		}
+		if code != "" {
+			if _, e = tx.ExecContext(ctx, "UPDATE local_openai_text_batch_items SET state='failed',failure_code=$3,body='' WHERE batch_id=$1 AND ordinal=$2 AND state='pending'", c.BatchID, c.Ordinal, code); e != nil {
+				return nil, e
+			}
+			if _, e = tx.ExecContext(ctx, "UPDATE local_openai_text_batches SET next_action_at=NOW(),failed=(SELECT COUNT(*) FROM local_openai_text_batch_items WHERE batch_id=$1 AND state='failed') WHERE id=$1", c.BatchID); e != nil {
+				return nil, e
+			}
+			return nil, tx.Commit()
+		}
 	}
 	c.Token, err = ID("claim_")
 	if err != nil {

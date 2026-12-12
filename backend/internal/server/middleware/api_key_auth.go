@@ -64,7 +64,8 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 	return func(c *gin.Context) {
 		var apiKey *service.APIKey
 		var err error
-		if identity, ok := c.Request.Context().Value(localBatchAuthContextKey{}).(localBatchAuthIdentity); ok {
+		identity, batchDispatch := c.Request.Context().Value(localBatchAuthContextKey{}).(localBatchAuthIdentity)
+		if batchDispatch {
 			// Exactly the ordinary generation endpoints, never an admin or local mutation.
 			if c.Request.Method != http.MethodPost || (c.Request.URL.Path != "/v1/chat/completions" && c.Request.URL.Path != "/v1/responses") || identity.keyID <= 0 || identity.groupID <= 0 {
 				AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid batch identity")
@@ -141,7 +142,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		if err != nil {
 			if errors.Is(err, service.ErrAPIKeyNotFound) {
-				recordInvalidAuthFailure(c, apiKeyService)
+				if !batchDispatch {
+					recordInvalidAuthFailure(c, apiKeyService)
+				}
 				MarkIngressRejected(c, IngressRejectInvalidAPIKey)
 				AbortWithError(c, 401, "INVALID_API_KEY", "Invalid API key")
 				return

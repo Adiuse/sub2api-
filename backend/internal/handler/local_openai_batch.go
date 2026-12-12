@@ -67,6 +67,59 @@ func (h *LocalOpenAIHandler) createBatch(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, b)
 }
+
+// The local extension accepts a plain-text file, performs independent map
+// requests, and runs one explicit final synthesis through the same queue.
+func (h *LocalOpenAIHandler) createLongContextBatch(c *gin.Context) {
+	owner, ok := h.batchOwner(c)
+	if !ok {
+		return
+	}
+	if h.batch == nil {
+		localError(c, errors.New("batch worker unavailable"))
+		return
+	}
+	var req struct {
+		InputFileID      string            `json:"input_file_id"`
+		Endpoint         string            `json:"endpoint"`
+		CompletionWindow string            `json:"completion_window"`
+		Model            string            `json:"model"`
+		ChunkTask        string            `json:"chunk_task"`
+		AggregateTask    string            `json:"aggregate_task"`
+		ChunkBytes       int               `json:"chunk_bytes"`
+		AggregateBytes   int               `json:"aggregate_bytes"`
+		Metadata         map[string]string `json:"metadata"`
+	}
+	if localDecode(c, &req) != nil || req.CompletionWindow != "24h" || req.InputFileID == "" {
+		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	if req.ChunkBytes == 0 {
+		req.ChunkBytes = localopenai.DefaultChunkBytes
+	}
+	if req.AggregateBytes == 0 {
+		req.AggregateBytes = localopenai.DefaultAggregateBytes
+	}
+	meta, err := localopenai.ValidateBatchMetadata(req.Metadata)
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	clientIP := ip.GetSecurityClientIP(c, h.batch.trustForwarded)
+	if net.ParseIP(clientIP) == nil {
+		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	b, err := h.store.CreateLongContextBatch(c.Request.Context(), owner, req.InputFileID, req.Endpoint, clientIP, meta, localopenai.LongContextRequest{
+		Model: req.Model, ChunkTask: req.ChunkTask, AggregateTask: req.AggregateTask, ChunkBytes: req.ChunkBytes, AggregateBytes: req.AggregateBytes,
+	})
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	c.JSON(200, b)
+}
+
 func (h *LocalOpenAIHandler) getBatch(c *gin.Context) {
 	owner, ok := h.batchOwner(c)
 	if !ok {
@@ -258,7 +311,10 @@ func dispatchLocalBatch(parent context.Context, router http.Handler, claim local
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	if ctx.Err() != nil {
-		return localopenai.BatchResult{ErrorCode: "batch_expired"}
+		if !time.Now().Before(claim.Deadline) {
+			return localopenai.BatchResult{ErrorCode: "batch_expired"}
+		}
+		return localopenai.BatchResult{ErrorCode: "interrupted"}
 	}
 	ctx = middleware2.WithLocalBatchAuth(ctx, claim.Owner.KeyID, claim.Owner.GroupID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, claim.Endpoint, bytes.NewReader(claim.Body))

@@ -987,6 +987,7 @@ func (h *LocalOpenAIHandler) deleteItem(c *gin.Context) {
 
 func (h *LocalOpenAIHandler) Register(r *gin.RouterGroup) {
 	r.POST("/batches", h.createBatch)
+	r.POST("/sub2api/long-context/batches", h.createLongContextBatch)
 	r.GET("/batches", h.listBatches)
 	r.GET("/batches/:id", h.getBatch)
 	r.POST("/batches/:id/cancel", h.cancelBatch)

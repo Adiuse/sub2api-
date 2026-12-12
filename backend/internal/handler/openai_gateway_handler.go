@@ -742,6 +742,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 	if useChatGPTWeb {
 		requiredCapability = service.OpenAIEndpointCapabilityChatGPTWeb
+	} else if c.GetBool(localFileInputContextKey) {
+		requiredCapability = service.OpenAIEndpointCapabilityLocalFileInput
 	}
 	imageSizeRouted := imageIntent && requestPlatform == service.PlatformOpenAI
 	imageSize := ""

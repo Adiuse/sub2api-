@@ -208,6 +208,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				if useChatGPTWeb {
 					return service.OpenAIEndpointCapabilityChatGPTWeb
 				}
+				if c.GetBool(localFileInputContextKey) {
+					return service.OpenAIEndpointCapabilityLocalFileInput
+				}
 				return service.OpenAIEndpointCapabilityChatCompletions
 			}(),
 			false,

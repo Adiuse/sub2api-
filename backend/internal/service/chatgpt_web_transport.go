@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -209,8 +210,14 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
 	var request chatGPTWebChatRequest
-	if err := json.Unmarshal(body, &request); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(body) {
 		writeChatGPTWebClientError(c, http.StatusBadRequest, "Failed to parse ChatGPT Web chat request")
+		return nil, errors.New("invalid ChatGPT Web chat request")
+	}
+	if err := decoder.Decode(&request); err != nil {
+		writeChatGPTWebClientError(c, http.StatusBadRequest, "Invalid or unsupported ChatGPT Web chat field")
 		return nil, err
 	}
 	request.Model = strings.TrimSpace(request.Model)
@@ -264,6 +271,9 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		Stream:           request.Stream,
 	}
 
+	// Web does not return the official API usage contract. Mark estimates
+	// on both unary and streaming Chat Completions as on the Responses adapter.
+	c.Header("X-Sub2API-Usage-Estimated", "true")
 	var output strings.Builder
 	var firstToken *int
 	if request.Stream {

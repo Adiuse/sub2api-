@@ -195,3 +195,32 @@ func TestChatGPTWebPartialUnaryDoesNotSucceedOrFailOver(t *testing.T) {
 	require.False(t, c.Writer.Written())
 	require.Equal(t, 1, upstream.calls)
 }
+
+func TestChatGPTWebStrictFieldsAndEstimatedUsage(t *testing.T) {
+	svc, upstream, _, oauthService, account := newChatGPTWebRefreshTestService()
+	defer oauthService.Stop()
+	for _, tc := range []struct {
+		body    string
+		success bool
+	}{
+		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"seed":42}`, false},
+		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"modalities":["audio"]}`, false},
+		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}]}`, true},
+		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"stream":true}`, true},
+	} {
+		before := upstream.calls
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+		_, err := svc.ForwardChatGPTWeb(c.Request.Context(), c, account, []byte(tc.body), "")
+		if tc.success {
+			require.NoError(t, err)
+			require.Equal(t, "true", w.Header().Get("X-Sub2API-Usage-Estimated"))
+			require.Equal(t, before+1, upstream.calls)
+		} else {
+			require.Error(t, err)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Equal(t, before, upstream.calls)
+		}
+	}
+}

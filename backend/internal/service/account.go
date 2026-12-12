@@ -96,9 +96,12 @@ const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 const (
 	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
 	OpenAIEndpointCapabilityChatGPTWeb      OpenAIEndpointCapability = "chatgpt_web"
-	OpenAIEndpointCapabilityEmbeddings      OpenAIEndpointCapability = "embeddings"
-	OpenAIEndpointCapabilityAlphaSearch     OpenAIEndpointCapability = "alpha_search"
-	OpenAIEndpointCapabilityLive            OpenAIEndpointCapability = "live"
+	// Local file inlining is intentionally fail-closed: only operator-observed
+	// native OpenAI Responses accounts are eligible.
+	OpenAIEndpointCapabilityLocalFileInput OpenAIEndpointCapability = "local_file_input"
+	OpenAIEndpointCapabilityEmbeddings     OpenAIEndpointCapability = "embeddings"
+	OpenAIEndpointCapabilityAlphaSearch    OpenAIEndpointCapability = "alpha_search"
+	OpenAIEndpointCapabilityLive           OpenAIEndpointCapability = "live"
 	// OpenAIEndpointCapabilityGrokMediaGeneration keeps image/video generation
 	// away from Grok accounts that are explicitly disabled or whose billing
 	// entitlement probe was forbidden. Video status lookups intentionally do not
@@ -111,6 +114,8 @@ const (
 	// 调度，避免把请求调度到会在 forward 阶段被降级为 Chat Completions 的账号（#4417）。
 	OpenAIEndpointCapabilityResponses OpenAIEndpointCapability = "responses"
 )
+
+const AccountExtraOpenAILocalFileInput = "openai_local_file_input_confirmed"
 
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
 
@@ -2062,6 +2067,13 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	if capability == OpenAIEndpointCapabilityChatGPTWeb {
 		return a.Platform == PlatformOpenAI && a.IsOpenAIOAuth() &&
 			!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() && !a.IsCredentialShadow()
+	}
+	if capability == OpenAIEndpointCapabilityLocalFileInput {
+		confirmed, _ := a.Extra[AccountExtraOpenAILocalFileInput].(bool)
+		return confirmed && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
+			!a.IsCredentialShadow() && !a.routesByModel() && !a.IsAdaptiveAPIProtocol() && !a.IsAnthropicProtocol() &&
+			openai_compat.ResolveResponsesSupport(a.Extra) == openai_compat.ResponsesSupportYes &&
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
 	}
 	if !a.IsOpenAICompatible() {
 		return false

@@ -58,6 +58,10 @@ func localOpenAIImageMediaType(ctx context.Context, data []byte) (string, error)
 	return mediaType, nil
 }
 
+// This flag is set only by successful local attachment rewriting, never
+// directly by a caller header. The account scheduler filters native capability.
+const localFileInputContextKey = "sub2api.local_openai.file_input"
+
 // ResolveFileReferences expands only locally issued file IDs in supported
 // OpenAI message content. The existing gateway still selects the provider and
 // decides whether that provider accepts inline files.
@@ -71,6 +75,10 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 		}
 		key, ok := middleware2.GetAPIKeyFromContext(c)
 		if !ok || key == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI {
+			if strings.TrimSpace(c.GetHeader(localLongContextHeader)) != "" {
+				localError(c, localopenai.ErrInvalid)
+				return
+			}
 			next(c)
 			return
 		}
@@ -79,6 +87,15 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
+		rewritten, err := localLongAttachment(c, body, maxBodySize)
+		if err != nil {
+			localError(c, err)
+			return
+		}
+		if !bytes.Equal(body, rewritten) {
+			c.Set(localFileInputContextKey, true)
+		}
+		body = rewritten
 		replaceLocalBody(c, body)
 		if !bytes.Contains(body, []byte("file_local_")) && !bytes.Contains(body, []byte("\\u")) {
 			next(c)
@@ -145,6 +162,10 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				if !strings.HasPrefix(id, "file_local_") {
 					continue
 				}
+				if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+					localError(c, localopenai.ErrInvalid)
+					return
+				}
 				if len(file["file_data"]) != 0 || len(file["file_url"]) != 0 || (typ == "input_image" && len(file["image_url"]) != 0) {
 					localError(c, localopenai.ErrInvalid)
 					return
@@ -186,6 +207,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				if typ == "input_image" {
 					file["image_url"], err = json.Marshal(data)
 				} else {
+					c.Set(localFileInputContextKey, true)
 					file["file_data"], err = json.Marshal(data)
 					if err == nil {
 						file["filename"], err = json.Marshal(meta.Filename)

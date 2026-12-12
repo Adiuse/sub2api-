@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -250,6 +251,37 @@ func TestLocalOpenAITextBatchLifecycle(t *testing.T) {
 	var reserved int64
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT SUM(reserved_bytes) FROM local_openai_text_batches WHERE api_key_id=$1", owner.KeyID).Scan(&reserved))
 	require.Zero(t, reserved)
+
+	// The long-context extension claims one final aggregation only after all
+	// ordered map responses commit, and sends it through ordinary dispatch.
+	textFile := localopenai.Object{ID: "file_local_text_" + suffix, Kind: "file", Metadata: json.RawMessage(`{"purpose":"user_data"}`), Content: []byte(strings.Repeat("document ", 200)), Created: time.Now()}
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.Put(textFile) }))
+	longJob, err := s.CreateLongContextBatch(ctx, owner, textFile.ID, "/v1/responses", "192.0.2.1", json.RawMessage("{}"), localopenai.LongContextRequest{Model: "gpt", ChunkTask: "map task", AggregateTask: "merge results", ChunkBytes: 1024, AggregateBytes: 4096})
+	require.NoError(t, err)
+	require.Equal(t, 3, longJob.RequestCounts.Total)
+	for _, want := range []string{"chunk-000001", "chunk-000002", "aggregate"} {
+		step, err := s.ClaimBatch(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, step)
+		require.Equal(t, longJob.ID, step.BatchID)
+		require.Equal(t, want, step.CustomID)
+		if want == "aggregate" {
+			require.Contains(t, string(step.Body), "merge results")
+			require.Contains(t, string(step.Body), "chunk-000001")
+			require.Contains(t, string(step.Body), "chunk-000002")
+		}
+		body, err := json.Marshal(map[string]any{"status": "completed", "output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": want}}}}})
+		require.NoError(t, err)
+		require.NoError(t, s.FinishBatchItem(ctx, *step, localopenai.BatchResult{Status: 200, Body: body}))
+	}
+	final, err = s.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, final)
+	require.True(t, final.Finalize)
+	require.NoError(t, s.FinalizeBatch(ctx, *final))
+	longJob, err = s.GetBatch(ctx, owner, longJob.ID)
+	require.NoError(t, err)
+	require.Equal(t, 3, longJob.RequestCounts.Completed)
 }
 
 func TestLocalOpenAIChunkedUpload(t *testing.T) {

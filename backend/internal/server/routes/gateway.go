@@ -200,6 +200,14 @@ func RegisterGatewayRoutes(
 	}
 
 	// API网关（Claude API兼容）
+	// Local object operations have no upstream model to route or bill.
+	// They still traverse the same body limit, API-key authentication,
+	// group assignment and request logging as the existing gateway.
+	if h.LocalOpenAI != nil {
+		local := r.Group("/v1", groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
+		h.LocalOpenAI.Register(local)
+	}
+
 	gateway := r.Group("/v1")
 	gateway.Use(groupBodyLimit)
 	gateway.Use(clientRequestID)
@@ -207,21 +215,14 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
-	// Local object operations have no upstream model to route or bill.
-	// They still traverse the same body limit, API-key authentication,
-	// group assignment and request logging as the existing gateway.
-	if h.LocalOpenAI != nil {
-		local := gateway.Group("", requireGroupAnthropic)
-		h.LocalOpenAI.Register(local)
-	}
 	gateway.Use(handler.PrepareImageVariation)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
+	gateway.Use(compositeTarget)
+	gateway.Use(requireGroupAnthropic)
 	if h.LocalOpenAI != nil {
 		gateway.Use(h.LocalOpenAI.ResolveFileReferences(cfg.Gateway.MaxBodySize))
 	}
-	gateway.Use(compositeTarget)
-	gateway.Use(requireGroupAnthropic)
 	{
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {

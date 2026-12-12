@@ -94,12 +94,20 @@ func (w *responseStreamCaptureWriter) Write(p []byte) (int, error) {
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
-	w.pending = append(w.pending, p...)
-	if err := w.processFrames(); err != nil {
-		w.writeErr = err
-		return 0, err
+	written := len(p)
+	for len(p) > 0 {
+		chunkSize := len(p)
+		if chunkSize > 64<<10 {
+			chunkSize = 64 << 10
+		}
+		w.pending = append(w.pending, p[:chunkSize]...)
+		if err := w.processFrames(); err != nil {
+			w.writeErr = err
+			return 0, err
+		}
+		p = p[chunkSize:]
 	}
-	return len(p), nil
+	return written, nil
 }
 
 func (w *responseStreamCaptureWriter) processFrames() error {

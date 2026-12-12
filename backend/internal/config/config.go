@@ -1067,12 +1067,12 @@ type GatewayConfig struct {
 	ResponseHeaderTimeout int `mapstructure:"response_header_timeout"`
 	// OpenAIResponseHeaderTimeout: OpenAI/Codex 上游等待响应头的超时时间（秒），0表示无超时
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
-	OpenAIResponseHeaderTimeout         int  `mapstructure:"openai_response_header_timeout"`
+	OpenAIResponseHeaderTimeout                int    `mapstructure:"openai_response_header_timeout"`
 	// Optional operator-managed service that returns short-lived, allowlisted ChatGPT Web request headers.
 	ChatGPTWebRequirementsBrokerURL             string `mapstructure:"chatgpt_web_requirements_broker_url"`
 	ChatGPTWebRequirementsBrokerKey             string `mapstructure:"chatgpt_web_requirements_broker_key"`
 	ChatGPTWebRequirementsBrokerTimeoutSeconds int    `mapstructure:"chatgpt_web_requirements_broker_timeout_seconds"`
-	DisableOpenAITransportErrorCooldown bool `mapstructure:"disable_openai_transport_error_cooldown"`
+	DisableOpenAITransportErrorCooldown         bool   `mapstructure:"disable_openai_transport_error_cooldown"`
 	// GrokResponseHeaderTimeout bounds the pre-first-byte wait for xAI/Grok.
 	// A zero value uses the provider-safe default instead of the generic gateway timeout.
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`

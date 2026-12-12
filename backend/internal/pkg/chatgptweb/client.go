@@ -135,7 +135,7 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	if resp == nil || resp.Body == nil {
 		return nil, errors.New("ChatGPT Web model catalog returned an empty HTTP response")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, fmt.Errorf("read ChatGPT Web model catalog: %w", err)
@@ -202,7 +202,7 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, e
 	if resp == nil || resp.Body == nil {
 		return errors.New("ChatGPT Web conversation returned an empty HTTP response")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if readErr != nil {
@@ -235,10 +235,6 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body i
 		req.Header.Set("ChatGPT-Account-ID", c.chatGPTAccountID)
 	}
 	return req, nil
-}
-
-func buildConversationPayload(model string, messages []Message) map[string]any {
-	return buildConversationPayloadWithTimezone(model, messages, "UTC", 0)
 }
 
 func buildConversationPayloadWithTimezone(model string, messages []Message, timezone string, timezoneOffsetMin int) map[string]any {
@@ -422,8 +418,8 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 			if len(value) > 0 && value[0] == ' ' {
 				value = value[1:]
 			}
-			data.Write(value)
-			data.WriteByte('\n')
+			_, _ = data.Write(value)
+			_ = data.WriteByte('\n')
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -510,7 +506,7 @@ func (d *streamDecoder) processMessage(message map[string]any) error {
 			var builder strings.Builder
 			for _, part := range parts {
 				if value, ok := part.(string); ok {
-					builder.WriteString(value)
+					_, _ = builder.WriteString(value)
 				}
 			}
 			text = builder.String()

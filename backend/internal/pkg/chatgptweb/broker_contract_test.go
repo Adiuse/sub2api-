@@ -89,7 +89,7 @@ func TestClientRequirementsBrokerContractDoesNotReceiveCredentialsOrPrompt(t *te
 	}
 	var output strings.Builder
 	err = client.Stream(context.Background(), "gpt-5.6", []Message{{Role: "user", Content: secretPrompt}}, func(event Event) error {
-		output.WriteString(event.Text)
+		_, _ = output.WriteString(event.Text)
 		return nil
 	})
 	if err != nil {

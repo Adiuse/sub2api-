@@ -2880,7 +2880,6 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 	}
 }
 
-
 func TestLoadChatGPTWebRequirementsBrokerEnvironment(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_URL", "https://broker.example.test/requirements")

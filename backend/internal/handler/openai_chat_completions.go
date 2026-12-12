@@ -204,7 +204,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			forwardModel,
 			failedAccountIDs,
 			service.OpenAIUpstreamTransportAny,
-			func() service.OpenAIEndpointCapability { if useChatGPTWeb { return service.OpenAIEndpointCapabilityChatGPTWeb }; return service.OpenAIEndpointCapabilityChatCompletions }(),
+			func() service.OpenAIEndpointCapability {
+				if useChatGPTWeb {
+					return service.OpenAIEndpointCapabilityChatGPTWeb
+				}
+				return service.OpenAIEndpointCapabilityChatCompletions
+			}(),
 			false,
 			false,
 			true,

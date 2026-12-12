@@ -30,7 +30,7 @@ func TestParseSSEReconstructsAssistantDelta(t *testing.T) {
 	var output strings.Builder
 	var final Event
 	err := parseSSE(strings.NewReader(input), func(event Event) error {
-		output.WriteString(event.Text)
+		_, _ = output.WriteString(event.Text)
 		if event.Done {
 			final = event
 		}

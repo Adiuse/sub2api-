@@ -48,14 +48,6 @@ func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(ctx context.Context, 
 	return credentialAccount, nil
 }
 
-func (s *OpenAIGatewayService) newChatGPTWebClient(ctx context.Context, account *Account) (*chatgptweb.Client, error) {
-	credentialAccount, err := s.chatGPTWebCredentialAccount(ctx, account)
-	if err != nil {
-		return nil, err
-	}
-	return s.newChatGPTWebClientForAccount(ctx, credentialAccount)
-}
-
 func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context, credentialAccount *Account) (*chatgptweb.Client, error) {
 	if credentialAccount == nil {
 		return nil, errors.New("ChatGPT Web credential account is nil")

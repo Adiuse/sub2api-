@@ -112,6 +112,9 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 			return nil
 		}
 		end := start + delimiter
+		if end > maxResponseSSEFrameBytes {
+			return localopenai.ErrLimit
+		}
 		frame := append([]byte(nil), w.pending[:end]...)
 		w.pending = append(w.pending[:0], w.pending[end:]...)
 		eventType, data := parseResponseSSEFrame(frame)
@@ -378,6 +381,9 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 	}()
 
 	if capture.writeErr != nil {
+		if errors.Is(capture.writeErr, localopenai.ErrLimit) {
+			_ = capture.writePersistenceError("response_capture_failed", "The streamed response exceeded the local storage limit")
+		}
 		return
 	}
 	if err := capture.finishPending(); err != nil {

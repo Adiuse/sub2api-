@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -234,7 +235,7 @@ func TestOpenAITokenProvider_TokenRefresh(t *testing.T) {
 	token, err := customProvider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "refreshed-token", token)
-	require.Equal(t, int32(1), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
 
 // testOpenAITokenProvider is a test version that uses the stub OAuth service
@@ -986,16 +987,74 @@ func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T)
 }
 
 
-func TestOpenAITokenProvider_ForceRefreshAfterUpstreamUnauthorized(t *testing.T) {
-	cache := newOpenAITokenCacheStub()
-	repo := &openAIAccountRepoStub{}
-	oauthService := &openAIOAuthServiceStub{
-		tokenInfo: &OpenAITokenInfo{
-			AccessToken:  "rotated-access-token",
-			RefreshToken: "rotated-refresh-token",
+type openAIAccountRepoAdapter struct {
+	AccountRepository
+	stub *openAIAccountRepoStub
+}
+
+func (r *openAIAccountRepoAdapter) GetByID(ctx context.Context, id int64) (*Account, error) {
+	return r.stub.GetByID(ctx, id)
+}
+
+func (r *openAIAccountRepoAdapter) Update(ctx context.Context, account *Account) error {
+	return r.stub.Update(ctx, account)
+}
+
+func (r *openAIAccountRepoAdapter) UpdateOpenAIOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	return r.stub.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, id, expectedCredentials, expectedProxyID, credentials)
+}
+
+type openaiOAuthClientRefreshSuccessStub struct {
+	tokenResponse *openai.TokenResponse
+	refreshCalls  int32
+}
+
+func (s *openaiOAuthClientRefreshSuccessStub) ExchangeCode(context.Context, string, string, string, string, string) (*openai.TokenResponse, error) {
+	return nil, errors.New("unexpected OAuth code exchange")
+}
+
+func (s *openaiOAuthClientRefreshSuccessStub) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*openai.TokenResponse, error) {
+	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, "")
+}
+
+func (s *openaiOAuthClientRefreshSuccessStub) RefreshTokenWithClientID(context.Context, string, string, string) (*openai.TokenResponse, error) {
+	atomic.AddInt32(&s.refreshCalls, 1)
+	if s.tokenResponse == nil {
+		return nil, errors.New("OAuth refresh response is not configured")
+	}
+	return s.tokenResponse, nil
+}
+
+func newOpenAITokenProviderTestHarness(
+	repo *openAIAccountRepoStub,
+	cache *openAITokenCacheStub,
+	accessToken string,
+	refreshToken string,
+) (*OpenAITokenProvider, *openaiOAuthClientRefreshSuccessStub, *OpenAIOAuthService, *openAIAccountRepoAdapter) {
+	accountRepo := &openAIAccountRepoAdapter{stub: repo}
+	oauthClient := &openaiOAuthClientRefreshSuccessStub{
+		tokenResponse: &openai.TokenResponse{
+			AccessToken:  accessToken,
+			RefreshToken: refreshToken,
+			TokenType:    "Bearer",
 			ExpiresIn:    3600,
 		},
 	}
+	oauthService := NewOpenAIOAuthService(nil, oauthClient)
+	provider := NewOpenAITokenProvider(accountRepo, cache, oauthService)
+	provider.SetRefreshAPI(NewOAuthRefreshAPI(accountRepo, cache), NewOpenAITokenRefresher(oauthService, accountRepo))
+	return provider, oauthClient, oauthService, accountRepo
+}
+
+func TestOpenAITokenProvider_ForceRefreshAfterUpstreamUnauthorized(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	repo := &openAIAccountRepoStub{}
 	account := &Account{
 		ID:       301,
 		Platform: PlatformOpenAI,
@@ -1011,15 +1070,15 @@ func TestOpenAITokenProvider_ForceRefreshAfterUpstreamUnauthorized(t *testing.T)
 	cacheKey := OpenAITokenCacheKey(account)
 	cache.tokens[cacheKey] = "rejected-access-token"
 
-	provider := NewOpenAITokenProvider(repo, cache, oauthService)
-	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), NewOpenAITokenRefresher(oauthService, repo))
+	provider, oauthClient, oauthService, _ := newOpenAITokenProviderTestHarness(repo, cache, "rotated-access-token", "rotated-refresh-token")
+	defer oauthService.Stop()
 
 	token, err := provider.RefreshAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "rotated-access-token", token)
 	require.Equal(t, "rotated-access-token", cache.tokens[cacheKey])
 	require.Equal(t, "rotated-refresh-token", repo.account.GetOpenAIRefreshToken())
-	require.Equal(t, int32(1), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&oauthClient.refreshCalls))
 	require.Equal(t, int64(1), provider.SnapshotRuntimeMetrics().RefreshSuccess)
 }
 
@@ -1055,13 +1114,6 @@ func TestOpenAITokenProvider_ForceRefreshRejectsPATAndMissingRefreshToken(t *tes
 func TestOpenAITokenProvider_ForceRefreshReusesTokenRotatedByAnotherWorker(t *testing.T) {
 	cache := newOpenAITokenCacheStub()
 	repo := &openAIAccountRepoStub{}
-	oauthService := &openAIOAuthServiceStub{
-		tokenInfo: &OpenAITokenInfo{
-			AccessToken:  "unexpected-second-refresh",
-			RefreshToken: "unexpected-second-refresh-token",
-			ExpiresIn:    3600,
-		},
-	}
 	stale := &Account{
 		ID:       304,
 		Platform: PlatformOpenAI,
@@ -1085,13 +1137,13 @@ func TestOpenAITokenProvider_ForceRefreshReusesTokenRotatedByAnotherWorker(t *te
 		},
 	}
 	repo.account = latest
-	provider := NewOpenAITokenProvider(repo, cache, oauthService)
-	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), NewOpenAITokenRefresher(oauthService, repo))
+	provider, oauthClient, oauthService, _ := newOpenAITokenProviderTestHarness(repo, cache, "unexpected-second-refresh", "unexpected-second-refresh-token")
+	defer oauthService.Stop()
 
 	token, err := provider.RefreshAccessToken(context.Background(), stale)
 	require.NoError(t, err)
 	require.Equal(t, "token-rotated-by-other-worker", token)
-	require.Equal(t, int32(0), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(0), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
 
 
@@ -1099,13 +1151,6 @@ func TestOpenAITokenProvider_ForceRefreshWaitsForOtherWorkerToken(t *testing.T) 
 	cache := newOpenAITokenCacheStub()
 	cache.simulateLockRace = true
 	repo := &openAIAccountRepoStub{}
-	oauthService := &openAIOAuthServiceStub{
-		tokenInfo: &OpenAITokenInfo{
-			AccessToken:  "must-not-refresh-again",
-			RefreshToken: "must-not-refresh-again",
-			ExpiresIn:    3600,
-		},
-	}
 	account := &Account{
 		ID:       305,
 		Platform: PlatformOpenAI,
@@ -1119,8 +1164,8 @@ func TestOpenAITokenProvider_ForceRefreshWaitsForOtherWorkerToken(t *testing.T) 
 	}
 	repo.account = account
 	cacheKey := OpenAITokenCacheKey(account)
-	provider := NewOpenAITokenProvider(repo, cache, oauthService)
-	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), NewOpenAITokenRefresher(oauthService, repo))
+	provider, oauthClient, oauthService, _ := newOpenAITokenProviderTestHarness(repo, cache, "must-not-refresh-again", "must-not-refresh-again")
+	defer oauthService.Stop()
 
 	go func() {
 		time.Sleep(30 * time.Millisecond)
@@ -1132,5 +1177,5 @@ func TestOpenAITokenProvider_ForceRefreshWaitsForOtherWorkerToken(t *testing.T) 
 	token, err := provider.RefreshAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "token-published-by-other-worker", token)
-	require.Equal(t, int32(0), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(0), atomic.LoadInt32(&oauthClient.refreshCalls))
 }

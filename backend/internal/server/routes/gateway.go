@@ -346,6 +346,9 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.XSearch(c)
 		})
+		if h.LocalOpenAI != nil {
+			h.LocalOpenAI.Register(gateway)
+		}
 	}
 
 	// Gemini 原生 API 兼容层（Gemini SDK/CLI 直连）
@@ -378,8 +381,14 @@ func RegisterGatewayRoutes(
 	}
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
-	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
-		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic, handler)
+	rootRoute := func(method, path string, limit gin.HandlerFunc, routeHandler gin.HandlerFunc, extra ...gin.HandlerFunc) {
+		chain := []gin.HandlerFunc{
+			limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth),
+			groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic,
+		}
+		chain = append(chain, extra...)
+		chain = append(chain, routeHandler)
+		r.Handle(method, path, chain...)
 	}
 	for _, prefix := range []string{"/api/v3", "/v3", "/v1", ""} {
 		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, h.OpenAIGateway.SeedanceTasks)
@@ -427,21 +436,7 @@ func RegisterGatewayRoutes(
 	})
 	rootRoute(http.MethodPost, "/images/generations", bodyLimit, imagesHandler)
 	rootRoute(http.MethodPost, "/images/edits", bodyLimit, imagesHandler)
-	r.Handle(
-		http.MethodPost,
-		"/images/variations",
-		bodyLimit,
-		clientRequestID,
-		opsErrorLogger,
-		endpointNorm,
-		gin.HandlerFunc(apiKeyAuth),
-		groupModelAllowlist,
-		rejectConflictingFields,
-		compositeTarget,
-		requireGroupAnthropic,
-		handler.PrepareImageVariation,
-		imagesHandler,
-	)
+	rootRoute(http.MethodPost, "/images/variations", bodyLimit, imagesHandler, handler.PrepareImageVariation)
 	rootRoute(http.MethodPost, "/images/generations/async", bodyLimit, h.AsyncImage.Submit)
 	rootRoute(http.MethodPost, "/images/edits/async", bodyLimit, h.AsyncImage.Submit)
 	rootRoute(http.MethodGet, "/images/tasks/:task_id", bodyLimit, h.AsyncImage.Get)

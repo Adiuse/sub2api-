@@ -50,16 +50,9 @@ func (u *chatGPTWebRefreshTestUpstream) DoWithTLS(req *http.Request, proxyURL st
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
-func newChatGPTWebRefreshTestService(statuses ...int) (*OpenAIGatewayService, *chatGPTWebRefreshTestUpstream, *openAIOAuthServiceStub, *Account) {
+func newChatGPTWebRefreshTestService(statuses ...int) (*OpenAIGatewayService, *chatGPTWebRefreshTestUpstream, *openaiOAuthClientRefreshSuccessStub, *OpenAIOAuthService, *Account) {
 	repo := &openAIAccountRepoStub{}
 	cache := newOpenAITokenCacheStub()
-	oauthService := &openAIOAuthServiceStub{
-		tokenInfo: &OpenAITokenInfo{
-			AccessToken:  "rotated-access-token",
-			RefreshToken: "rotated-refresh-token",
-			ExpiresIn:    3600,
-		},
-	}
 	account := &Account{
 		ID:       401,
 		Platform: PlatformOpenAI,
@@ -73,19 +66,19 @@ func newChatGPTWebRefreshTestService(statuses ...int) (*OpenAIGatewayService, *c
 		},
 	}
 	repo.account = account
-	provider := NewOpenAITokenProvider(repo, cache, oauthService)
-	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), NewOpenAITokenRefresher(oauthService, repo))
+	provider, oauthClient, oauthService, accountRepo := newOpenAITokenProviderTestHarness(repo, cache, "rotated-access-token", "rotated-refresh-token")
 	upstream := &chatGPTWebRefreshTestUpstream{statuses: statuses}
 	svc := &OpenAIGatewayService{
-		accountRepo:       repo,
+		accountRepo:       accountRepo,
 		httpUpstream:      upstream,
 		openAITokenProvider: provider,
 	}
-	return svc, upstream, oauthService, account
+	return svc, upstream, oauthClient, oauthService, account
 }
 
 func TestChatGPTWebStreamRefreshesOAuthOnceAfter401(t *testing.T) {
-	svc, upstream, oauthService, account := newChatGPTWebRefreshTestService(http.StatusUnauthorized, http.StatusOK)
+	svc, upstream, oauthClient, oauthService, account := newChatGPTWebRefreshTestService(http.StatusUnauthorized, http.StatusOK)
+	defer oauthService.Stop()
 	var output strings.Builder
 	err := svc.streamChatGPTWebWithAuthRetry(
 		context.Background(),
@@ -101,11 +94,12 @@ func TestChatGPTWebStreamRefreshesOAuthOnceAfter401(t *testing.T) {
 	require.Equal(t, "ok", output.String())
 	require.Equal(t, 2, upstream.calls)
 	require.Equal(t, []string{"Bearer rejected-access-token", "Bearer rotated-access-token"}, upstream.auth)
-	require.Equal(t, int32(1), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
 
 func TestChatGPTWebStreamDoesNotRefreshOn403(t *testing.T) {
-	svc, upstream, oauthService, account := newChatGPTWebRefreshTestService(http.StatusForbidden)
+	svc, upstream, oauthClient, oauthService, account := newChatGPTWebRefreshTestService(http.StatusForbidden)
+	defer oauthService.Stop()
 	err := svc.streamChatGPTWebWithAuthRetry(
 		context.Background(),
 		account,
@@ -115,7 +109,7 @@ func TestChatGPTWebStreamDoesNotRefreshOn403(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.Equal(t, 1, upstream.calls)
-	require.Equal(t, int32(0), atomic.LoadInt32(&oauthService.refreshCalled))
+	require.Equal(t, int32(0), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
 
 

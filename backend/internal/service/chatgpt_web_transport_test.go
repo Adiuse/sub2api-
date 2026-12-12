@@ -93,7 +93,7 @@ func TestChatGPTWebStreamRefreshesOAuthOnceAfter401(t *testing.T) {
 		"gpt-5.6",
 		[]chatgptweb.Message{{Role: "user", Content: "hello"}},
 		func(event chatgptweb.Event) error {
-			output.WriteString(event.Text)
+			_, _ = output.WriteString(event.Text)
 			return nil
 		},
 	)

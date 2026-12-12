@@ -304,7 +304,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 				elapsed := int(time.Since(started).Milliseconds())
 				firstToken = &elapsed
 			}
-			output.WriteString(event.Text)
+			_, _ = output.WriteString(event.Text)
 			if !roleSent {
 				c.Header("Content-Type", "text/event-stream; charset=utf-8")
 				c.Header("Cache-Control", "no-cache")
@@ -366,7 +366,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		if event.Model != "" {
 			result.UpstreamResponseModel = event.Model
 		}
-		output.WriteString(event.Text)
+		_, _ = output.WriteString(event.Text)
 		if firstToken == nil && event.Text != "" {
 			elapsed := int(time.Since(started).Milliseconds())
 			firstToken = &elapsed
@@ -423,7 +423,7 @@ func chatGPTWebMessageContent(raw json.RawMessage) (string, error) {
 	for _, part := range parts {
 		switch part.Type {
 		case "text", "input_text", "output_text":
-			builder.WriteString(part.Text)
+			_, _ = builder.WriteString(part.Text)
 		default:
 			return "", fmt.Errorf("unsupported ChatGPT Web content part type %q", part.Type)
 		}

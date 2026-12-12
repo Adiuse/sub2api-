@@ -299,3 +299,127 @@ func TestImageVariationMultipleOutputsUseEditCount(t *testing.T) {
 	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
 	require.Equal(t, "3", req.FormValue("n"))
 }
+
+func TestLocalResponseImageReferenceResolution(t *testing.T) {
+	var pngData bytes.Buffer
+	require.NoError(t, png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+	for _, tc := range []struct {
+		name, part string
+		content    []byte
+		notFound   bool
+		status     int
+	}{
+		{"owned image", `{"type":"input_image","file_id":"file_local_image","detail":"high"}`, pngData.Bytes(), false, 200},
+		{"escaped local id", `{"type":"input_image","file_id":"file\u005flocal_image","detail":"high"}`, pngData.Bytes(), false, 200},
+		{"conflicting image url", `{"type":"input_image","file_id":"file_local_image","image_url":"https://example.org/image.png"}`, nil, false, 400},
+		{"non-image file", `{"type":"input_image","file_id":"file_local_image"}`, []byte("not an image"), false, 400},
+		{"not owned", `{"type":"input_image","file_id":"file_local_image"}`, nil, true, 404},
+		{"external image id", `{"type":"input_image","file_id":"file_external"}`, nil, false, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			h := NewLocalOpenAIHandler(localopenai.New(db))
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				groupID := int64(10)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 7, GroupID: &groupID, Group: &service.Group{Platform: service.PlatformOpenAI}})
+				c.Next()
+			})
+			if tc.content != nil || tc.notFound {
+				rows := sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"})
+				if !tc.notFound {
+					rows.AddRow("file_local_image", "file", []byte(`{"filename":"image.png"}`), tc.content, time.Now(), nil)
+				}
+				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+					WithArgs(int64(7), int64(10), "file", "file_local_image").WillReturnRows(rows)
+			}
+			called := false
+			router.POST("/v1/responses", h.ResolveFileReferences(1<<20, func(c *gin.Context) {
+				called = true
+				body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				require.NoError(t, err)
+				if tc.content != nil {
+					require.Contains(t, string(body), "data:image/png;base64,")
+					require.Contains(t, string(body), `"detail":"high"`)
+					require.NotContains(t, string(body), "file_id")
+					require.NotContains(t, string(body), "file_data")
+					moderation := service.ExtractContentModerationInput(service.ContentModerationProtocolOpenAIResponses, body)
+					require.Len(t, moderation.Images, 1)
+					require.Contains(t, moderation.Images[0], "data:image/png;base64,")
+				} else {
+					require.Contains(t, string(body), "file_external")
+				}
+				c.Status(200)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"gpt-5.6","input":[{"role":"user","content":[`+tc.part+`]}]}`))
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			require.Equal(t, tc.status == 200, called)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestLocalConversationIncludeProjectionForCreatedItems(t *testing.T) {
+	raw := json.RawMessage(`{"id":"msg_test","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","logprobs":[{"token":"ok"}]},{"type":"input_image","image_url":"https://example.org/image.png"}]}`)
+	defaultProjection, err := localProjectItem(raw, nil)
+	require.NoError(t, err)
+	require.NotContains(t, string(defaultProjection), "logprobs")
+	require.NotContains(t, string(defaultProjection), "image_url")
+	full, err := localProjectItem(raw, map[string]bool{"message.input_image.image_url": true, "message.output_text.logprobs": true})
+	require.NoError(t, err)
+	require.JSONEq(t, string(raw), string(full))
+	require.Contains(t, string(raw), "logprobs")
+	// Unsupported selectors must be rejected before an owner mutation.
+	h := NewLocalOpenAIHandler(nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/conversations/conv/items?include=unsupported", bytes.NewBufferString(`{"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`))
+	h.createItems(c)
+	require.Equal(t, 400, w.Code, w.Body.String())
+
+	for _, query := range []string{"", "?include=message.input_image.image_url"} {
+		t.Run(query, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			h := NewLocalOpenAIHandler(localopenai.New(db))
+			now := time.Now()
+			mock.ExpectBegin()
+			mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+			mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+				WithArgs(int64(7), int64(10), "conversation", "conv_local_test").
+				WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
+					AddRow("conv_local_test", "conversation", []byte(`{"id":"conv_local_test","object":"conversation","created_at":1,"metadata":{},"items":[]}`), []byte{}, now, nil))
+			mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "conv_local_test", int64(10), "conversation").
+				WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+			mock.ExpectExec("INSERT INTO local_openai_objects").
+				WithArgs("conv_local_test", int64(7), int64(10), "conversation", sqlmock.AnyArg(), []byte{}, now, nil).
+				WillReturnResult(sqlmock.NewResult(1, 1))
+			mock.ExpectCommit()
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				groupID := int64(10)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 7, GroupID: &groupID})
+				c.Next()
+			})
+			router.POST("/v1/conversations/:id/items", h.createItems)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/conversations/conv_local_test/items"+query,
+				bytes.NewBufferString(`{"items":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://example.org/image.png"}]}]}`))
+			router.ServeHTTP(w, req)
+			require.Equal(t, 200, w.Code, w.Body.String())
+			if query == "" {
+				require.NotContains(t, w.Body.String(), "image_url")
+			} else {
+				require.Contains(t, w.Body.String(), "https://example.org/image.png")
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

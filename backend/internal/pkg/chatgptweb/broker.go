@@ -207,13 +207,69 @@ func (b HTTPRequirementsBroker) Headers(ctx context.Context, in RequirementsInpu
 		return nil, fmt.Errorf("requirements broker HTTP %d", resp.StatusCode)
 	}
 
-	var out struct {
-		Headers map[string]string `json:"headers"`
+	headers, err := decodeRequirementsHeaders(body)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode requirements broker response: %w", err)
+	return filterRequirementsHeaders(headers)
+}
+
+// Decode before building a map: encoding/json otherwise silently overwrites
+// repeated keys (including escaped spellings of the same header).
+func decodeRequirementsHeaders(body []byte) (map[string]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	invalid := errors.New("invalid requirements broker response")
+	token, err := dec.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, invalid
 	}
-	return filterRequirementsHeaders(out.Headers)
+	headers := make(map[string]string)
+	seen := make(map[string]bool)
+	found := false
+	for dec.More() {
+		token, err = dec.Token()
+		if err != nil || token != "headers" || found {
+			return nil, invalid
+		}
+		found = true
+		token, err = dec.Token()
+		if err != nil || token != json.Delim('{') {
+			return nil, invalid
+		}
+		for dec.More() {
+			token, err = dec.Token()
+			name, ok := token.(string)
+			if err != nil || !ok {
+				return nil, invalid
+			}
+			canonical := strings.ToLower(strings.TrimSpace(name))
+			if seen[canonical] {
+				return nil, errors.New("requirements broker returned duplicate headers")
+			}
+			if len(headers) >= maxRequirementsHeaders {
+				return nil, errors.New("requirements broker returned too many headers")
+			}
+			seen[canonical] = true
+			token, err = dec.Token()
+			value, ok := token.(string)
+			if err != nil || !ok {
+				return nil, invalid
+			}
+			headers[name] = value
+		}
+		token, err = dec.Token()
+		if err != nil || token != json.Delim('}') {
+			return nil, invalid
+		}
+	}
+	token, err = dec.Token()
+	if err != nil || token != json.Delim('}') || !found {
+		return nil, invalid
+	}
+	if _, err = dec.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	return headers, nil
 }
 
 func filterRequirementsInputHeaders(headers map[string]string) map[string]string {

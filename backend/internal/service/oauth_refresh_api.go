@@ -191,8 +191,7 @@ func (api *OAuthRefreshAPI) ForceRefresh(
 	executor OAuthRefreshExecutor,
 	rejectedToken string,
 ) (*OAuthRefreshResult, error) {
-	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
-		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
+	if !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
 		return nil, errors.New("forced refresh requires a regular OpenAI OAuth account with a refresh token")
 	}
 	if strings.TrimSpace(rejectedToken) == "" {
@@ -285,8 +284,7 @@ func (api *OAuthRefreshAPI) refreshIfNeeded(
 			return nil, withGrokCredentialFailureSnapshot(eligibilityErr, freshAccount)
 		}
 	}
-	if force && (freshAccount.Platform != PlatformOpenAI || freshAccount.Type != AccountTypeOAuth ||
-		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() || strings.TrimSpace(freshAccount.GetOpenAIRefreshToken()) == "") {
+	if force && (!freshAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) || strings.TrimSpace(freshAccount.GetOpenAIRefreshToken()) == "") {
 		return nil, fmt.Errorf("%w: OpenAI OAuth credentials changed before forced refresh", errOAuthRefreshAccountStateChanged)
 	}
 	// Another request may have already rotated the rejected token while this

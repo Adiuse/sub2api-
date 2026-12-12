@@ -233,8 +233,17 @@ func (h *OpenAIGatewayHandler) ChatGPTWebModels(c *gin.Context) {
 		h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No eligible ChatGPT Web OAuth account is available")
 		return
 	}
-	if selection.ReleaseFunc != nil {
-		defer selection.ReleaseFunc()
+	streamStarted := false
+	release, slotResult := h.acquireOpenAIAccountSlot(c, apiKey.GroupID, "", selection, false, &streamStarted, zap.L(), nil)
+	if slotResult == openAISlotAcquireProfitVetoed {
+		h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No eligible ChatGPT Web OAuth account is available")
+		return
+	}
+	if slotResult != openAISlotAcquireOK {
+		return
+	}
+	if release != nil {
+		defer release()
 	}
 	models, err := h.gatewayService.FetchChatGPTWebModels(c.Request.Context(), selection.Account)
 	if err != nil {

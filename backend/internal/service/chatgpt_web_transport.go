@@ -28,29 +28,16 @@ func IsChatGPTWebTransport(ctx context.Context) bool {
 	return enabled
 }
 
-func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(ctx context.Context, account *Account) (*Account, error) {
-	if account == nil {
-		return nil, errors.New("ChatGPT Web account is nil")
-	}
-	credentialAccount := account
-	if account.IsShadow() {
-		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
-		if err != nil {
-			return nil, fmt.Errorf("resolve ChatGPT Web credential account: %w", err)
-		}
-		credentialAccount = resolved
-	}
-	if credentialAccount == nil || !credentialAccount.IsOpenAIOAuth() ||
-		credentialAccount.IsOpenAIPersonalAccessToken() ||
-		credentialAccount.IsCredentialShadow() {
+func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(_ context.Context, account *Account) (*Account, error) {
+	if !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
-	return credentialAccount, nil
+	return account, nil
 }
 
 func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context, credentialAccount *Account) (*chatgptweb.Client, string, error) {
-	if credentialAccount == nil {
-		return nil, "", errors.New("ChatGPT Web credential account is nil")
+	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+		return nil, "", errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	token, authMode, err := s.GetAccessToken(ctx, credentialAccount)
 	if err != nil {
@@ -64,9 +51,7 @@ func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context
 }
 
 func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context, credentialAccount *Account, token string) (*chatgptweb.Client, error) {
-	if credentialAccount == nil || !credentialAccount.IsOpenAIOAuth() ||
-		credentialAccount.IsOpenAIPersonalAccessToken() ||
-		credentialAccount.IsCredentialShadow() {
+	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	if strings.TrimSpace(token) == "" {
@@ -109,8 +94,8 @@ func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context,
 }
 
 func (s *OpenAIGatewayService) refreshChatGPTWebAccessToken(ctx context.Context, credentialAccount *Account, rejectedToken string) (string, error) {
-	if credentialAccount == nil {
-		return "", errors.New("ChatGPT Web credential account is nil")
+	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+		return "", errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	if s.openAITokenProvider == nil {
 		return "", errors.New("OpenAI OAuth token provider is not configured")
@@ -378,6 +363,14 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	result.FirstTokenMs = firstToken
 	result.Usage = estimateChatGPTWebUsage(upstreamModel, messages, output.String())
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			result.ClientDisconnect = true
+			return result, err
+		}
+		// Never silently replay a partially executed, billable generation.
+		if output.Len() > 0 {
+			return result, err
+		}
 		return nil, chatGPTWebFailoverError(ctx, err)
 	}
 	if output.Len() == 0 {

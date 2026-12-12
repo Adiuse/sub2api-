@@ -673,10 +673,24 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 		localError(c, localopenai.ErrInvalid)
 		return
 	}
+	includes, err := localItemIncludes(c)
+	if err != nil {
+		localError(c, err)
+		return
+	}
 	items, err := prepareLocalItems(req.Items)
 	if err != nil {
 		localError(c, err)
 		return
+	}
+	// Project the response only; keep complete history for future replay.
+	projected := make([]json.RawMessage, len(items))
+	for i, item := range items {
+		projected[i], err = localProjectItem(item, includes)
+		if err != nil {
+			localError(c, err)
+			return
+		}
 	}
 	_, ok := h.mutateConversation(c, func(rec *conversationRecord) error {
 		if len(rec.Items)+len(items) > 1000 {
@@ -686,7 +700,7 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 		return nil
 	})
 	if ok {
-		c.JSON(200, localList(items, false))
+		c.JSON(200, localList(projected, false))
 	}
 }
 

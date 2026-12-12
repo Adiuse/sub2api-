@@ -66,3 +66,34 @@ func TestParseModelsRejectsMalformedJSON(t *testing.T) {
 		t.Fatal("expected malformed catalog error")
 	}
 }
+
+func TestParseSSERequiresExplicitTerminalAndRejectsErrors(t *testing.T) {
+	const text = "data: {\"message\":{\"id\":\"msg-1\",\"author\":{\"role\":\"assistant\"},\"content\":{\"parts\":[\"partial\"]}}}\n\n"
+	for _, tt := range []struct {
+		name, suffix string
+		ok           bool
+	}{
+		{"truncated", "", false},
+		{"error event", "event: error\ndata: {\"message\":\"private upstream detail\"}\n\ndata: [DONE]\n\n", false},
+		{"error envelope", "data: {\"error\":{\"message\":\"private upstream detail\"}}\n\ndata: [DONE]\n\n", false},
+		{"error type", "data: {\"type\":\"error\"}\n\n", false},
+		{"no data error", "event: error\n\n", false},
+		{"terminal", "data: [DONE]", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var ended bool
+			var out strings.Builder
+			err := parseSSE(strings.NewReader(text+tt.suffix), func(e Event) error {
+				ended = ended || e.Done
+				out.WriteString(e.Text)
+				return nil
+			})
+			if (err == nil) != tt.ok || ended != tt.ok || out.String() != "partial" {
+				t.Fatalf("error=%v, terminal=%t, text=%q", err, ended, out.String())
+			}
+			if err != nil && strings.Contains(err.Error(), "private upstream detail") {
+				t.Fatal("upstream error detail leaked")
+			}
+		})
+	}
+}

@@ -2,10 +2,13 @@ package service
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"math/big"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/tidwall/gjson"
 )
 
@@ -274,6 +277,10 @@ func (collector moderationTextCollector) collectAnthropicUserContentValue(value 
 			if value.Get("content").Exists() {
 				collector.collectAnthropicUserContentValue(value.Get("content"), parts, images)
 			}
+		case "input_file":
+			collector.collectInlineModerationFile(value.Get("file_data").String(), parts, images)
+		case "file":
+			collector.collectInlineModerationFile(value.Get("file.file_data").String(), parts, images)
 		case "image_url", "input_image", "image":
 			collector.collectContentValue(value, parts, images)
 		}
@@ -431,6 +438,31 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
 			}
 		case "image_url", "input_image", "image":
 		}
+	}
+}
+
+// Local file references are expanded before moderation. Inspect the inline
+// text and image forms using the existing current-user moderation boundaries;
+// other binary documents still require format-specific extraction.
+func (collector moderationTextCollector) collectInlineModerationFile(dataURL string, parts *[]string, images *[]string) {
+	prefix, data, ok := strings.Cut(dataURL, ",")
+	if !ok || !strings.HasPrefix(prefix, "data:") || !strings.HasSuffix(prefix, ";base64") ||
+		len(data) > base64.StdEncoding.EncodedLen(localopenai.MaxFileBytes) {
+		return
+	}
+	mediaType := strings.TrimSuffix(strings.TrimPrefix(prefix, "data:"), ";base64")
+	if strings.HasPrefix(mediaType, "image/") {
+		if images != nil {
+			addModerationImage(images, dataURL)
+		}
+		return
+	}
+	if mediaType != "text/plain" {
+		return
+	}
+	decoded, err := base64.StdEncoding.DecodeString(data)
+	if err == nil && len(decoded) <= localopenai.MaxFileBytes && utf8.Valid(decoded) {
+		collector.addModerationText(parts, string(decoded))
 	}
 }
 

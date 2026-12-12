@@ -377,6 +377,9 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 	var data bytes.Buffer
 	done := false
 	flush := func() error {
+		if strings.EqualFold(eventType, "error") {
+			return errors.New("ChatGPT Web stream reported an upstream error")
+		}
 		if data.Len() == 0 {
 			eventType = ""
 			return nil
@@ -392,6 +395,9 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 		if err := json.Unmarshal(payload, &object); err != nil {
 			eventType = ""
 			return fmt.Errorf("decode ChatGPT Web stream event: %w", err)
+		}
+		if object["error"] != nil || object["type"] == "error" {
+			return errors.New("ChatGPT Web stream reported an upstream error")
 		}
 		err := decoder.process(eventType, object)
 		eventType = ""
@@ -418,6 +424,9 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 			if len(value) > 0 && value[0] == ' ' {
 				value = value[1:]
 			}
+			if data.Len()+len(value)+1 > 8<<20 {
+				return errors.New("ChatGPT Web stream event exceeds size limit")
+			}
 			_, _ = data.Write(value)
 			_ = data.WriteByte('\n')
 		}
@@ -429,7 +438,7 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 		return err
 	}
 	if !done {
-		return decoder.emitDone()
+		return io.ErrUnexpectedEOF
 	}
 	return nil
 }

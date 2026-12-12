@@ -36,7 +36,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			return
 		}
 		replaceLocalBody(c, body)
-		if !bytes.Contains(body, []byte("file_local_")) {
+		if !bytes.Contains(body, []byte("file_local_")) && !bytes.Contains(body, []byte("\\u")) {
 			next(c)
 			return
 		}
@@ -79,7 +79,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				_ = json.Unmarshal(part["type"], &typ)
 				var file map[string]json.RawMessage
 				switch {
-				case field == "input" && typ == "input_file":
+				case field == "input" && (typ == "input_file" || typ == "input_image"):
 					file = part
 				case field == "messages" && typ == "file":
 					if json.Unmarshal(part["file"], &file) != nil || file == nil {
@@ -93,7 +93,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				if !strings.HasPrefix(id, "file_local_") {
 					continue
 				}
-				if len(file["file_data"]) != 0 || len(file["file_url"]) != 0 {
+				if len(file["file_data"]) != 0 || len(file["file_url"]) != 0 || (typ == "input_image" && len(file["image_url"]) != 0) {
 					localError(c, localopenai.ErrInvalid)
 					return
 				}
@@ -118,12 +118,20 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				}
 				mediaType, _, _ := strings.Cut(http.DetectContentType(o.Content), ";")
 				data := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(o.Content)
-				file["file_data"], err = json.Marshal(data)
-				if err != nil {
-					localError(c, err)
-					return
+				if typ == "input_image" {
+					switch mediaType {
+					case "image/png", "image/jpeg", "image/webp", "image/gif":
+					default:
+						localError(c, localopenai.ErrInvalid)
+						return
+					}
+					file["image_url"], err = json.Marshal(data)
+				} else {
+					file["file_data"], err = json.Marshal(data)
+					if err == nil {
+						file["filename"], err = json.Marshal(meta.Filename)
+					}
 				}
-				file["filename"], err = json.Marshal(meta.Filename)
 				if err != nil {
 					localError(c, err)
 					return

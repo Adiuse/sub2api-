@@ -19,7 +19,7 @@ for actual generation.
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | Explicit store:true on non-streaming /v1/responses and /responses in OpenAI groups, original response IDs scoped locally; GET/DELETE /v1/responses/:id; default and streaming storage semantics unchanged (not full Responses compatibility) |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
-| Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
+| Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction, including user image file IDs as inline image_url; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
 | Text Batch | Existing V6 image worker is not a text worker | Not implemented; durable dispatch must revalidate authorization, account scheduling, rate limits and billing without retaining plaintext client credentials |
 | Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1–10 (subject to the existing native image capability/scheduler), b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
 
@@ -27,12 +27,12 @@ for actual generation.
 
 The Web transport is isolated from Codex and is selected only when the caller
 explicitly sends `X-ChatGPT-Web-Transport: true` to the OpenAI chat-completions
-route. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken and credential-shadow accounts are rejected. A Web HTTP 401 invalidates the cached access
+route. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The retry
 compares against the exact bearer token used by the rejected request, not an
 older scheduler snapshot or a mutable Account pointer. The request
 is retried once only when no response text has been emitted. A 403, 429, broker
-failure or partial stream is not retried as an authentication refresh.
+failure or partial stream is not retried as an authentication refresh. EOF without an explicit terminal event and upstream error events fail rather than manufacturing a successful completion; partially executed unary and streaming requests are not replayed through account failover.
 
 An optional operator-managed Requirements Broker can provide short-lived
 allowlisted request headers. Configure it with:
@@ -45,7 +45,7 @@ Leave the URL and key empty to disable the broker. Its response contract is
 `{"headers":{...}}`; unsupported header names, duplicate names, CR/LF values,
 oversized values, redirects and oversized responses are rejected. Broker input
 contains only the model, non-credential prepare context and a small header
-allowlist. Prompts, OAuth access/refresh tokens, cookies, account IDs, User-Agent,
+allowlist. Duplicate JSON header keys are rejected before map decoding. Web model discovery acquires and releases the existing account concurrency slot, including scheduler wait plans. Prompts, OAuth access/refresh tokens, cookies, account IDs, User-Agent,
 Origin and Referer are never sent to the broker. The broker itself is an
 operator-managed dependency and must be secured and monitored separately.
 No challenge solver or credential harvesting is included.
@@ -114,14 +114,14 @@ Release blockers and limitations must not be represented as implemented:
 - Conversation replay supports messages, function calls, and string function
   outputs only. The supported `include` selectors are
   `message.input_image.image_url` and `message.output_text.logprobs`;
-  unsupported selectors/item types are rejected rather than fabricated.
+  unsupported selectors/item types are rejected rather than fabricated. Item creation, listing and retrieval consistently project the supported selectors without removing stored replay content.
 - The 25 MiB local object cap is materially smaller than the public Uploads
   API's maximum; it is a deliberate PostgreSQL/memory protection, not an
   assertion of full size compatibility. Removing it requires a bounded,
   streaming storage design and corresponding quota/migration tests.
 - Long-context automation must not promise to exceed a model's own context
   window. Local attachment resolution does not make Web or other providers
-  support files; automatic prompt-to-file conversion and chunk aggregation
+  support files. Inline UTF-8 plain-text and image attachments are included in the existing current-user moderation extraction; format-specific binary document extraction and live policy acceptance are not established. Automatic prompt-to-file conversion and chunk aggregation
   remain unimplemented.
 - Text batches are not implemented. Acceptance requires durable scoped jobs
   and items, worker claims across replicas, cancellation and terminal output/

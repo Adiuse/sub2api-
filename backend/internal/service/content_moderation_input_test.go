@@ -217,3 +217,15 @@ func TestExtractContentModerationInput_AnthropicURLImageSources(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractContentModerationInputOpenAIInlineTextFiles(t *testing.T) {
+	for _, tc := range []struct{ protocol, body string }{
+		{ContentModerationProtocolOpenAIChat, `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain;base64,aGVsbG8gZmlsZQ=="}}]}]}`},
+		{ContentModerationProtocolOpenAIResponses, `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,aGVsbG8gZmlsZQ=="}]}]}`},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			require.Equal(t, "hello file", ExtractContentModerationInput(tc.protocol, []byte(tc.body)).Text)
+			require.Equal(t, "hello file", extractContentModerationKeywordText(tc.protocol, []byte(tc.body)))
+		})
+	}
+}

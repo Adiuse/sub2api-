@@ -292,8 +292,7 @@ func (p *OpenAITokenProvider) refreshAccessTokenAfterRejection(ctx context.Conte
 	if account == nil {
 		return "", errors.New("account is nil")
 	}
-	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
-		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() {
+	if !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return "", errors.New("forced access-token refresh requires a regular OpenAI OAuth account")
 	}
 	if strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {

@@ -132,3 +132,27 @@ func TestBuildPrepareContextContainsOnlyNonCredentialFields(t *testing.T) {
 		t.Fatalf("unexpected optional fields: %#v", got)
 	}
 }
+
+func TestRequirementsBrokerRejectsDuplicateRawJSONHeaders(t *testing.T) {
+	for _, body := range []string{
+		`{"headers":{"X-Conduit-Token":"first","X-Conduit-Token":"second"}}`,
+		`{"headers":{"X-Conduit-Token":"first","x-conduit-token":"second"}}`,
+		`{"headers":{"X-Conduit-Token":"first","X-Conduit-\u0054oken":"second"}}`,
+		`{"headers":{"X-Conduit-Token":"first"},"headers":{"X-Conduit-Token":"second"}}`,
+		`{"headers":{"X-Conduit-Token":null}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			provider, err := NewHTTPRequirementsBroker(server.URL, "", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := provider.Headers(context.Background(), RequirementsInput{}); err == nil {
+				t.Fatal("invalid broker response accepted")
+			}
+		})
+	}
+}

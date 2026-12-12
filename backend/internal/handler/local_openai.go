@@ -252,10 +252,11 @@ func readLocalMultipart(c *gin.Context, field string, withPurpose bool) (string,
 			}
 		}
 		purpose = purposeValues[0]
-		expiry, err = parseLocalFileExpiry(r.MultipartForm.Value)
-		if err != nil {
-			return "", "", nil, nil, err
+		parsedExpiry, parseErr := parseLocalFileExpiry(r.MultipartForm.Value)
+		if parseErr != nil {
+			return "", "", nil, nil, parseErr
 		}
+		expiry = parsedExpiry
 	} else if len(r.MultipartForm.Value) != 0 {
 		return "", "", nil, nil, localopenai.ErrInvalid
 	}
@@ -280,6 +281,7 @@ func readLocalMultipart(c *gin.Context, field string, withPurpose bool) (string,
 	}
 	return header.Filename, purpose, data, expiry, nil
 }
+
 func (h *LocalOpenAIHandler) createFile(c *gin.Context) {
 	owner, ok := localOwner(c)
 	if !ok {

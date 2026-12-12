@@ -19,14 +19,14 @@ func TestRequirementsBrokerAllowsOnlyApprovedHeaders(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"headers": map[string]string{
 				"openai-sentinel-chat-requirements-prepare-token": "prepare",
-				"openai-sentinel-chat-requirements-token": "requirements",
-				"openai-sentinel-proof-token": "proof",
-				"openai-sentinel-turnstile-token": "turnstile",
-				"x-conduit-token": "conduit",
-				"x-oai-is-client-observation": "observation",
-				"x-oai-is-pending-updates": "pending",
-				"x-openai-target-path": "path",
-				"x-openai-target-route": "route",
+				"openai-sentinel-chat-requirements-token":         "requirements",
+				"openai-sentinel-proof-token":                     "proof",
+				"openai-sentinel-turnstile-token":                 "turnstile",
+				"x-conduit-token":                                 "conduit",
+				"x-oai-is-client-observation":                     "observation",
+				"x-oai-is-pending-updates":                        "pending",
+				"x-openai-target-path":                            "path",
+				"x-openai-target-route":                           "route",
 			},
 		})
 	}))

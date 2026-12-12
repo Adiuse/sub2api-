@@ -6,10 +6,10 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync/atomic"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,10 +54,10 @@ func newChatGPTWebRefreshTestService(statuses ...int) (*OpenAIGatewayService, *c
 	repo := &openAIAccountRepoStub{}
 	cache := newOpenAITokenCacheStub()
 	account := &Account{
-		ID:       401,
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeOAuth,
-		Status:   StatusActive,
+		ID:          401,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
 		Concurrency: 2,
 		Credentials: map[string]any{
 			"access_token":  "rejected-access-token",
@@ -69,8 +69,8 @@ func newChatGPTWebRefreshTestService(statuses ...int) (*OpenAIGatewayService, *c
 	provider, oauthClient, oauthService, accountRepo := newOpenAITokenProviderTestHarness(repo, cache, "rotated-access-token", "rotated-refresh-token")
 	upstream := &chatGPTWebRefreshTestUpstream{statuses: statuses}
 	svc := &OpenAIGatewayService{
-		accountRepo:       accountRepo,
-		httpUpstream:      upstream,
+		accountRepo:         accountRepo,
+		httpUpstream:        upstream,
 		openAITokenProvider: provider,
 	}
 	return svc, upstream, oauthClient, oauthService, account
@@ -112,11 +112,23 @@ func TestChatGPTWebStreamDoesNotRefreshOn403(t *testing.T) {
 	require.Equal(t, int32(0), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
 
-
 func TestChatGPTWebRequirementsBrokerFailureDoesNotTriggerAccountFailover(t *testing.T) {
 	brokerErr := &chatgptweb.RequirementsBrokerError{Err: errors.New("broker unavailable")}
 	err := chatGPTWebFailoverError(context.Background(), brokerErr)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorIs(t, err, brokerErr)
 	require.False(t, errors.As(err, &failoverErr))
+}
+
+func TestChatGPTWebRefreshUsesActualRejectedCachedToken(t *testing.T) {
+	svc, upstream, oauthClient, oauthService, account := newChatGPTWebRefreshTestService(http.StatusUnauthorized, http.StatusOK)
+	defer oauthService.Stop()
+	stale := snapshotOAuthRefreshAccount(account)
+	stale.Credentials["access_token"] = "older-scheduler-token"
+	require.NoError(t, svc.openAITokenProvider.tokenCache.SetAccessToken(context.Background(), OpenAITokenCacheKey(account), "rejected-access-token", time.Hour))
+	err := svc.streamChatGPTWebWithAuthRetry(context.Background(), stale, "gpt-5.6",
+		[]chatgptweb.Message{{Role: "user", Content: "hello"}}, func(chatgptweb.Event) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, []string{"Bearer rejected-access-token", "Bearer rotated-access-token"}, upstream.auth)
+	require.Equal(t, int32(1), atomic.LoadInt32(&oauthClient.refreshCalls))
 }

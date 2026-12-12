@@ -275,6 +275,16 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 // OAuth refresh after ChatGPT Web has returned HTTP 401. It is intentionally
 // unavailable to PAT, agent-identity and credential-shadow accounts.
 func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *Account) (string, error) {
+	rejectedToken := ""
+	if account != nil {
+		rejectedToken = account.GetOpenAIAccessToken()
+	}
+	return p.refreshAccessTokenAfterRejection(ctx, account, rejectedToken)
+}
+
+// Compare against the access token actually sent to upstream, not a mutable
+// account pointer or an older scheduler snapshot.
+func (p *OpenAITokenProvider) refreshAccessTokenAfterRejection(ctx context.Context, account *Account, rejectedToken string) (string, error) {
 	if p == nil {
 		return "", errors.New("OpenAI token provider is not configured")
 	}
@@ -291,6 +301,9 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 		p.metrics.touchNow()
 		return "", errors.New("OpenAI OAuth refresh token is missing")
 	}
+	if strings.TrimSpace(rejectedToken) == "" {
+		return "", errors.New("rejected OpenAI access token is missing")
+	}
 	if p.refreshAPI == nil || p.executor == nil {
 		p.metrics.refreshFailure.Add(1)
 		p.metrics.touchNow()
@@ -306,7 +319,7 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 	p.metrics.refreshRequests.Add(1)
 	p.metrics.touchNow()
 
-	result, err := p.refreshAPI.ForceRefresh(ctx, account, p.executor)
+	result, err := p.refreshAPI.ForceRefresh(ctx, account, p.executor, rejectedToken)
 	if err != nil {
 		p.metrics.refreshFailure.Add(1)
 		p.metrics.touchNow()
@@ -327,7 +340,7 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 		}
 		p.metrics.lockContention.Add(1)
 		p.metrics.touchNow()
-		cachedToken, waitErr := p.waitForRotatedTokenAfterLockRace(ctx, cacheKey, account.GetOpenAIAccessToken())
+		cachedToken, waitErr := p.waitForRotatedTokenAfterLockRace(ctx, cacheKey, rejectedToken)
 		if waitErr != nil {
 			p.metrics.refreshFailure.Add(1)
 			p.metrics.touchNow()
@@ -353,14 +366,14 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 			return "", errors.New("OpenAI account is unavailable after concurrent token refresh")
 		}
 		latestToken := freshAccount.GetOpenAIAccessToken()
-		if cachedToken != "" && cachedToken != account.GetOpenAIAccessToken() && latestToken == account.GetOpenAIAccessToken() {
+		if cachedToken != "" && cachedToken != rejectedToken && latestToken == rejectedToken {
 			latestCopy := *freshAccount
 			latestCopy.Credentials = shallowCopyMap(freshAccount.Credentials)
 			latestCopy.Credentials["access_token"] = cachedToken
 			freshAccount = &latestCopy
 			latestToken = cachedToken
 		}
-		if latestToken == "" || latestToken == account.GetOpenAIAccessToken() {
+		if latestToken == "" || latestToken == rejectedToken {
 			p.metrics.refreshFailure.Add(1)
 			p.metrics.touchNow()
 			return "", errors.New("concurrent OpenAI OAuth refresh did not publish a new access token")
@@ -393,7 +406,7 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 		p.metrics.touchNow()
 		return "", errors.New("OpenAI account changed authentication type during token refresh")
 	}
-	if freshAccount.GetOpenAIAccessToken() == account.GetOpenAIAccessToken() {
+	if freshAccount.GetOpenAIAccessToken() == rejectedToken {
 		p.metrics.refreshFailure.Add(1)
 		p.metrics.touchNow()
 		return "", errors.New("OpenAI OAuth refresh did not produce a new access token")

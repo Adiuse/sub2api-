@@ -24,11 +24,7 @@ import (
 // native image-variations endpoint.
 const variationPrompt = "Create high-quality variations of the supplied image. Preserve its main subject and intent while changing composition and visual details."
 
-func prepareVariation(body []byte, contentType string) ([]byte, string, error) {
-	return prepareVariationWithBudget(context.Background(), body, contentType)
-}
-
-func prepareVariationWithBudget(ctx context.Context, body []byte, contentType string) ([]byte, string, error) {
+func prepareVariation(ctx context.Context, body []byte, contentType string) ([]byte, string, error) {
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") || strings.TrimSpace(params["boundary"]) == "" {
 		return nil, "", localopenai.ErrInvalid
@@ -197,7 +193,7 @@ func PrepareImageVariation(c *gin.Context) {
 		localError(c, localopenai.ErrLimit)
 		return
 	}
-	rewritten, contentType, err := prepareVariationWithBudget(c.Request.Context(), body, c.GetHeader("Content-Type"))
+	rewritten, contentType, err := prepareVariation(c.Request.Context(), body, c.GetHeader("Content-Type"))
 	if err != nil {
 		localError(c, err)
 		return

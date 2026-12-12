@@ -74,15 +74,15 @@ func TestClientRequirementsBrokerContractDoesNotReceiveCredentialsOrPrompt(t *te
 	brokerClient := &http.Client{Timeout: time.Second}
 	requirements := HTTPRequirementsBroker{URL: broker.URL, Client: brokerClient}
 	client, err := New(Config{
-		Upstream:         roundTripTestUpstream{client: upstream.Client()},
-		BaseURL:          upstream.URL,
-		AccessToken:      secretOAuth,
-		ChatGPTAccountID: secretAccount,
-		DeviceID:         "device-123",
-		UserAgent:        secretAgent,
-		Timezone:         "Europe/Berlin",
+		Upstream:          roundTripTestUpstream{client: upstream.Client()},
+		BaseURL:           upstream.URL,
+		AccessToken:       secretOAuth,
+		ChatGPTAccountID:  secretAccount,
+		DeviceID:          "device-123",
+		UserAgent:         secretAgent,
+		Timezone:          "Europe/Berlin",
 		TimezoneOffsetMin: 60,
-		Requirements:     requirements,
+		Requirements:      requirements,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -148,9 +148,9 @@ func TestClientDoesNotCallUpstreamWhenRequirementsBrokerFails(t *testing.T) {
 	defer upstream.Close()
 
 	client, err := New(Config{
-		Upstream: roundTripTestUpstream{client: upstream.Client()},
-		BaseURL: upstream.URL,
-		AccessToken: "token",
+		Upstream:     roundTripTestUpstream{client: upstream.Client()},
+		BaseURL:      upstream.URL,
+		AccessToken:  "token",
 		Requirements: HTTPRequirementsBroker{URL: broker.URL},
 	})
 	if err != nil {

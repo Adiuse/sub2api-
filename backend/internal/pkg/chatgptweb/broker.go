@@ -19,7 +19,7 @@ const (
 	maxRequirementsHeaderValue       = 64 << 10
 	maxRequirementsHeaders           = 16
 	defaultRequirementsBrokerTimeout = 10 * time.Second
-	maxRequirementsBrokerTimeout    = 60 * time.Second
+	maxRequirementsBrokerTimeout     = 60 * time.Second
 )
 
 var allowedRequirementsHeaders = map[string]struct{}{

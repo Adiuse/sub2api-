@@ -189,12 +189,16 @@ func (api *OAuthRefreshAPI) ForceRefresh(
 	ctx context.Context,
 	account *Account,
 	executor OAuthRefreshExecutor,
+	rejectedToken string,
 ) (*OAuthRefreshResult, error) {
 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
 		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
 		return nil, errors.New("forced refresh requires a regular OpenAI OAuth account with a refresh token")
 	}
-	return api.refreshIfNeeded(ctx, account, executor, 0, true, account.GetOpenAIAccessToken())
+	if strings.TrimSpace(rejectedToken) == "" {
+		return nil, errors.New("forced refresh requires the rejected access token")
+	}
+	return api.refreshIfNeeded(ctx, account, executor, 0, true, rejectedToken)
 }
 
 func (api *OAuthRefreshAPI) refreshIfNeeded(

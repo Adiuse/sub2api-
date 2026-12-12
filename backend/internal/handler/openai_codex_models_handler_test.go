@@ -1032,7 +1032,6 @@ func TestCodexModelsDiscoveryProjectsWildcardMappingWithoutAllowlist(t *testing.
 	}
 }
 
-
 func TestFilterChatGPTWebModelsForGroupHonorsModelAllowlist(t *testing.T) {
 	models := []chatgptweb.Model{
 		{ID: "gpt-5.6", Name: "GPT 5.6"},

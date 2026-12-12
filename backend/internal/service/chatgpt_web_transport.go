@@ -48,18 +48,19 @@ func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(ctx context.Context, 
 	return credentialAccount, nil
 }
 
-func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context, credentialAccount *Account) (*chatgptweb.Client, error) {
+func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context, credentialAccount *Account) (*chatgptweb.Client, string, error) {
 	if credentialAccount == nil {
-		return nil, errors.New("ChatGPT Web credential account is nil")
+		return nil, "", errors.New("ChatGPT Web credential account is nil")
 	}
 	token, authMode, err := s.GetAccessToken(ctx, credentialAccount)
 	if err != nil {
-		return nil, fmt.Errorf("get ChatGPT Web access token: %w", err)
+		return nil, "", fmt.Errorf("get ChatGPT Web access token: %w", err)
 	}
 	if authMode != "oauth" {
-		return nil, errors.New("ChatGPT Web transport requires OAuth authentication")
+		return nil, "", errors.New("ChatGPT Web transport requires OAuth authentication")
 	}
-	return s.newChatGPTWebClientWithToken(ctx, credentialAccount, token)
+	client, err := s.newChatGPTWebClientWithToken(ctx, credentialAccount, token)
+	return client, token, err
 }
 
 func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context, credentialAccount *Account, token string) (*chatgptweb.Client, error) {
@@ -95,26 +96,26 @@ func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context,
 	}
 
 	return chatgptweb.New(chatgptweb.Config{
-		Upstream:            s.httpUpstream,
-		AccessToken:         token,
-		ChatGPTAccountID:    credentialAccount.GetChatGPTAccountID(),
-		DeviceID:            credentialAccount.GetOpenAIDeviceID(),
-		UserAgent:           credentialAccount.GetOpenAIUserAgent(),
-		ProxyURL:            proxyURL,
-		AccountID:           credentialAccount.ID,
+		Upstream:           s.httpUpstream,
+		AccessToken:        token,
+		ChatGPTAccountID:   credentialAccount.GetChatGPTAccountID(),
+		DeviceID:           credentialAccount.GetOpenAIDeviceID(),
+		UserAgent:          credentialAccount.GetOpenAIUserAgent(),
+		ProxyURL:           proxyURL,
+		AccountID:          credentialAccount.ID,
 		AccountConcurrency: credentialAccount.Concurrency,
-		Requirements:        requirements,
+		Requirements:       requirements,
 	})
 }
 
-func (s *OpenAIGatewayService) refreshChatGPTWebAccessToken(ctx context.Context, credentialAccount *Account) (string, error) {
+func (s *OpenAIGatewayService) refreshChatGPTWebAccessToken(ctx context.Context, credentialAccount *Account, rejectedToken string) (string, error) {
 	if credentialAccount == nil {
 		return "", errors.New("ChatGPT Web credential account is nil")
 	}
 	if s.openAITokenProvider == nil {
 		return "", errors.New("OpenAI OAuth token provider is not configured")
 	}
-	return s.openAITokenProvider.RefreshAccessToken(ctx, credentialAccount)
+	return s.openAITokenProvider.refreshAccessTokenAfterRejection(ctx, credentialAccount, rejectedToken)
 }
 
 func isChatGPTWebUnauthorized(err error) bool {
@@ -128,7 +129,7 @@ func (s *OpenAIGatewayService) FetchChatGPTWebModels(ctx context.Context, accoun
 		return nil, err
 	}
 	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
-	client, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
+	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +138,7 @@ func (s *OpenAIGatewayService) FetchChatGPTWebModels(ctx context.Context, accoun
 		return models, err
 	}
 
-	token, refreshErr := s.refreshChatGPTWebAccessToken(ctx, credentialAccount)
+	token, refreshErr := s.refreshChatGPTWebAccessToken(ctx, credentialAccount, rejectedToken)
 	if refreshErr != nil {
 		return nil, fmt.Errorf("ChatGPT Web rejected the OAuth access token and refresh failed: %w", refreshErr)
 	}
@@ -163,7 +164,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 		return err
 	}
 	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
-	client, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
+	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
 	if err != nil {
 		return err
 	}
@@ -179,7 +180,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 		return err
 	}
 
-	token, refreshErr := s.refreshChatGPTWebAccessToken(ctx, credentialAccount)
+	token, refreshErr := s.refreshChatGPTWebAccessToken(ctx, credentialAccount, rejectedToken)
 	if refreshErr != nil {
 		return fmt.Errorf("ChatGPT Web rejected the OAuth access token and refresh failed: %w", refreshErr)
 	}
@@ -191,7 +192,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 }
 
 type chatGPTWebChatRequest struct {
-	Model string `json:"model"`
+	Model    string `json:"model"`
 	Messages []struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`

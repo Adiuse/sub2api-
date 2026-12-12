@@ -28,7 +28,7 @@ type Config struct {
 	DeviceID           string
 	UserAgent          string
 	ProxyURL           string
-	AccountID           int64
+	AccountID          int64
 	AccountConcurrency int
 	Requirements       RequirementsProvider
 	Timezone           string
@@ -36,18 +36,18 @@ type Config struct {
 }
 
 type Client struct {
-	upstream            Upstream
-	baseURL             string
-	accessToken         string
-	chatGPTAccountID    string
-	deviceID            string
-	userAgent           string
-	proxyURL            string
-	accountID           int64
-	accountConcurrency  int
-	requirements        RequirementsProvider
-	timezone            string
-	timezoneOffsetMin   int
+	upstream           Upstream
+	baseURL            string
+	accessToken        string
+	chatGPTAccountID   string
+	deviceID           string
+	userAgent          string
+	proxyURL           string
+	accountID          int64
+	accountConcurrency int
+	requirements       RequirementsProvider
+	timezone           string
+	timezoneOffsetMin  int
 }
 
 type Model struct {
@@ -108,18 +108,18 @@ func New(cfg Config) (*Client, error) {
 		timezone = "UTC"
 	}
 	return &Client{
-		upstream:            cfg.Upstream,
-		baseURL:             baseURL,
-		accessToken:         token,
-		chatGPTAccountID:    strings.TrimSpace(cfg.ChatGPTAccountID),
-		deviceID:            deviceID,
-		userAgent:           strings.TrimSpace(cfg.UserAgent),
-		proxyURL:            cfg.ProxyURL,
-		accountID:           cfg.AccountID,
-		accountConcurrency:  cfg.AccountConcurrency,
-		requirements:        requirements,
-		timezone:            timezone,
-		timezoneOffsetMin:   cfg.TimezoneOffsetMin,
+		upstream:           cfg.Upstream,
+		baseURL:            baseURL,
+		accessToken:        token,
+		chatGPTAccountID:   strings.TrimSpace(cfg.ChatGPTAccountID),
+		deviceID:           deviceID,
+		userAgent:          strings.TrimSpace(cfg.UserAgent),
+		proxyURL:           cfg.ProxyURL,
+		accountID:          cfg.AccountID,
+		accountConcurrency: cfg.AccountConcurrency,
+		requirements:       requirements,
+		timezone:           timezone,
+		timezoneOffsetMin:  cfg.TimezoneOffsetMin,
 	}, nil
 }
 
@@ -276,9 +276,9 @@ func buildConversationPayloadWithTimezone(model string, messages []Message, time
 		"system_hints":                         []any{},
 		"supports_buffering":                   true,
 		"supported_encodings":                  []string{"v1"},
-		"client_contextual_info":                map[string]any{"app_name": "chatgpt.com"},
+		"client_contextual_info":               map[string]any{"app_name": "chatgpt.com"},
 		"paragen_cot_summary_display_override": "allow",
-		"force_parallel_switch":                 "auto",
+		"force_parallel_switch":                "auto",
 	}
 }
 

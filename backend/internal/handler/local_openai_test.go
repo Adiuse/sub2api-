@@ -4,6 +4,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -96,7 +97,7 @@ func TestImageVariationAdaptsToEdit(t *testing.T) {
 		{"response_format", "b64_json"},
 		{"size", "1024x1024"},
 	})
-	out, ct, err := prepareVariation(body, contentType)
+	out, ct, err := prepareVariation(context.Background(), body, contentType)
 	require.NoError(t, err)
 	r := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(out))
 	r.Header.Set("Content-Type", ct)
@@ -122,18 +123,18 @@ func TestImageVariationAdaptsToEdit(t *testing.T) {
 		{{"model", "gpt-image-1"}, {"size", "9999x9999"}},
 	} {
 		body, contentType := variationRequest(t, fields)
-		_, _, err := prepareVariation(body, contentType)
+		_, _, err := prepareVariation(context.Background(), body, contentType)
 		require.Error(t, err)
 	}
 
 	invalidBody, invalidContentType := variationRequestWithImage(t, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, [][2]string{{"model", "gpt-image-1"}})
-	_, _, err = prepareVariation(invalidBody, invalidContentType)
+	_, _, err = prepareVariation(context.Background(), invalidBody, invalidContentType)
 	require.Error(t, err)
 }
 
 func TestImageVariationRequiresExplicitModelForGroupAllowlist(t *testing.T) {
 	body, contentType := variationRequest(t, nil)
-	_, _, err := prepareVariation(body, contentType)
+	_, _, err := prepareVariation(context.Background(), body, contentType)
 	require.Error(t, err)
 }
 
@@ -223,7 +224,7 @@ func TestImageVariationRejectsTruncatedValidHeader(t *testing.T) {
 	_, _, err := image.DecodeConfig(bytes.NewReader(truncated))
 	require.NoError(t, err)
 	body, contentType := variationRequestWithImage(t, truncated, [][2]string{{"model", "gpt-image-1"}})
-	_, _, err = prepareVariation(body, contentType)
+	_, _, err = prepareVariation(context.Background(), body, contentType)
 	require.ErrorIs(t, err, localopenai.ErrInvalid)
 }
 
@@ -290,7 +291,7 @@ func TestLocalResponsesAndAttachmentSuccessPath(t *testing.T) {
 
 func TestImageVariationMultipleOutputsUseEditCount(t *testing.T) {
 	body, contentType := variationRequest(t, [][2]string{{"model", "gpt-image-1"}, {"n", "3"}})
-	out, ct, err := prepareVariation(body, contentType)
+	out, ct, err := prepareVariation(context.Background(), body, contentType)
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(out))
 	req.Header.Set("Content-Type", ct)

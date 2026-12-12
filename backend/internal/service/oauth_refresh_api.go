@@ -179,6 +179,32 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	executor OAuthRefreshExecutor,
 	refreshWindow time.Duration,
 ) (*OAuthRefreshResult, error) {
+	return api.refreshIfNeeded(ctx, account, executor, refreshWindow, false, "")
+}
+
+// ForceRefresh refreshes a regular OpenAI OAuth credential after the upstream
+// has rejected its access token, even when expires_at is still in the future.
+// It deliberately excludes PAT, agent-identity and shadow credentials.
+func (api *OAuthRefreshAPI) ForceRefresh(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+) (*OAuthRefreshResult, error) {
+	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
+		return nil, errors.New("forced refresh requires a regular OpenAI OAuth account with a refresh token")
+	}
+	return api.refreshIfNeeded(ctx, account, executor, 0, true, account.GetOpenAIAccessToken())
+}
+
+func (api *OAuthRefreshAPI) refreshIfNeeded(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+	refreshWindow time.Duration,
+	force bool,
+	expectedAccessToken string,
+) (*OAuthRefreshResult, error) {
 	if api == nil || api.accountRepo == nil {
 		return nil, errors.New("oauth refresh account repository is not configured")
 	}
@@ -255,6 +281,16 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			return nil, withGrokCredentialFailureSnapshot(eligibilityErr, freshAccount)
 		}
 	}
+	if force && (freshAccount.Platform != PlatformOpenAI || freshAccount.Type != AccountTypeOAuth ||
+		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() || strings.TrimSpace(freshAccount.GetOpenAIRefreshToken()) == "") {
+		return nil, fmt.Errorf("%w: OpenAI OAuth credentials changed before forced refresh", errOAuthRefreshAccountStateChanged)
+	}
+	// Another request may have already rotated the rejected token while this
+	// request waited for the refresh lock. Reuse that durable token instead of
+	// consuming the newly rotated refresh token a second time.
+	if force && expectedAccessToken != "" && freshAccount.GetOpenAIAccessToken() != expectedAccessToken {
+		return &OAuthRefreshResult{Account: freshAccount}, nil
+	}
 	if !executor.CanRefresh(freshAccount) {
 		if requestPath && freshAccount.IsGrokOAuth() && strings.TrimSpace(freshAccount.GetGrokRefreshToken()) == "" {
 			return nil, withGrokCredentialFailureSnapshot(errGrokOAuthRefreshTokenMissing, freshAccount)
@@ -266,7 +302,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}
 
 	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）
-	if !executor.NeedsRefresh(freshAccount, refreshWindow) {
+	if !force && !executor.NeedsRefresh(freshAccount, refreshWindow) {
 		return &OAuthRefreshResult{
 			Account: freshAccount,
 		}, nil

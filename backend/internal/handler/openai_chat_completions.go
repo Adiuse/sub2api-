@@ -182,6 +182,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	// composite 账号池 per-attempt 平台策略状态：被配额/渠道限制拒绝的平台记入
 	// deniedPlatforms，重选时以 filtered candidate ctx 传 selector 做整平台 mask；
 	// 原请求 ctx 的候选池 immutable，不把选中账号写回。非池请求恒不生效。
+	useChatGPTWeb := strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true")
+	if useChatGPTWeb && requestPlatform != service.PlatformOpenAI {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "ChatGPT Web transport is only available for OpenAI groups")
+		return
+	}
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	selectionCtx := c.Request.Context()
@@ -199,7 +204,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			forwardModel,
 			failedAccountIDs,
 			service.OpenAIUpstreamTransportAny,
-			service.OpenAIEndpointCapabilityChatCompletions,
+			func() service.OpenAIEndpointCapability {
+				if useChatGPTWeb {
+					return service.OpenAIEndpointCapabilityChatGPTWeb
+				}
+				return service.OpenAIEndpointCapabilityChatCompletions
+			}(),
 			false,
 			false,
 			true,
@@ -339,6 +349,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			forwardCtx := c.Request.Context()
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
+			}
+			if useChatGPTWeb {
+				return h.gatewayService.ForwardChatGPTWeb(forwardCtx, c, account, forwardBody, channelMapping.MappedModel)
 			}
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()

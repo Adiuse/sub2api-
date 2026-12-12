@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -1029,4 +1030,20 @@ func TestCodexModelsDiscoveryProjectsWildcardMappingWithoutAllowlist(t *testing.
 			require.Equal(t, http.StatusNotModified, second.Code)
 		})
 	}
+}
+
+
+func TestFilterChatGPTWebModelsForGroupHonorsModelAllowlist(t *testing.T) {
+	models := []chatgptweb.Model{
+		{ID: "gpt-5.6", Name: "GPT 5.6"},
+		{ID: "gpt-5.5", Name: "GPT 5.5"},
+	}
+	group := &service.Group{
+		ModelAllowlist: service.GroupModelAllowlist{
+			Enabled: true,
+			Models:  []string{"gpt-5.6"},
+		},
+	}
+	filtered := filterChatGPTWebModelsForGroup(models, group)
+	require.Equal(t, []chatgptweb.Model{{ID: "gpt-5.6", Name: "GPT 5.6"}}, filtered)
 }

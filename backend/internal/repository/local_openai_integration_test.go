@@ -3,7 +3,10 @@
 package repository
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5" // #nosec G501 -- upload integrity test
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -152,4 +155,179 @@ func TestLocalOpenAICleanupExpiredAndSoftDeletedAcrossGroups(t *testing.T) {
 	require.Zero(t, deletedCount)
 	require.Zero(t, expiredCount)
 	require.Equal(t, 1, activeCount)
+}
+
+func TestLocalOpenAITextBatchLifecycle(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	suffix, err := localopenai.ID("batch-")
+	require.NoError(t, err)
+	user, err := client.User.Create().SetEmail(suffix + "@example.test").SetPasswordHash("test-password-hash").SetStatus(service.StatusActive).SetRole(service.RoleUser).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.User.DeleteOneID(user.ID).Exec(ctx) })
+	group, err := client.Group.Create().SetName(suffix).SetStatus(service.StatusActive).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Group.DeleteOneID(group.ID).Exec(ctx) })
+	repo := NewAPIKeyRepository(client, integrationDB)
+	first := &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: "sk-" + suffix, Name: "batch-first", Status: service.StatusActive}
+	second := &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: "sk-2-" + suffix, Name: "batch-second", Status: service.StatusActive}
+	require.NoError(t, repo.Create(ctx, first))
+	require.NoError(t, repo.Create(ctx, second))
+	t.Cleanup(func() {
+		_ = client.APIKey.DeleteOneID(first.ID).Exec(ctx)
+		_ = client.APIKey.DeleteOneID(second.ID).Exec(ctx)
+	})
+	owner := localopenai.Owner{KeyID: first.ID, GroupID: group.ID}
+	other := localopenai.Owner{KeyID: second.ID, GroupID: group.ID}
+	s := localopenai.New(integrationDB)
+	input := localopenai.Object{ID: "file_local_" + suffix, Kind: "file", Metadata: json.RawMessage(`{"purpose":"batch"}`), Content: []byte(`{"custom_id":"one","method":"POST","url":"/v1/responses","body":{"model":"gpt","input":"one"}}` + "\n" + `{"custom_id":"two","method":"POST","url":"/v1/responses","body":{"model":"gpt","input":"two"}}`), Created: time.Now()}
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.Put(input) }))
+	_, err = s.CreateBatch(ctx, other, input.ID, "/v1/responses", "192.0.2.1", json.RawMessage("{}"))
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	b, err := s.CreateBatch(ctx, owner, input.ID, "/v1/responses", "192.0.2.1", json.RawMessage("{}"))
+	require.NoError(t, err)
+	_, err = s.GetBatch(ctx, other, b.ID)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	_, err = s.CancelBatch(ctx, other, b.ID)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	claim, err := s.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	require.Equal(t, b.ID, claim.BatchID)
+	require.Equal(t, "one", claim.CustomID)
+	// Another replica cannot claim that job while its item lease is active.
+	otherReplica := localopenai.New(integrationDB)
+	none, err := otherReplica.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.Nil(t, none)
+	require.NoError(t, s.FinishBatchItem(ctx, *claim, localopenai.BatchResult{Status: 200, RequestID: "request-1", Body: json.RawMessage(`{"id":"response-1"}`)}))
+	claim, err = s.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	require.Equal(t, "two", claim.CustomID)
+	// Simulate an interrupted process: the running item must become an error,
+	// never be dispatched again.
+	_, err = integrationDB.ExecContext(ctx, "UPDATE local_openai_text_batch_items SET lease_until=NOW()-INTERVAL '1 second' WHERE batch_id=$1 AND state='running'", b.ID)
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, "UPDATE local_openai_text_batches SET next_action_at=NOW() WHERE id=$1", b.ID)
+	require.NoError(t, err)
+	final, err := otherReplica.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, final)
+	require.True(t, final.Finalize)
+	require.Error(t, s.FinishBatchItem(ctx, *claim, localopenai.BatchResult{Status: 200, Body: json.RawMessage("{}")}))
+	require.NoError(t, otherReplica.FinalizeBatch(ctx, *final))
+	b, err = s.GetBatch(ctx, owner, b.ID)
+	require.NoError(t, err)
+	require.Equal(t, "completed", b.Status)
+	require.Equal(t, 1, b.RequestCounts.Completed)
+	require.Equal(t, 1, b.RequestCounts.Failed)
+	require.NotNil(t, b.OutputFileID)
+	require.NotNil(t, b.ErrorFileID)
+	out, err := s.Get(ctx, owner, "file", *b.OutputFileID)
+	require.NoError(t, err)
+	require.Contains(t, string(out.Content), "response-1")
+	failed, err := s.Get(ctx, owner, "file", *b.ErrorFileID)
+	require.NoError(t, err)
+	require.Contains(t, string(failed.Content), "interrupted")
+	_, err = s.Get(ctx, other, "file", *b.OutputFileID)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	// Cancellation prevents pending items from ever being executed.
+	cancelled, err := s.CreateBatch(ctx, owner, input.ID, "/v1/responses", "192.0.2.1", json.RawMessage("{}"))
+	require.NoError(t, err)
+	cancelled, err = s.CancelBatch(ctx, owner, cancelled.ID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelling", cancelled.Status)
+	final, err = s.ClaimBatch(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, final)
+	require.True(t, final.Finalize)
+	require.NoError(t, s.FinalizeBatch(ctx, *final))
+	cancelled, err = s.GetBatch(ctx, owner, cancelled.ID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", cancelled.Status)
+	require.Equal(t, 2, cancelled.RequestCounts.Failed)
+	var reserved int64
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT SUM(reserved_bytes) FROM local_openai_text_batches WHERE api_key_id=$1", owner.KeyID).Scan(&reserved))
+	require.Zero(t, reserved)
+}
+
+func TestLocalOpenAIChunkedUpload(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	suffix, err := localopenai.ID("blob-")
+	require.NoError(t, err)
+	user, err := client.User.Create().SetEmail(suffix + "@example.test").SetPasswordHash("test-password-hash").SetStatus(service.StatusActive).SetRole(service.RoleUser).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.User.DeleteOneID(user.ID).Exec(ctx) })
+	group, err := client.Group.Create().SetName(suffix).SetStatus(service.StatusActive).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Group.DeleteOneID(group.ID).Exec(ctx) })
+	repo := NewAPIKeyRepository(client, integrationDB)
+	key := &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: "sk-" + suffix, Name: "blob", Status: service.StatusActive}
+	otherKey := &service.APIKey{UserID: user.ID, GroupID: &group.ID, Key: "sk-other-" + suffix, Name: "other", Status: service.StatusActive}
+	require.NoError(t, repo.Create(ctx, key))
+	require.NoError(t, repo.Create(ctx, otherKey))
+	t.Cleanup(func() {
+		_ = client.APIKey.DeleteOneID(key.ID).Exec(ctx)
+		_ = client.APIKey.DeleteOneID(otherKey.ID).Exec(ctx)
+	})
+	owner := localopenai.Owner{KeyID: key.ID, GroupID: group.ID}
+	other := localopenai.Owner{KeyID: otherKey.ID, GroupID: group.ID}
+	s := localopenai.New(integrationDB)
+	upload := localopenai.Object{ID: "upload_" + suffix, Kind: "upload", Metadata: json.RawMessage("{}"), Created: time.Now()}
+	file := localopenai.Object{ID: "file_" + suffix, Kind: "file", Metadata: json.RawMessage("{}"), Created: time.Now()}
+	a := bytes.Repeat([]byte("a"), localopenai.MaxFileBytes)
+	b := []byte("b")
+	size := int64(len(a) + len(b))
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error {
+		if err := tx.Put(upload); err != nil {
+			return err
+		}
+		return tx.ReserveLargeBlob(upload.ID, size)
+	}))
+	require.ErrorIs(t, s.Mutate(ctx, other, func(tx *localopenai.Tx) error { return tx.PutBlobPart(upload.ID, "x", bytes.NewReader(b), 1) }), localopenai.ErrNotFound)
+	require.ErrorIs(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.PutBlobPart(upload.ID, "short", bytes.NewReader(b), 2) }), localopenai.ErrInvalid)
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error {
+		return tx.PutBlobPart(upload.ID, "a", bytes.NewReader(a), int64(len(a)))
+	}))
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.PutBlobPart(upload.ID, "b", bytes.NewReader(b), 1) }))
+	require.Error(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error {
+		if err := tx.Put(file); err != nil {
+			return err
+		}
+		return tx.CompleteBlob(upload.ID, file.ID, []string{"a", "a"}, "")
+	}))
+	_, err = s.Get(ctx, owner, "file", file.ID)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	digest := md5.New() // #nosec G401 -- upload integrity test
+	_, _ = digest.Write(b)
+	_, _ = digest.Write(a)
+	checksum := hex.EncodeToString(digest.Sum(nil))
+	require.Error(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error {
+		if err := tx.Put(file); err != nil {
+			return err
+		}
+		return tx.CompleteBlob(upload.ID, file.ID, []string{"b", "a"}, "00000000000000000000000000000000")
+	}))
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error {
+		if err := tx.Put(file); err != nil {
+			return err
+		}
+		return tx.CompleteBlob(upload.ID, file.ID, []string{"b", "a"}, checksum)
+	}))
+	var out bytes.Buffer
+	require.ErrorIs(t, s.StreamLargeFile(ctx, other, file.ID, &out, size), localopenai.ErrNotFound)
+	require.Zero(t, out.Len())
+	require.NoError(t, s.StreamLargeFile(ctx, owner, file.ID, &out, size))
+	require.Equal(t, size, int64(out.Len()))
+	require.Equal(t, byte('b'), out.Bytes()[0])
+	require.Equal(t, a, out.Bytes()[1:])
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.Delete("upload", upload.ID) }))
+	out.Reset()
+	require.NoError(t, s.StreamLargeFile(ctx, owner, file.ID, &out, size))
+	require.NoError(t, s.Mutate(ctx, owner, func(tx *localopenai.Tx) error { return tx.Delete("file", file.ID) }))
+	var n int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM local_openai_blobs WHERE api_key_id=$1", owner.KeyID).Scan(&n))
+	require.Zero(t, n)
 }

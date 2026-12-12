@@ -18,9 +18,9 @@ for actual generation.
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; two message include selectors supported; other item types remain unsupported |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
-| Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
+| Multipart uploads | handler/local_openai.go; pkg/localopenai/blob.go; migration 256 | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; uploads up to 8 GiB with bounded 1 MiB SQL chunks and 64 MiB parts; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
 | Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction, including user image file IDs as inline image_url; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
-| Text Batch | Existing V6 image worker is not a text worker | Not implemented; durable dispatch must revalidate authorization, account scheduling, rate limits and billing without retaining plaintext client credentials |
+| Text Batch | handler/local_openai_batch.go; pkg/localopenai/batch.go; migration 255 | Scoped create/list/get/cancel, immutable JSONL input, 24-hour window, cross-replica claims/leases, ordinary gateway dispatch, terminal output/error Files, bounded local quota and no automatic redispatch after an ambiguous interruption. Unit and integration fixtures; no live acceptance claimed |
 | Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1–10 (subject to the existing native image capability/scheduler), b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
 
 ## ChatGPT Web requirements and authentication
@@ -56,8 +56,17 @@ There is no filesystem store or new credential storage. All mutations lock the
 existing API key row and verify active ownership, serialize per-key limits and
 commit atomically. The key/group scope is shared across replicas through SQL,
 so there is no separate Redis cache of sensitive objects. Explicit caps:
-25 MiB per file/upload, 2 MiB metadata, 128 MiB and 1000 objects per key,
-100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless Files Create or Upload specifies a different valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
+25 MiB per direct Files Create or inline payload, 2 MiB metadata, 128 MiB
+and 1000 inline objects per key; 100 parts for legacy small uploads, 1000
+parts for chunked uploads, and 1000 items per conversation. Migration 256
+adds large upload/file manifests with 1 MiB database chunks, 64 MiB parts,
+and a separate 8 GiB total per-key declared large-object reservation across
+groups. Completion transfers the manifest to its file without copying bytes;
+content downloads stream ordered chunks. Cancel, expiry and deletion reclaim
+chunks through scoped foreign keys. Part ingress is bounded, with temporary
+multipart disk spooling; the existing configurable gateway body limit and
+deployment disk/database capacity still apply. Large files cannot be inlined
+into generation requests or parsed as local Batch inputs. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless Files Create or Upload specifies a different valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
 both lazily on the next successful owner mutation and by a scheduled cleanup
 worker. The worker also purges objects belonging to soft-deleted API keys,
 including objects created before a group reassignment; hard deletion of a key/group continues to cascade. Cleanup runs in bounded
@@ -70,6 +79,29 @@ or a conversation changes concurrently; the request returns an error rather
 than falsely reporting local persistence. There is no automatic retry of this
 operation. The variation endpoint is an edit-based approximation, not a new
 upstream model or a native variation contract. A full image decode and decoded-memory reservation are required before rewriting the request.
+
+## Local text Batch
+
+Migration 255 adds durable owner-scoped jobs and items. POST /v1/batches
+accepts a local purpose=batch JSONL file, a 24h completion window and endpoint
+/v1/chat/completions or /v1/responses. Each line has a unique custom_id,
+method POST, the matching URL and a self-contained non-streaming body.
+GET /v1/batches, GET /v1/batches/:id and POST /v1/batches/:id/cancel expose
+status, counts, pagination and cancellation. Limits: 1000 entries, 25 MiB
+input, 2 MiB per request/result, 25 MiB combined JSONL output/errors, two
+active jobs per key and 1000 retained jobs. Independent requests are processed
+serially per batch; each replica has one worker. Reservations prevent other
+local writes from consuming capacity needed for final output/error files.
+The worker stores no client API credential; it revalidates the original
+key/group and security IP at ordinary gateway dispatch, preserving
+model policy, prompt moderation, scheduling, quota, billing and rate limits.
+In-progress claims have a five-minute lease and a bounded four-minute
+dispatch deadline. Cancellation does not replay an already running request;
+an ambiguous interrupted claim becomes an error, never automatically
+requeued. In one transaction terminal JSONL files become available through
+Files, staging rows are deleted and reservations are released. Terminal jobs
+and result files are retained 30 days. These local resource limits are
+deliberate and not advertised as full public Batch service capacity.
 
 ## Verification
 
@@ -84,6 +116,13 @@ upstream model or a native variation contract. A full image decode and decoded-m
   forwarding, store:false and normal HTTP errors, gateway-sized request bodies,
   streamed conversation ordering and atomic rollback on concurrent changes,
   and cleanup worker start/stop/bounded batches are covered by regression tests.
+- Text Batch unit fixtures cover JSONL validation, output formatting,
+  credential-free ordinary dispatch and ambiguous interruption. PostgreSQL
+  integration fixtures cover cross-key denial, replica claim exclusion, late
+  completion denial, cancellation and output/error finalization. Chunked
+  upload integration fixtures cover ordered download, checksum rollback,
+  scoped access, and cascading deletion. Execution against a live PostgreSQL
+  deployment and full-size throughput/retention validation remain required.
 - PostgreSQL integration: isolation between keys in the same group, scoped
   pagination, Files purpose filtering and both cursor directions, cross-key delete denial, rollback, expired uploads and deletion. Scheduled retention
   tests cover expired objects, soft-deleted keys after group reassignment, and
@@ -130,20 +169,19 @@ Release blockers and limitations must not be represented as implemented:
   tool calls, and string or typed text/image/file tool outputs. The supported `include` selectors are
   `message.input_image.image_url` and `message.output_text.logprobs`;
   unsupported selectors/item types are rejected rather than fabricated. Item creation, listing and retrieval consistently project the supported selectors without removing stored replay content.
-- The 25 MiB local object cap is materially smaller than the public Uploads
-  API's maximum; it is a deliberate PostgreSQL/memory protection, not an
-  assertion of full size compatibility. Removing it requires a bounded,
-  streaming storage design and corresponding quota/migration tests.
+- The Uploads size contract now permits 8 GiB with chunked SQL storage.
+  Direct Files Create, attachment inlining and Batch input retain their 25 MiB
+  bound. The new per-key reservation, configurable gateway limit, PostgreSQL
+  disk capacity and 1000-part limit remain operational constraints; an actual
+  8 GiB end-to-end upload has not been accepted in a running deployment.
 - Long-context automation must not promise to exceed a model's own context
   window. Local attachment resolution does not make Web or other providers
   support files. Inline UTF-8 plain-text and image attachments are included in the existing current-user moderation extraction; format-specific binary document extraction and live policy acceptance are not established. Automatic prompt-to-file conversion and chunk aggregation
   remain unimplemented.
-- Text batches are not implemented. Acceptance requires durable scoped jobs
-  and items, worker claims across replicas, cancellation and terminal output/
-  error files, credential-free job records, authorization and group membership
-  revalidation at dispatch, preserved prompt audit/billing/rate-limit paths,
-  and an explicit policy for ambiguous interrupted billable requests (no
-  automatic duplicate execution). The image batch worker alone is not evidence.
+- Text Batch is implemented for self-contained, non-streaming text requests
+  through Chat Completions and Responses; live-provider and PostgreSQL
+  acceptance remain pending. The bounded local worker is not the public
+  OpenAI Batch service, and does not promise upstream batch pricing or throughput.
 - Image variations remain an edit-based approximation with an explicitly
   allowlisted model and base64 response; requests for multiple images require a capable existing image-edits account; upstream support is not
   guaranteed. Do not add synthetic URLs or unverified model defaults.

@@ -107,6 +107,7 @@ func provideCleanup(
 	geminiCachedContent *service.GeminiCachedContentService,
 	batchImageCleanup *service.BatchImageCleanupService,
 	localOpenAICleanup *service.LocalOpenAICleanupService,
+	handlers *handler.Handlers,
 	batchImageWorker *service.BatchImageWorkerRuntime,
 	pricing *service.PricingService,
 	emailQueue *service.EmailQueueService,
@@ -139,6 +140,11 @@ func provideCleanup(
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if handlers != nil && handlers.LocalOpenAI != nil {
+			if err := handlers.LocalOpenAI.StopTextBatchWorker(ctx); err != nil {
+				log.Printf("[cleanup] local text batch worker stop: %v", err)
+			}
+		}
 
 		type cleanupStep struct {
 			name string

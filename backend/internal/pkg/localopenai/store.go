@@ -151,12 +151,19 @@ func (t *Tx) Get(kind, id string) (Object, error) {
 	return scan(t.tx.QueryRowContext(t.ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive, t.owner.KeyID, t.owner.GroupID, kind, id))
 }
 
+// usage includes reservations for durable active batches; their final output
+// files cannot be crowded out by unrelated writes.
+func (t *Tx) usage(excludeID, excludeKind string) (int64, int64, error) {
+	var bytes, count int64
+	err := t.tx.QueryRowContext(t.ctx, "SELECT COALESCE(SUM(octet_length(content)+octet_length(metadata::text)),0)+(SELECT COALESCE(SUM(reserved_bytes),0) FROM local_openai_text_batches WHERE api_key_id=$1),COUNT(*)+(SELECT COALESCE(SUM(reserved_objects),0) FROM local_openai_text_batches WHERE api_key_id=$1) FROM local_openai_objects WHERE api_key_id=$1 AND NOT (group_id=$3 AND kind=$4 AND id=$2)", t.owner.KeyID, excludeID, t.owner.GroupID, excludeKind).Scan(&bytes, &count)
+	return bytes, count, err
+}
+
 func (t *Tx) Put(o Object) error {
 	if len(o.Content) > MaxFileBytes || len(o.Metadata) > MaxMetadataBytes || !json.Valid(o.Metadata) {
 		return ErrLimit
 	}
-	var bytes, count int64
-	err := t.tx.QueryRowContext(t.ctx, "SELECT COALESCE(SUM(octet_length(content)+octet_length(metadata::text)),0),COUNT(*) FROM local_openai_objects WHERE api_key_id=$1 AND NOT (group_id=$3 AND kind=$4 AND id=$2)", t.owner.KeyID, o.ID, t.owner.GroupID, o.Kind).Scan(&bytes, &count)
+	bytes, count, err := t.usage(o.ID, o.Kind)
 	if err != nil {
 		return err
 	}

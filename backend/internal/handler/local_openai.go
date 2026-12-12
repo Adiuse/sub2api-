@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -18,7 +19,11 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type LocalOpenAIHandler struct{ store *localopenai.Store }
+type LocalOpenAIHandler struct {
+	store   *localopenai.Store
+	batchMu sync.Mutex
+	batch   *localBatchWorker
+}
 
 func NewLocalOpenAIHandler(store *localopenai.Store) *LocalOpenAIHandler {
 	return &LocalOpenAIHandler{store: store}
@@ -90,6 +95,23 @@ func (h *LocalOpenAIHandler) get(kind string, content bool) gin.HandlerFunc {
 		if content {
 			c.Header("X-Content-Type-Options", "nosniff")
 			c.Header("Content-Disposition", "attachment")
+			if kind == "file" {
+				var meta localFile
+				if err := json.Unmarshal(o.Metadata, &meta); err != nil {
+					localError(c, err)
+					return
+				}
+				if meta.Bytes > localopenai.MaxFileBytes {
+					c.Header("Content-Type", "application/octet-stream")
+					c.Header("Content-Length", strconv.Itoa(meta.Bytes))
+					if err := h.store.StreamLargeFile(c.Request.Context(), owner, o.ID, c.Writer, int64(meta.Bytes)); err != nil && !c.Writer.Written() {
+						c.Writer.Header().Del("Content-Length")
+						c.Writer.Header().Del("Content-Disposition")
+						localError(c, err)
+					}
+					return
+				}
+			}
 			c.Data(200, "application/octet-stream", o.Content)
 			return
 		}
@@ -330,11 +352,13 @@ type localUpload struct {
 	File       *localFile        `json:"file,omitempty"`
 	Parts      []localUploadPart `json:"parts,omitempty"`
 	FileExpiry *localFileExpiry  `json:"file_expires_after,omitempty"`
+	Chunked    bool              `json:"chunked,omitempty"`
 }
 
 func publicLocalUpload(u localUpload) localUpload {
 	u.FileExpiry = nil
 	u.Parts = nil
+	u.Chunked = false
 	return u
 }
 
@@ -352,7 +376,7 @@ func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
 	}
 	err := localDecode(c, &req)
 	_, _, mimeErr := mime.ParseMediaType(req.MIMEType)
-	if err != nil || req.Bytes <= 0 || req.Bytes > localopenai.MaxFileBytes || !validFileFields(req.Filename, req.Purpose) || !validLocalFileExpiry(req.ExpiresAfter) || mimeErr != nil || len(req.MIMEType) > 128 {
+	if err != nil || req.Bytes <= 0 || int64(req.Bytes) > localopenai.MaxUploadBytes || !validFileFields(req.Filename, req.Purpose) || !validLocalFileExpiry(req.ExpiresAfter) || mimeErr != nil || len(req.MIMEType) > 128 {
 		localError(c, localopenai.ErrInvalid)
 		return
 	}
@@ -363,10 +387,18 @@ func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
 	}
 	exp := o.Created.Add(time.Hour)
 	o.Expires = &exp
-	u := localUpload{ID: o.ID, Object: "upload", Bytes: req.Bytes, CreatedAt: o.Created.Unix(), ExpiresAt: exp.Unix(), Filename: req.Filename, Purpose: req.Purpose, MIMEType: req.MIMEType, Status: "pending", FileExpiry: req.ExpiresAfter}
+	u := localUpload{ID: o.ID, Object: "upload", Bytes: req.Bytes, CreatedAt: o.Created.Unix(), ExpiresAt: exp.Unix(), Filename: req.Filename, Purpose: req.Purpose, MIMEType: req.MIMEType, Status: "pending", FileExpiry: req.ExpiresAfter, Chunked: req.Bytes > localopenai.MaxFileBytes}
 	err = localMetadata(&o, u)
 	if err == nil {
-		err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error { return tx.Put(o) })
+		err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
+			if err := tx.Put(o); err != nil {
+				return err
+			}
+			if u.Chunked {
+				return tx.ReserveLargeBlob(o.ID, int64(u.Bytes))
+			}
+			return nil
+		})
 	}
 	if err != nil {
 		localError(c, err)
@@ -380,9 +412,26 @@ func (h *LocalOpenAIHandler) addPart(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_, _, data, _, err := readLocalMultipart(c, "data", false)
-	if err != nil {
-		localError(c, err)
+	r := c.Request
+	// Multipart parsing spills large parts to a bounded temporary file rather
+	// than retaining the entire part in RAM. Reject every extra field.
+	if err := httputil.ReserveRequestBodyMemory(r.Context(), 16<<20); err != nil {
+		localError(c, localopenai.ErrLimit)
+		return
+	}
+	r.Body = http.MaxBytesReader(c.Writer, r.Body, localopenai.MaxUploadPartBytes+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
+	if len(r.MultipartForm.File) != 1 || len(r.MultipartForm.File["data"]) != 1 || len(r.MultipartForm.Value) != 0 {
+		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	header := r.MultipartForm.File["data"][0]
+	if header.Size <= 0 || header.Size > localopenai.MaxUploadPartBytes {
+		localError(c, localopenai.ErrLimit)
 		return
 	}
 	id, err := localopenai.ID("part_local_")
@@ -391,7 +440,7 @@ func (h *LocalOpenAIHandler) addPart(c *gin.Context) {
 		return
 	}
 	var p localUploadPart
-	err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
+	err = h.store.Mutate(r.Context(), owner, func(tx *localopenai.Tx) error {
 		o, err := tx.Get("upload", c.Param("id"))
 		if err != nil {
 			return err
@@ -400,10 +449,31 @@ func (h *LocalOpenAIHandler) addPart(c *gin.Context) {
 		if err = json.Unmarshal(o.Metadata, &u); err != nil {
 			return err
 		}
-		if u.Status != "pending" || len(u.Parts) >= 100 || len(o.Content)+len(data) > u.Bytes {
+		if u.Status != "pending" {
 			return localopenai.ErrInvalid
 		}
-		p = localUploadPart{ID: id, Object: "upload.part", UploadID: o.ID, CreatedAt: time.Now().Unix(), Bytes: len(data), Offset: len(o.Content)}
+		reader, err := header.Open()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = reader.Close() }()
+		p = localUploadPart{ID: id, Object: "upload.part", UploadID: o.ID, CreatedAt: time.Now().Unix(), Bytes: int(header.Size), Offset: len(o.Content)}
+		if u.Chunked {
+			return tx.PutBlobPart(o.ID, id, reader, header.Size)
+		}
+		if len(u.Parts) >= 100 || header.Size > int64(u.Bytes-len(o.Content)) {
+			return localopenai.ErrInvalid
+		}
+		if err = httputil.ReserveRequestBodyMemory(r.Context(), header.Size*3); err != nil {
+			return localopenai.ErrLimit
+		}
+		data, err := io.ReadAll(io.LimitReader(reader, int64(localopenai.MaxFileBytes)+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) != header.Size {
+			return localopenai.ErrInvalid
+		}
 		u.Parts = append(u.Parts, p)
 		o.Content = append(o.Content, data...)
 		if err = localMetadata(&o, u); err != nil {
@@ -475,16 +545,25 @@ func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 		if err = json.Unmarshal(o.Metadata, &u); err != nil {
 			return err
 		}
-		data, err := assembleUpload(u, o.Content, req.PartIDs)
-		if err != nil {
-			return err
+		if u.Status != "pending" {
+			return localopenai.ErrInvalid
 		}
-		if err := validateUploadMD5(data, req.MD5); err != nil {
-			return err
+		var data []byte
+		if !u.Chunked {
+			data, err = assembleUpload(u, o.Content, req.PartIDs)
+			if err != nil {
+				return err
+			}
+			if err := validateUploadMD5(data, req.MD5); err != nil {
+				return err
+			}
 		}
 		file, meta, err := makeLocalFile(u.Filename, u.Purpose, data)
 		if err != nil {
 			return err
+		}
+		if u.Chunked {
+			meta.Bytes = u.Bytes
 		}
 		if err := applyLocalFileExpiry(&file, &meta, u.FileExpiry); err != nil {
 			return err
@@ -499,7 +578,13 @@ func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 		if err = tx.Put(o); err != nil {
 			return err
 		}
-		return tx.Put(file)
+		if err := tx.Put(file); err != nil {
+			return err
+		}
+		if u.Chunked {
+			return tx.CompleteBlob(o.ID, file.ID, req.PartIDs, req.MD5)
+		}
+		return nil
 	})
 	if err != nil {
 		localError(c, err)
@@ -524,6 +609,11 @@ func (h *LocalOpenAIHandler) cancelUpload(c *gin.Context) {
 		}
 		if u.Status != "pending" {
 			return localopenai.ErrInvalid
+		}
+		if u.Chunked {
+			if err := tx.CancelBlob(o.ID); err != nil {
+				return err
+			}
 		}
 		u.Status = "cancelled"
 		u.Parts = nil
@@ -896,6 +986,10 @@ func (h *LocalOpenAIHandler) deleteItem(c *gin.Context) {
 }
 
 func (h *LocalOpenAIHandler) Register(r *gin.RouterGroup) {
+	r.POST("/batches", h.createBatch)
+	r.GET("/batches", h.listBatches)
+	r.GET("/batches/:id", h.getBatch)
+	r.POST("/batches/:id/cancel", h.cancelBatch)
 	r.POST("/files", h.createFile)
 	r.GET("/files", h.listFiles)
 	r.GET("/files/:id", h.get("file", false))

@@ -690,7 +690,7 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			c.Next()
 			return
 		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
+		if middleware.IsLocalUploadPart(c) || c.Request == nil || c.Request.Method == http.MethodGet {
 			c.Next()
 			return
 		}

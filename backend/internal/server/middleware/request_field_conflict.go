@@ -31,9 +31,15 @@ import (
 //     conflicting_request_fields，请求不会进入合成路由、调度和计费。
 //
 // Responses WebSocket 的帧不经过这里，由 ResponsesWebSocket 对每一帧执行同一规则。
+// IsLocalUploadPart identifies the only local route whose request body is
+// exclusively a bounded binary multipart part, with no model or JSON fields.
+func IsLocalUploadPart(c *gin.Context) bool {
+	return c.Request != nil && c.Request.Method == http.MethodPost && c.FullPath() == "/v1/uploads/:id/parts"
+}
+
 func RejectConflictingRequestFields() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request == nil || c.Request.Body == nil || c.Request.Body == http.NoBody {
+		if IsLocalUploadPart(c) || c.Request == nil || c.Request.Body == nil || c.Request.Body == http.NoBody {
 			c.Next()
 			return
 		}

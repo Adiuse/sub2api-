@@ -168,6 +168,10 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 					localError(c, err)
 					return
 				}
+				if meta.Bytes > localopenai.MaxFileBytes {
+					localError(c, localopenai.ErrLimit)
+					return
+				}
 				mediaType := ""
 				if typ == "input_image" {
 					mediaType, err = localOpenAIImageMediaType(c.Request.Context(), o.Content)

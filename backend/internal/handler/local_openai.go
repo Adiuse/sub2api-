@@ -205,54 +205,87 @@ func validFileFields(name, purpose string) bool {
 	return false
 }
 
-func readLocalMultipart(c *gin.Context, field string, withPurpose bool) (string, string, []byte, error) {
+func parseLocalFileExpiry(values map[string][]string) (*localFileExpiry, error) {
+	anchorValues, hasAnchor := values["expires_after[anchor]"]
+	secondValues, hasSeconds := values["expires_after[seconds]"]
+	if !hasAnchor && !hasSeconds {
+		return nil, nil
+	}
+	if !hasAnchor || !hasSeconds || len(anchorValues) != 1 || len(secondValues) != 1 {
+		return nil, localopenai.ErrInvalid
+	}
+	seconds, err := strconv.ParseInt(strings.TrimSpace(secondValues[0]), 10, 64)
+	if err != nil {
+		return nil, localopenai.ErrInvalid
+	}
+	policy := &localFileExpiry{Anchor: strings.TrimSpace(anchorValues[0]), Seconds: seconds}
+	if !validLocalFileExpiry(policy) {
+		return nil, localopenai.ErrInvalid
+	}
+	return policy, nil
+}
+
+func readLocalMultipart(c *gin.Context, field string, withPurpose bool) (string, string, []byte, *localFileExpiry, error) {
 	// Bound total ingress independently of the more permissive gateway image limit.
 	r := c.Request
 	r.Body = http.MaxBytesReader(c.Writer, r.Body, localopenai.MaxFileBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		return "", "", nil, localopenai.ErrInvalid
+		return "", "", nil, nil, localopenai.ErrInvalid
 	}
 	defer func() { _ = r.MultipartForm.RemoveAll() }()
 	if len(r.MultipartForm.File) != 1 || len(r.MultipartForm.File[field]) != 1 {
-		return "", "", nil, localopenai.ErrInvalid
+		return "", "", nil, nil, localopenai.ErrInvalid
 	}
 	purpose := ""
+	var expiry *localFileExpiry
 	if withPurpose {
-		if len(r.MultipartForm.Value) != 1 || len(r.MultipartForm.Value["purpose"]) != 1 {
-			return "", "", nil, localopenai.ErrInvalid
+		purposeValues, exists := r.MultipartForm.Value["purpose"]
+		if !exists || len(purposeValues) != 1 {
+			return "", "", nil, nil, localopenai.ErrInvalid
 		}
-		purpose = r.MultipartForm.Value["purpose"][0]
+		for name, values := range r.MultipartForm.Value {
+			if name != "purpose" && name != "expires_after[anchor]" && name != "expires_after[seconds]" {
+				return "", "", nil, nil, localopenai.ErrInvalid
+			}
+			if len(values) != 1 {
+				return "", "", nil, nil, localopenai.ErrInvalid
+			}
+		}
+		purpose = purposeValues[0]
+		expiry, err = parseLocalFileExpiry(r.MultipartForm.Value)
+		if err != nil {
+			return "", "", nil, nil, err
+		}
 	} else if len(r.MultipartForm.Value) != 0 {
-		return "", "", nil, localopenai.ErrInvalid
+		return "", "", nil, nil, localopenai.ErrInvalid
 	}
 	header := r.MultipartForm.File[field][0]
 	if header.Size < 1 || header.Size > localopenai.MaxFileBytes {
-		return "", "", nil, localopenai.ErrLimit
+		return "", "", nil, nil, localopenai.ErrLimit
 	}
 	if err := httputil.ReserveRequestBodyMemory(r.Context(), header.Size*3); err != nil {
-		return "", "", nil, localopenai.ErrLimit
+		return "", "", nil, nil, localopenai.ErrLimit
 	}
 	f, err := header.Open()
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, localopenai.MaxFileBytes+1))
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	if len(data) == 0 || len(data) > localopenai.MaxFileBytes {
-		return "", "", nil, localopenai.ErrLimit
+		return "", "", nil, nil, localopenai.ErrLimit
 	}
-	return header.Filename, purpose, data, nil
+	return header.Filename, purpose, data, expiry, nil
 }
-
 func (h *LocalOpenAIHandler) createFile(c *gin.Context) {
 	owner, ok := localOwner(c)
 	if !ok {
 		return
 	}
-	name, purpose, data, err := readLocalMultipart(c, "file", true)
+	name, purpose, data, expiry, err := readLocalMultipart(c, "file", true)
 	if err == nil && !validFileFields(name, purpose) {
 		err = localopenai.ErrInvalid
 	}
@@ -262,7 +295,7 @@ func (h *LocalOpenAIHandler) createFile(c *gin.Context) {
 	}
 	o, f, err := makeLocalFile(name, purpose, data)
 	if err == nil {
-		err = applyLocalFileExpiry(&o, &f, nil)
+		err = applyLocalFileExpiry(&o, &f, expiry)
 	}
 	if err == nil {
 		err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error { return tx.Put(o) })
@@ -345,7 +378,7 @@ func (h *LocalOpenAIHandler) addPart(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_, _, data, err := readLocalMultipart(c, "data", false)
+	_, _, data, _, err := readLocalMultipart(c, "data", false)
 	if err != nil {
 		localError(c, err)
 		return

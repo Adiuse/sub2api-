@@ -16,8 +16,8 @@ for actual generation.
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary Responses replay for text messages, user image/file input, function calls and string function outputs, with optimistic conflict detection; two message include selectors supported; other item types and streaming conversation generation remain unsupported |
-| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | Explicit store:true on non-streaming /v1/responses and /responses in OpenAI groups, original response IDs scoped locally; GET/DELETE /v1/responses/:id; default and streaming storage semantics unchanged (not full Responses compatibility) |
-| Files | handler/local_openai.go | Local multipart create, list, get, content, delete; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
+| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary responses are stored for 30 days unless store:false; original response IDs are scoped locally; GET/DELETE /v1/responses/:id; streaming storage remains unsupported |
+| Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
 | Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction, including user image file IDs as inline image_url; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
 | Text Batch | Existing V6 image worker is not a text worker | Not implemented; durable dispatch must revalidate authorization, account scheduling, rate limits and billing without retaining plaintext client credentials |
@@ -58,12 +58,11 @@ existing API key row and verify active ownership, serialize per-key limits and
 commit atomically. The key/group scope is shared across replicas through SQL,
 so there is no separate Redis cache of sensitive objects. Explicit caps:
 25 MiB per file/upload, 2 MiB metadata, 128 MiB and 1000 objects per key,
-100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless an upload specifies a shorter/other valid file expiry. Expired upload/file objects
-are inaccessible and lazily reclaimed on the next successful owner mutation.
-Hard deletion of a key/group cascades; soft-deleted keys are inaccessible
-through the normal authentication path, but their objects are not yet
-automatically purged. Do not use as a production retention system until a
-scheduled retention/cleanup policy has been reviewed.
+100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless an upload specifies a shorter/other valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
+both lazily on the next successful owner mutation and by a scheduled cleanup
+worker. The worker also purges objects belonging to soft-deleted API keys;
+hard deletion of a key/group continues to cascade. Cleanup runs in bounded
+batches and uses row-level SKIP LOCKED coordination across replicas.
 
 Conversation and response data is stored in the deployment's PostgreSQL
 database. Backups and access controls must account for it. A successful
@@ -108,9 +107,10 @@ Release blockers and limitations must not be represented as implemented:
   tool/function calls, multimodal transport, JSON mode, or unsupported sampling
   controls. Its usage counters are estimates. A live authorized OAuth account
   and the actual upstream protocol/model catalog must be tested separately.
-- Local response persistence is explicit and unary. Streaming terminal-event
-  persistence and default-storage semantics require an explicit retention and
-  error-delivery contract; do not silently store existing clients' responses.
+- Local response persistence follows the Responses API default store=true
+  behavior for unary responses, with a 30-day local retention period. Streaming
+  terminal-event persistence remains unsupported and requires a separate
+  terminal-event/error-delivery contract.
 - Conversation replay supports messages, function calls, and string function
   outputs only. The supported `include` selectors are
   `message.input_image.image_url` and `message.output_text.logprobs`;

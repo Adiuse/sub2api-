@@ -192,9 +192,20 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			next(c)
 			return
 		}
-		var store, stream bool
-		_ = json.Unmarshal(req["store"], &store)
-		_ = json.Unmarshal(req["stream"], &stream)
+		store := true
+		if raw, exists := req["store"]; exists && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			if err := json.Unmarshal(raw, &store); err != nil {
+				localError(c, localopenai.ErrInvalid)
+				return
+			}
+		}
+		var stream bool
+		if raw, exists := req["stream"]; exists && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			if err := json.Unmarshal(raw, &stream); err != nil {
+				localError(c, localopenai.ErrInvalid)
+				return
+			}
+		}
 		var convID string
 		_ = json.Unmarshal(req["conversation"], &convID)
 		if convID == "" {
@@ -285,7 +296,9 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			}
 			err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
 				if store {
-					o := localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: time.Now().UTC()}
+					created := time.Now().UTC()
+					expires := created.Add(30 * 24 * time.Hour)
+					o := localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}
 					if err := tx.Put(o); err != nil {
 						return err
 					}

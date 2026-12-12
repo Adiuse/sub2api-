@@ -109,8 +109,16 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			if json.Unmarshal(raw, &item) != nil || item == nil {
 				continue
 			}
+			contentField := "content"
+			if field == "input" {
+				var itemType string
+				_ = json.Unmarshal(item["type"], &itemType)
+				if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
+					contentField = "output"
+				}
+			}
 			var parts []json.RawMessage
-			if json.Unmarshal(item["content"], &parts) != nil {
+			if json.Unmarshal(item[contentField], &parts) != nil {
 				continue
 			}
 			itemChanged := false
@@ -199,7 +207,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				itemChanged = true
 			}
 			if itemChanged {
-				item["content"], err = json.Marshal(parts)
+				item[contentField], err = json.Marshal(parts)
 				if err != nil {
 					localError(c, err)
 					return

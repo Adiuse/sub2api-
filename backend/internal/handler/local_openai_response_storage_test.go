@@ -282,3 +282,62 @@ func (localConversationAppendMatcher) Match(v driver.Value) bool {
 		strings.HasPrefix(items[2].ID, "msg_local_") && items[2].Role == "assistant" && strings.Contains(string(items[2].Content), "answer") &&
 		items[0].ID != items[1].ID && items[1].ID != items[2].ID
 }
+
+func TestLocalConversationCustomToolsAndRefusals(t *testing.T) {
+	items := []json.RawMessage{
+		json.RawMessage(`{"type":"custom_tool_call","call_id":"call_1","name":"lookup","input":"query"}`),
+		json.RawMessage(`{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_text","text":"result"},{"type":"input_file","file_id":"file_local_abc"}]}`),
+		json.RawMessage(`{"type":"function_call_output","call_id":"call_2","output":""}`),
+		json.RawMessage(`{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot assist"}]}`),
+	}
+	stored, err := prepareLocalItems(items)
+	require.NoError(t, err)
+	replay, err := localMessageHistory(stored)
+	require.NoError(t, err)
+	for i, raw := range items {
+		require.JSONEq(t, string(raw), string(replay[i]))
+	}
+	for _, raw := range []string{
+		`{"type":"custom_tool_call","call_id":"c","name":"tool","input":null}`,
+		`{"type":"function_call_output","call_id":"c","output":null}`,
+		`{"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_image"}]}`,
+		`{"type":"function_call_output","call_id":"c","output":[{"type":"unknown"}]}`,
+		`{"type":"message","role":"user","content":[{"type":"refusal","refusal":"bad"}]}`,
+	} {
+		_, err := prepareLocalItems([]json.RawMessage{json.RawMessage(raw)})
+		require.ErrorIs(t, err, localopenai.ErrInvalid, raw)
+	}
+}
+
+func TestLocalToolOutputFileReferences(t *testing.T) {
+	for _, typ := range []string{"function_call_output", "custom_tool_call_output"} {
+		for _, owned := range []bool{true, false} {
+			t.Run(typ+map[bool]string{true: "/owned", false: "/unowned"}[owned], func(t *testing.T) {
+				r, h, mock := localStorageTestRouter(t)
+				rows := sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"})
+				if owned {
+					rows.AddRow("file_local_abc", "file", []byte(`{"filename":"result.txt"}`), []byte("hello"), time.Now(), nil)
+				}
+				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_abc").WillReturnRows(rows)
+				called := false
+				r.POST("/v1/responses", h.ResolveFileReferences(1<<20, func(c *gin.Context) {
+					called = true
+					body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+					require.NoError(t, err)
+					require.Contains(t, string(body), `"file_data":"data:text/plain;base64,aGVsbG8="`)
+					require.NotContains(t, string(body), "file_local_abc")
+					c.Status(http.StatusOK)
+				}))
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":[{"type":"`+typ+`","call_id":"c","output":[{"type":"input_file","file_id":"file_local_abc"}]}]}`)))
+				require.Equal(t, owned, called)
+				if owned {
+					require.Equal(t, 200, w.Code)
+				} else {
+					require.Equal(t, 404, w.Code)
+				}
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	}
+}

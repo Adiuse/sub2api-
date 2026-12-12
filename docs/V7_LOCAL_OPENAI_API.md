@@ -15,7 +15,7 @@ for actual generation.
 | --- | --- | --- |
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
-| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function calls and string function outputs, with optimistic conflict detection; two message include selectors supported; other item types remain unsupported |
+| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; two message include selectors supported; other item types remain unsupported |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
@@ -125,8 +125,8 @@ Release blockers and limitations must not be represented as implemented:
   request bodies (the existing gateway body limit still applies). Conversation streaming uses the same replay and append logic as unary; the
   terminal event is withheld until the response and conversation transaction
   succeeds, including when `store:false` only appends the conversation.
-- Conversation replay supports messages, function calls, and string function
-  outputs only. The supported `include` selectors are
+- Conversation replay supports messages (including refusals), function and custom
+  tool calls, and string or typed text/image/file tool outputs. The supported `include` selectors are
   `message.input_image.image_url` and `message.output_text.logprobs`;
   unsupported selectors/item types are rejected rather than fabricated. Item creation, listing and retrieval consistently project the supported selectors without removing stored replay content.
 - The 25 MiB local object cap is materially smaller than the public Uploads

@@ -332,8 +332,13 @@ func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 				return nil, localopenai.ErrInvalid
 			}
 			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "name": item["name"], "arguments": item["arguments"]}
-		case "function_call_output":
-			if !localString(item["call_id"]) || !localString(item["output"]) {
+		case "custom_tool_call":
+			if !localString(item["call_id"]) || !localString(item["name"]) || !localStringValue(item["input"]) {
+				return nil, localopenai.ErrInvalid
+			}
+			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "name": item["name"], "input": item["input"]}
+		case "function_call_output", "custom_tool_call_output":
+			if !localString(item["call_id"]) || !localToolOutput(item["output"]) {
 				return nil, localopenai.ErrInvalid
 			}
 			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "output": item["output"]}
@@ -352,6 +357,44 @@ func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 func localString(raw json.RawMessage) bool {
 	var s string
 	return json.Unmarshal(raw, &s) == nil && s != ""
+}
+
+// Unlike json.Unmarshal into a string, this distinguishes JSON null from an
+// explicitly empty string (valid tool output).
+func localStringValue(raw json.RawMessage) bool {
+	var s *string
+	return json.Unmarshal(raw, &s) == nil && s != nil
+}
+
+func localToolOutput(raw json.RawMessage) bool {
+	if localStringValue(raw) {
+		return true
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		var typ string
+		_ = json.Unmarshal(part["type"], &typ)
+		switch typ {
+		case "input_text":
+			if !localStringValue(part["text"]) {
+				return false
+			}
+		case "input_image":
+			if !localString(part["image_url"]) && !localString(part["file_id"]) {
+				return false
+			}
+		case "input_file":
+			if !localString(part["file_id"]) && !localString(part["file_url"]) && !localString(part["file_data"]) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func localReplayContent(raw json.RawMessage, role string) (json.RawMessage, error) {
@@ -374,6 +417,11 @@ func localReplayContent(raw json.RawMessage, role string) (json.RawMessage, erro
 				return nil, localopenai.ErrInvalid
 			}
 			_, _ = text.WriteString(value)
+		case "refusal":
+			if role != "assistant" || !localString(part["refusal"]) {
+				return nil, localopenai.ErrInvalid
+			}
+			structured = true
 		case "input_image":
 			if role != "user" || (!localString(part["image_url"]) && !localString(part["file_id"])) {
 				return nil, localopenai.ErrInvalid

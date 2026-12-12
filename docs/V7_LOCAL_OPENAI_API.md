@@ -13,7 +13,7 @@ for actual generation.
 
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
-| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
+| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text-only; no tools, multimodal input, or live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; two message include selectors supported; other item types remain unsupported |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
@@ -26,8 +26,7 @@ for actual generation.
 ## ChatGPT Web requirements and authentication
 
 The Web transport is isolated from Codex and is selected only when the caller
-explicitly sends `X-ChatGPT-Web-Transport: true` to the OpenAI chat-completions
-route. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
+explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream and store; unsupported parameters are rejected. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks the adapter's estimated usage. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The retry
 compares against the exact bearer token used by the rejected request, not an
 older scheduler snapshot or a mutable Account pointer. The request
@@ -78,7 +77,9 @@ upstream model or a native variation contract. A full image decode and decoded-m
   item role and call-ID preservation, supported structured replay, include projection, pagination, upload checksum and expiry; unsupported content rejection, unauthenticated
   access, variation rewrite/route aliases and real image decoding; Requirements
   Broker allowlist, redirect/error/size handling and credential non-disclosure;
-  OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403. Default response storage and retention,
+  OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403;
+  Web Responses text validation, unary output and ordered SSE, and no replay
+  or false completion after a partial upstream stream. Default response storage and retention,
   incomplete/contradictory terminal SSE sequences, rollback before terminal
   forwarding, store:false and normal HTTP errors, gateway-sized request bodies,
   streamed conversation ordering and atomic rollback on concurrent changes,
@@ -109,8 +110,8 @@ and non-OpenAI groups retain their pre-existing generation behavior.
 
 Release blockers and limitations must not be represented as implemented:
 
-- The independent Web transport remains text-only: no Responses API adapter,
-  tool/function calls, multimodal transport, JSON mode, or unsupported sampling
+- The independent Web transport includes a local text-only Responses adapter;
+  no tool/function calls, multimodal transport, JSON mode, or unsupported sampling
   controls. Its usage counters are estimates. A live authorized OAuth account
   and the actual upstream protocol/model catalog must be tested separately.
 - Local response persistence follows the Responses API default store=true

@@ -137,16 +137,15 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 		if eventType == "" {
 			eventType = envelope.Type
 		}
-		if envelope.SequenceNumber > w.sequenceNumber {
-			w.sequenceNumber = envelope.SequenceNumber
-		}
-
 		if w.terminalSeen {
 			if len(w.trailing)+len(frame) > localopenai.MaxMetadataBytes {
 				return localopenai.ErrLimit
 			}
 			w.trailing = append(w.trailing, frame...)
 			continue
+		}
+		if envelope.SequenceNumber > w.sequenceNumber {
+			w.sequenceNumber = envelope.SequenceNumber
 		}
 		switch eventType {
 		case "response.completed", "response.incomplete", "response.failed":
@@ -239,6 +238,10 @@ func (w *responseStreamCaptureWriter) writeTerminalAndTrailing() error {
 	}
 	w.ResponseWriter.Flush()
 	return nil
+}
+
+func (w *responseStreamCaptureWriter) isSSE() bool {
+	return strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
 }
 
 func (w *responseStreamCaptureWriter) writePersistenceError(code, message string) error {
@@ -389,13 +392,15 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 	}()
 
 	if capture.writeErr != nil {
-		if errors.Is(capture.writeErr, localopenai.ErrLimit) {
+		if errors.Is(capture.writeErr, localopenai.ErrLimit) && capture.isSSE() {
 			_ = capture.writePersistenceError("response_capture_failed", "The streamed response exceeded the local storage limit")
 		}
 		return
 	}
 	if err := capture.finishPending(); err != nil {
-		_ = capture.writePersistenceError("response_capture_failed", "The streamed response could not be captured for storage")
+		if errors.Is(err, localopenai.ErrLimit) && capture.isSSE() {
+			_ = capture.writePersistenceError("response_capture_failed", "The streamed response could not be captured for storage")
+		}
 		return
 	}
 	status := capture.Status()
@@ -409,7 +414,9 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 		return
 	}
 	if !capture.terminalSeen {
-		_ = capture.writePersistenceError("missing_terminal_event", "The upstream stream ended without a terminal response event")
+		if capture.isSSE() {
+			_ = capture.writePersistenceError("missing_terminal_event", "The upstream stream ended without a terminal response event")
+		}
 		return
 	}
 	if len(capture.response) == 0 || len(capture.response) > localopenai.MaxMetadataBytes {
@@ -441,7 +448,7 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 	_ = capture.writeTerminalAndTrailing()
 }
 
-// WrapResponses handles explicit unary local storage and supported conversation items.
+// WrapResponses handles default/explicit unary and streamed response storage plus supported conversation items.
 // The supplied dispatcher is the existing V6 gateway, including its billing,
 // moderation, account selection and usage-recording paths.
 func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc {

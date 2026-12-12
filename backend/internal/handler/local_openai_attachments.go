@@ -2,10 +2,17 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"net/http"
 	"strings"
+
+	_ "golang.org/x/image/webp"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
@@ -13,6 +20,44 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
+
+// localOpenAIImageMediaType fully decodes a bounded raster image before it is
+// converted to a Data URL. DetectContentType alone only sniffs a short prefix
+// and would accept truncated files that merely carry a valid image signature.
+func localOpenAIImageMediaType(ctx context.Context, data []byte) (string, error) {
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || config.Width <= 0 || config.Height <= 0 ||
+		config.Width > 8192 || config.Height > 8192 ||
+		int64(config.Width)*int64(config.Height) > 40_000_000 {
+		return "", localopenai.ErrInvalid
+	}
+	mediaType := ""
+	switch format {
+	case "png":
+		mediaType = "image/png"
+	case "jpeg":
+		mediaType = "image/jpeg"
+	case "gif":
+		mediaType = "image/gif"
+	case "webp":
+		mediaType = "image/webp"
+	default:
+		return "", localopenai.ErrInvalid
+	}
+
+	decodeCtx, release := httputil.WithRequestBodyMemoryScope(ctx)
+	if err := httputil.ReserveRequestBodyMemory(decodeCtx, int64(config.Width)*int64(config.Height)*8); err != nil {
+		release()
+		return "", localopenai.ErrLimit
+	}
+	decoded, decodedFormat, decodeErr := image.Decode(bytes.NewReader(data))
+	release()
+	if decodeErr != nil || decoded == nil || decodedFormat != format ||
+		decoded.Bounds().Dx() != config.Width || decoded.Bounds().Dy() != config.Height {
+		return "", localopenai.ErrInvalid
+	}
+	return mediaType, nil
+}
 
 // ResolveFileReferences expands only locally issued file IDs in supported
 // OpenAI message content. The existing gateway still selects the provider and
@@ -116,15 +161,18 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 					localError(c, err)
 					return
 				}
-				mediaType, _, _ := strings.Cut(http.DetectContentType(o.Content), ";")
-				data := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(o.Content)
+				mediaType := ""
 				if typ == "input_image" {
-					switch mediaType {
-					case "image/png", "image/jpeg", "image/webp", "image/gif":
-					default:
-						localError(c, localopenai.ErrInvalid)
+					mediaType, err = localOpenAIImageMediaType(c.Request.Context(), o.Content)
+					if err != nil {
+						localError(c, err)
 						return
 					}
+				} else {
+					mediaType, _, _ = strings.Cut(http.DetectContentType(o.Content), ";")
+				}
+				data := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(o.Content)
+				if typ == "input_image" {
 					file["image_url"], err = json.Marshal(data)
 				} else {
 					file["file_data"], err = json.Marshal(data)

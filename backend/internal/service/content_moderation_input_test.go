@@ -251,6 +251,17 @@ func TestExtractContentModerationInputOpenAIInlineFileImagesAndInvalidFiles(t *t
 			wantImages: []string{"data:image/jpeg;base64,aGVsbG8="},
 		},
 		{
+			name:     "responses text csv with charset and mixed-case media type",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:TEXT/CSV;charset=utf-8;base64,YSxi"}]}]}`,
+			wantText: "a,b",
+		},
+		{
+			name:     "responses invalid image base64 is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/png;base64,%%%"}]}]}`,
+		},
+		{
 			name:     "chat binary document is not treated as text",
 			protocol: ContentModerationProtocolOpenAIChat,
 			body:     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQ="}}]}]}`,

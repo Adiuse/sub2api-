@@ -3,6 +3,8 @@ package service
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"io"
+	"mime"
 	"fmt"
 	"math/big"
 	"strings"
@@ -445,29 +447,83 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
 	}
 }
 
-// Inline file payloads are inspected before moderation.
-// text and image forms using the existing current-user moderation boundaries;
-// other binary documents still require format-specific extraction.
+// Inline file payloads are inspected before moderation. Text media types are
+// decoded into the current user's text input; supported raster images are sent
+// to image moderation. Other binary documents require format-specific parsers.
 func (collector moderationTextCollector) collectInlineModerationFile(dataURL string, parts *[]string, images *[]string) {
+	dataURL = strings.TrimSpace(dataURL)
 	prefix, data, ok := strings.Cut(dataURL, ",")
-	if !ok || !strings.HasPrefix(prefix, "data:") || !strings.HasSuffix(prefix, ";base64") ||
+	if !ok || len(prefix) <= len("data:") || !strings.EqualFold(prefix[:len("data:")], "data:") {
+		return
+	}
+	metadata := prefix[len("data:"):]
+	const base64Marker = ";base64"
+	if len(metadata) < len(base64Marker) || !strings.EqualFold(metadata[len(metadata)-len(base64Marker):], base64Marker) ||
 		len(data) > base64.StdEncoding.EncodedLen(localopenai.MaxFileBytes) {
 		return
 	}
-	mediaType := strings.TrimSuffix(strings.TrimPrefix(prefix, "data:"), ";base64")
-	if strings.HasPrefix(mediaType, "image/") {
-		if images != nil {
-			addModerationImage(images, dataURL)
+	metadata = metadata[:len(metadata)-len(base64Marker)]
+	mediaType, params, err := mime.ParseMediaType(metadata)
+	if err != nil {
+		return
+	}
+	mediaType = strings.ToLower(mediaType)
+
+	if isModerationInlineImageMediaType(mediaType) {
+		if images == nil || !validModerationInlineBase64(data) {
+			return
 		}
+		addModerationImage(images, dataURL)
 		return
 	}
-	if mediaType != "text/plain" {
+	if !isModerationInlineTextMediaType(mediaType) {
 		return
 	}
-	decoded, err := base64.StdEncoding.DecodeString(data)
-	if err == nil && len(decoded) <= localopenai.MaxFileBytes && utf8.Valid(decoded) {
-		collector.addModerationText(parts, string(decoded))
+	charset := strings.ToLower(strings.TrimSpace(params["charset"]))
+	if charset != "" && charset != "utf-8" && charset != "utf8" && charset != "us-ascii" && charset != "ascii" {
+		return
 	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(data)
+	if err != nil || len(decoded) > localopenai.MaxFileBytes || !utf8.Valid(decoded) {
+		return
+	}
+	if charset == "us-ascii" || charset == "ascii" {
+		for _, b := range decoded {
+			if b >= utf8.RuneSelf {
+				return
+			}
+		}
+	}
+	collector.addModerationText(parts, string(decoded))
+}
+
+func isModerationInlineImageMediaType(mediaType string) bool {
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isModerationInlineTextMediaType(mediaType string) bool {
+	if strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	switch mediaType {
+	case "application/json", "application/xml", "application/javascript",
+		"application/yaml", "application/x-yaml", "application/csv",
+		"application/ndjson", "application/x-ndjson", "application/sql":
+		return true
+	default:
+		return false
+	}
+}
+
+func validModerationInlineBase64(data string) bool {
+	decoder := base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(data))
+	n, err := io.Copy(io.Discard, decoder)
+	return err == nil && n <= localopenai.MaxFileBytes
 }
 
 func addGeminiModerationImage(images *[]string, part gjson.Result) {

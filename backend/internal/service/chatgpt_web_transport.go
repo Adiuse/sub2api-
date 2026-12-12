@@ -42,7 +42,6 @@ func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(ctx context.Context, 
 	}
 	if credentialAccount == nil || !credentialAccount.IsOpenAIOAuth() ||
 		credentialAccount.IsOpenAIPersonalAccessToken() ||
-		credentialAccount.IsOpenAIAgentIdentity() ||
 		credentialAccount.IsCredentialShadow() {
 		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
@@ -74,7 +73,6 @@ func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context
 func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context, credentialAccount *Account, token string) (*chatgptweb.Client, error) {
 	if credentialAccount == nil || !credentialAccount.IsOpenAIOAuth() ||
 		credentialAccount.IsOpenAIPersonalAccessToken() ||
-		credentialAccount.IsOpenAIAgentIdentity() ||
 		credentialAccount.IsCredentialShadow() {
 		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}

@@ -191,8 +191,7 @@ func (api *OAuthRefreshAPI) ForceRefresh(
 	executor OAuthRefreshExecutor,
 ) (*OAuthRefreshResult, error) {
 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
-		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() ||
-		account.IsOpenAIAgentIdentity() || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
+		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() || strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
 		return nil, errors.New("forced refresh requires a regular OpenAI OAuth account with a refresh token")
 	}
 	return api.refreshIfNeeded(ctx, account, executor, 0, true, account.GetOpenAIAccessToken())
@@ -283,8 +282,7 @@ func (api *OAuthRefreshAPI) refreshIfNeeded(
 		}
 	}
 	if force && (freshAccount.Platform != PlatformOpenAI || freshAccount.Type != AccountTypeOAuth ||
-		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() ||
-		freshAccount.IsOpenAIAgentIdentity() || strings.TrimSpace(freshAccount.GetOpenAIRefreshToken()) == "") {
+		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() || strings.TrimSpace(freshAccount.GetOpenAIRefreshToken()) == "") {
 		return nil, fmt.Errorf("%w: OpenAI OAuth credentials changed before forced refresh", errOAuthRefreshAccountStateChanged)
 	}
 	// Another request may have already rotated the rejected token while this

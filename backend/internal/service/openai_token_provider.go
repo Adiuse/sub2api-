@@ -284,7 +284,7 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 	}
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
 		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() ||
-		account.IsOpenAIAgentIdentity() {
+		account.IsOpenAIPersonalAccessToken() {
 		return "", errors.New("forced access-token refresh requires a regular OpenAI OAuth account")
 	}
 	if strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
@@ -390,7 +390,7 @@ func (p *OpenAITokenProvider) RefreshAccessToken(ctx context.Context, account *A
 	}
 	if freshAccount.Platform != PlatformOpenAI || freshAccount.Type != AccountTypeOAuth ||
 		freshAccount.IsCredentialShadow() || freshAccount.IsOpenAIPersonalAccessToken() ||
-		freshAccount.IsOpenAIAgentIdentity() {
+		freshAccount.IsOpenAIPersonalAccessToken() {
 		p.metrics.refreshFailure.Add(1)
 		p.metrics.touchNow()
 		return "", errors.New("OpenAI account changed authentication type during token refresh")

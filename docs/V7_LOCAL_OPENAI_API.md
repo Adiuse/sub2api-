@@ -27,8 +27,7 @@ for actual generation.
 
 The Web transport is isolated from Codex and is selected only when the caller
 explicitly sends `X-ChatGPT-Web-Transport: true` to the OpenAI chat-completions
-route. It accepts regular OpenAI OAuth accounts only; PAT, agent-identity and
-shadow credentials are rejected. A Web HTTP 401 invalidates the cached access
+route. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken and credential-shadow accounts are rejected. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The request
 is retried once only when no response text has been emitted. A 403, 429, broker
 failure or partial stream is not retried as an authentication refresh.

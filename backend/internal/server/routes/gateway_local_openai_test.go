@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -21,12 +23,15 @@ import (
 func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 	group := allowlistGroup(service.PlatformOpenAI, true, "approved-model")
 	RegisterGatewayRoutes(router, &handler.Handlers{
 		Gateway:       &handler.GatewayHandler{},
 		OpenAIGateway: &handler.OpenAIGatewayHandler{},
 		AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
-		LocalOpenAI:   handler.NewLocalOpenAIHandler(nil),
+		LocalOpenAI:   handler.NewLocalOpenAIHandler(localopenai.New(db)),
 	}, servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 		if c.GetHeader("Authorization") == "" {
 			c.AbortWithStatus(http.StatusUnauthorized)
@@ -52,8 +57,8 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 		path string
 		body string
 	}{
-		{"/v1/responses", `{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`},
-		{"/responses", `{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`},
+		{"/v1/responses", `{"model":"approved-model","conversation":"conv_local_test","previous_response_id":"resp_conflict","input":"hi","stream":true}`},
+		{"/responses", `{"model":"approved-model","conversation":"conv_local_test","previous_response_id":"resp_conflict","input":"hi","stream":true}`},
 		{"/v1/responses", `{"model":"approved-model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_test","file_data":"invalid"}]}]}`},
 		{"/responses", `{"model":"approved-model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_test","file_data":"invalid"}]}]}`},
 		{"/v1/chat/completions", `{"model":"approved-model","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_local_test","file_data":"invalid"}}]}]}`},
@@ -67,6 +72,21 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rec.Code, tc.path+": "+rec.Body.String())
 		require.Contains(t, rec.Body.String(), "Invalid local API request")
 	}
+	// Streaming conversations are now supported. Both Gateway aliases must
+	// reach the scoped lookup, rather than the former blanket 400 rejection.
+	for _, path := range []string{"/v1/responses", "/responses"} {
+		mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+			WithArgs(int64(1), int64(1), "conversation", "conv_local_test").
+			WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNotFound, rec.Code, path+": "+rec.Body.String())
+		require.Contains(t, rec.Body.String(), "Object not found")
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
 	for _, path := range []string{"/v1/conversations", "/v1/conversations/conv_local_test/items"} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"items":[`+strings.Repeat(`{"role":"user","content":"hi"},`, 20)+`{"role":"user","content":"hi"}]}`))
 		req.Header.Set("Authorization", "Bearer test-key")

@@ -68,9 +68,31 @@ func (s *Store) List(ctx context.Context, owner Owner, kind, after string, limit
 	if limit < 1 || limit > 101 {
 		return nil, ErrInvalid
 	}
+	return s.list(ctx, owner, kind, after, "", "desc", limit)
+}
+
+// ListFiles implements the Files API's independent purpose/order/limit options.
+func (s *Store) ListFiles(ctx context.Context, owner Owner, after, purpose, order string, limit int) ([]json.RawMessage, error) {
+	if limit < 1 || limit > 10001 {
+		return nil, ErrInvalid
+	}
+	return s.list(ctx, owner, "file", after, purpose, order, limit)
+}
+
+func (s *Store) list(ctx context.Context, owner Owner, kind, after, purpose, order string, limit int) ([]json.RawMessage, error) {
+	var comparator, direction string
+	switch order {
+	case "asc":
+		comparator, direction = ">", "ASC"
+	case "desc":
+		comparator, direction = "<", "DESC"
+	default:
+		return nil, ErrInvalid
+	}
+	filter := " AND ($5='' OR metadata->>'purpose'=$5)"
 	if after != "" {
 		var exists bool
-		err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+")", owner.KeyID, owner.GroupID, kind, after).Scan(&exists)
+		err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+filter+")", owner.KeyID, owner.GroupID, kind, after, purpose).Scan(&exists)
 		if err != nil {
 			return nil, err
 		}
@@ -78,7 +100,7 @@ func (s *Store) List(ctx context.Context, owner Owner, kind, after string, limit
 			return nil, ErrNotFound
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT metadata FROM local_openai_objects WHERE "+owned+" AND kind=$3"+alive+" AND ($4='' OR (created_at,id)<(SELECT created_at,id FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4)) ORDER BY created_at DESC,id DESC LIMIT $5", owner.KeyID, owner.GroupID, kind, after, limit)
+	rows, err := s.db.QueryContext(ctx, "SELECT metadata FROM local_openai_objects WHERE "+owned+" AND kind=$3"+alive+filter+" AND ($4='' OR (created_at,id)"+comparator+"(SELECT created_at,id FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+filter+")) ORDER BY created_at "+direction+",id "+direction+" LIMIT $6", owner.KeyID, owner.GroupID, kind, after, purpose, limit)
 	if err != nil {
 		return nil, err
 	}

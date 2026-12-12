@@ -11,6 +11,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -71,6 +73,8 @@ func localInput(raw json.RawMessage) ([]json.RawMessage, error) {
 	return items, nil
 }
 
+// Keep the supported item types structured. Local IDs are storage identifiers,
+// not upstream item IDs; call_id must stay unchanged to pair tool output.
 func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 	out := make([]json.RawMessage, 0, len(items))
 	for _, raw := range items {
@@ -81,42 +85,83 @@ func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 		var typ, role string
 		_ = json.Unmarshal(item["type"], &typ)
 		_ = json.Unmarshal(item["role"], &role)
-		if typ != "" && typ != "message" {
-			return nil, localopenai.ErrInvalid
-		}
-		switch role {
-		case "user", "assistant", "developer", "system":
+		switch typ {
+		case "", "message":
+			switch role {
+			case "user", "assistant", "developer", "system":
+			default:
+				return nil, localopenai.ErrInvalid
+			}
+			content, err := localReplayContent(item["content"], role)
+			if err != nil {
+				return nil, err
+			}
+			item = map[string]json.RawMessage{"type": json.RawMessage(`"message"`), "role": item["role"], "content": content}
+		case "function_call":
+			if !localString(item["call_id"]) || !localString(item["name"]) || !localString(item["arguments"]) {
+				return nil, localopenai.ErrInvalid
+			}
+			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "name": item["name"], "arguments": item["arguments"]}
+		case "function_call_output":
+			if !localString(item["call_id"]) || !localString(item["output"]) {
+				return nil, localopenai.ErrInvalid
+			}
+			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "output": item["output"]}
 		default:
 			return nil, localopenai.ErrInvalid
 		}
-		var text string
-		if json.Unmarshal(item["content"], &text) != nil {
-			var parts []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}
-			if json.Unmarshal(item["content"], &parts) != nil || len(parts) == 0 {
-				return nil, localopenai.ErrInvalid
-			}
-			for _, part := range parts {
-				if part.Type != "input_text" && part.Type != "output_text" {
-					return nil, localopenai.ErrInvalid
-				}
-				text += part.Text
-			}
-		}
-		if text == "" {
-			return nil, localopenai.ErrInvalid
-		}
-		// Only plain messages are currently replayed; never replay unsupported
-		// tool output or non-text attachments as if they were plain messages.
-		msg, err := json.Marshal(map[string]string{"type": "message", "role": role, "content": text})
+		msg, err := json.Marshal(item)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, msg)
 	}
 	return out, nil
+}
+
+func localString(raw json.RawMessage) bool {
+	var s string
+	return json.Unmarshal(raw, &s) == nil && s != ""
+}
+
+func localReplayContent(raw json.RawMessage, role string) (json.RawMessage, error) {
+	if localString(raw) {
+		return raw, nil
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return nil, localopenai.ErrInvalid
+	}
+	var text strings.Builder
+	structured := false
+	for _, part := range parts {
+		var typ string
+		_ = json.Unmarshal(part["type"], &typ)
+		switch typ {
+		case "input_text", "output_text":
+			var value string
+			if json.Unmarshal(part["text"], &value) != nil || value == "" {
+				return nil, localopenai.ErrInvalid
+			}
+			_, _ = text.WriteString(value)
+		case "input_image":
+			if role != "user" || (!localString(part["image_url"]) && !localString(part["file_id"])) {
+				return nil, localopenai.ErrInvalid
+			}
+			structured = true
+		case "input_file":
+			if role != "user" || (!localString(part["file_id"]) && !localString(part["file_url"]) && !localString(part["file_data"])) {
+				return nil, localopenai.ErrInvalid
+			}
+			structured = true
+		default:
+			return nil, localopenai.ErrInvalid
+		}
+	}
+	if structured {
+		return raw, nil
+	}
+	return json.Marshal(text.String())
 }
 
 func replaceLocalBody(c *gin.Context, body []byte) {
@@ -126,11 +171,16 @@ func replaceLocalBody(c *gin.Context, body []byte) {
 	c.Request.Header.Del("Content-Length")
 }
 
-// WrapResponses handles explicit unary local storage and text conversations.
+// WrapResponses handles explicit unary local storage and supported conversation items.
 // The supplied dispatcher is the existing V6 gateway, including its billing,
 // moderation, account selection and usage-recording paths.
 func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		key, ok := middleware2.GetAPIKeyFromContext(c)
+		if !ok || key == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI {
+			next(c)
+			return
+		}
 		body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 		if err != nil {
 			localError(c, localopenai.ErrInvalid)
@@ -170,7 +220,7 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 		var previous localopenai.Object
 		var added []json.RawMessage
 		if localConv {
-			if len(req["tools"]) > 0 || len(req["previous_response_id"]) > 0 || len(req["include"]) > 0 {
+			if len(req["previous_response_id"]) > 0 && string(req["previous_response_id"]) != "null" {
 				localError(c, localopenai.ErrInvalid)
 				return
 			}
@@ -273,11 +323,7 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 				if len(visible) == 0 {
 					return localopenai.ErrInvalid
 				}
-				messages, err := localMessageHistory(visible)
-				if err != nil {
-					return err
-				}
-				items, err := prepareLocalItems(append(added, messages...))
+				items, err := prepareLocalItems(append(added, visible...))
 				if err != nil {
 					return err
 				}

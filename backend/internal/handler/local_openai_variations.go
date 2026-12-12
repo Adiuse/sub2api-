@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
@@ -9,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/textproto"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -20,9 +22,13 @@ import (
 // Variations are adapted through the existing image-edit gateway. This is an
 // explicit edit-based approximation, not a claim that the upstream exposes a
 // native image-variations endpoint.
-const variationPrompt = "Create one high-quality variation of the supplied image. Preserve its main subject and intent while changing composition and visual details."
+const variationPrompt = "Create high-quality variations of the supplied image. Preserve its main subject and intent while changing composition and visual details."
 
 func prepareVariation(body []byte, contentType string) ([]byte, string, error) {
+	return prepareVariationWithBudget(context.Background(), body, contentType)
+}
+
+func prepareVariationWithBudget(ctx context.Context, body []byte, contentType string) ([]byte, string, error) {
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") || strings.TrimSpace(params["boundary"]) == "" {
 		return nil, "", localopenai.ErrInvalid
@@ -81,6 +87,18 @@ func prepareVariation(body []byte, contentType string) ([]byte, string, error) {
 			default:
 				return nil, "", localopenai.ErrInvalid
 			}
+			// Charge the worst-case decoded image allocation (16-bit RGBA) before
+			// decoding, rather than accounting only for the compressed bytes.
+			decodeCtx, release := httputil.WithRequestBodyMemoryScope(ctx)
+			if err := httputil.ReserveRequestBodyMemory(decodeCtx, int64(config.Width)*int64(config.Height)*8); err != nil {
+				release()
+				return nil, "", localopenai.ErrLimit
+			}
+			decoded, decodedFormat, decodeErr := image.Decode(bytes.NewReader(data))
+			release()
+			if decodeErr != nil || decodedFormat != format || decoded.Bounds().Dx() != config.Width || decoded.Bounds().Dy() != config.Height {
+				return nil, "", localopenai.ErrInvalid
+			}
 			header := make(textproto.MIMEHeader, len(part.Header))
 			for key, values := range part.Header {
 				header[key] = append([]string(nil), values...)
@@ -119,8 +137,12 @@ func prepareVariation(body []byte, contentType string) ([]byte, string, error) {
 	if value, exists := fields["model"]; !exists || value == "" {
 		return nil, "", localopenai.ErrInvalid
 	}
-	if value, exists := fields["n"]; exists && value != "1" {
-		return nil, "", localopenai.ErrInvalid
+	if value, exists := fields["n"]; exists {
+		count, err := strconv.Atoi(value)
+		if err != nil || count < 1 || count > 10 {
+			return nil, "", localopenai.ErrInvalid
+		}
+		fields["n"] = strconv.Itoa(count)
 	}
 	if value, exists := fields["response_format"]; exists && value != "b64_json" {
 		return nil, "", localopenai.ErrInvalid
@@ -175,7 +197,7 @@ func PrepareImageVariation(c *gin.Context) {
 		localError(c, localopenai.ErrLimit)
 		return
 	}
-	rewritten, contentType, err := prepareVariation(body, c.GetHeader("Content-Type"))
+	rewritten, contentType, err := prepareVariationWithBudget(c.Request.Context(), body, c.GetHeader("Content-Type"))
 	if err != nil {
 		localError(c, err)
 		return

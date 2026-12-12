@@ -17,15 +17,17 @@ import (
 // ResolveFileReferences expands only locally issued file IDs in supported
 // OpenAI message content. The existing gateway still selects the provider and
 // decides whether that provider accepts inline files.
-func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64) gin.HandlerFunc {
+func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.FullPath() != "/v1/responses" && c.FullPath() != "/v1/chat/completions" {
-			c.Next()
+		switch c.FullPath() {
+		case "/v1/responses", "/responses", "/v1/chat/completions", "/chat/completions":
+		default:
+			next(c)
 			return
 		}
 		key, ok := middleware2.GetAPIKeyFromContext(c)
 		if !ok || key == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI {
-			c.Next()
+			next(c)
 			return
 		}
 		body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
@@ -35,21 +37,21 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64) gin.Handle
 		}
 		replaceLocalBody(c, body)
 		if !bytes.Contains(body, []byte("file_local_")) {
-			c.Next()
+			next(c)
 			return
 		}
 		var request map[string]json.RawMessage
 		if json.Unmarshal(body, &request) != nil || request == nil {
-			c.Next()
+			next(c)
 			return
 		}
 		field := "input"
-		if c.FullPath() == "/v1/chat/completions" {
+		if strings.HasSuffix(c.FullPath(), "/chat/completions") {
 			field = "messages"
 		}
 		var items []json.RawMessage
 		if json.Unmarshal(request[field], &items) != nil {
-			c.Next()
+			next(c)
 			return
 		}
 		owner, ok := localOwner(c)
@@ -168,6 +170,6 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64) gin.Handle
 			}
 			replaceLocalBody(c, body)
 		}
-		c.Next()
+		next(c)
 	}
 }

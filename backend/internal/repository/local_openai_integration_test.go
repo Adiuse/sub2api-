@@ -37,7 +37,7 @@ func TestLocalOpenAIStoreOwnerIsolationAndAtomicity(t *testing.T) {
 	a := localopenai.Owner{KeyID: first.ID, GroupID: group.ID}
 	b := localopenai.Owner{KeyID: second.ID, GroupID: group.ID}
 	s := localopenai.New(integrationDB)
-	o := localopenai.Object{ID: "file_" + suffix, Kind: "file", Metadata: json.RawMessage(`{"object":"file"}`), Content: []byte("secret"), Created: time.Now().UTC()}
+	o := localopenai.Object{ID: "file_" + suffix, Kind: "file", Metadata: json.RawMessage(`{"object":"file","purpose":"user_data"}`), Content: []byte("secret"), Created: time.Now().UTC()}
 	require.NoError(t, s.Mutate(ctx, a, func(tx *localopenai.Tx) error { return tx.Put(o) }))
 	got, err := s.Get(ctx, a, "file", o.ID)
 	require.NoError(t, err)
@@ -49,6 +49,32 @@ func TestLocalOpenAIStoreOwnerIsolationAndAtomicity(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, items)
 	_, err = s.List(ctx, b, "file", o.ID, 20)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	// Files filtering and both cursor directions remain scoped to the owner.
+	newer := o
+	newer.ID += "_new"
+	newer.Created = o.Created.Add(time.Second)
+	otherPurpose := newer
+	otherPurpose.ID += "_batch"
+	otherPurpose.Metadata = json.RawMessage(`{"object":"file","purpose":"batch"}`)
+	require.NoError(t, s.Mutate(ctx, a, func(tx *localopenai.Tx) error {
+		if err := tx.Put(newer); err != nil {
+			return err
+		}
+		return tx.Put(otherPurpose)
+	}))
+	items, err = s.ListFiles(ctx, a, o.ID, "user_data", "asc", 10001)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	items, err = s.ListFiles(ctx, a, newer.ID, "user_data", "desc", 10001)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	items, err = s.ListFiles(ctx, a, "", "batch", "asc", 10001)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	_, err = s.ListFiles(ctx, a, otherPurpose.ID, "user_data", "asc", 10001)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	_, err = s.ListFiles(ctx, b, newer.ID, "user_data", "desc", 10001)
 	require.ErrorIs(t, err, localopenai.ErrNotFound)
 	// A second local write followed by an error must roll back completely.
 	rollback := errors.New("rollback sentinel")

@@ -235,7 +235,7 @@ func TestOpenAITokenProvider_TokenRefresh(t *testing.T) {
 	token, err := customProvider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "refreshed-token", token)
-	require.Equal(t, int32(1), atomic.LoadInt32(&oauthClient.refreshCalls))
+	require.Equal(t, int32(1), atomic.LoadInt32(&oauthService.refreshCalled))
 }
 
 // testOpenAITokenProvider is a test version that uses the stub OAuth service
@@ -986,7 +986,6 @@ func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T)
 	require.Equal(t, "missing_refresh_token", blocker.reasons[0])
 }
 
-
 type openAIAccountRepoAdapter struct {
 	AccountRepository
 	stub *openAIAccountRepoStub
@@ -1091,7 +1090,7 @@ func TestOpenAITokenProvider_ForceRefreshRejectsPATAndMissingRefreshToken(t *tes
 		Status:   StatusActive,
 		Credentials: map[string]any{
 			"access_token": "pat-token",
-			"auth_mode": "personalAccessToken",
+			"auth_mode":    "personalAccessToken",
 		},
 	}
 	_, err := provider.RefreshAccessToken(context.Background(), pat)
@@ -1109,7 +1108,6 @@ func TestOpenAITokenProvider_ForceRefreshRejectsPATAndMissingRefreshToken(t *tes
 	_, err = provider.RefreshAccessToken(context.Background(), oauth)
 	require.ErrorContains(t, err, "refresh token is missing")
 }
-
 
 func TestOpenAITokenProvider_ForceRefreshReusesTokenRotatedByAnotherWorker(t *testing.T) {
 	cache := newOpenAITokenCacheStub()
@@ -1145,7 +1143,6 @@ func TestOpenAITokenProvider_ForceRefreshReusesTokenRotatedByAnotherWorker(t *te
 	require.Equal(t, "token-rotated-by-other-worker", token)
 	require.Equal(t, int32(0), atomic.LoadInt32(&oauthClient.refreshCalls))
 }
-
 
 func TestOpenAITokenProvider_ForceRefreshWaitsForOtherWorkerToken(t *testing.T) {
 	cache := newOpenAITokenCacheStub()

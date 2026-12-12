@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"crypto/md5" // #nosec G501 -- required for the optional upload integrity checksum, not authentication.
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -111,28 +113,39 @@ func (h *LocalOpenAIHandler) remove(kind string) gin.HandlerFunc {
 	}
 }
 
-func (h *LocalOpenAIHandler) list(kind string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		owner, ok := localOwner(c)
-		if !ok {
-			return
-		}
-		limit, err := strconv.Atoi(c.DefaultQuery("limit", "20"))
-		if err != nil || limit < 1 || limit > 100 {
-			localError(c, localopenai.ErrInvalid)
-			return
-		}
-		data, err := h.store.List(c.Request.Context(), owner, kind, c.Query("after"), limit+1)
-		if err != nil {
-			localError(c, err)
-			return
-		}
-		more := len(data) > limit
-		if more {
-			data = data[:limit]
-		}
-		c.JSON(200, gin.H{"object": "list", "data": data, "has_more": more})
+func localList(data []json.RawMessage, more bool) gin.H {
+	if data == nil {
+		data = []json.RawMessage{}
 	}
+	result := gin.H{"object": "list", "data": data, "has_more": more, "first_id": nil, "last_id": nil}
+	if len(data) > 0 {
+		result["first_id"] = itemID(data[0])
+		result["last_id"] = itemID(data[len(data)-1])
+	}
+	return result
+}
+
+func (h *LocalOpenAIHandler) listFiles(c *gin.Context) {
+	owner, ok := localOwner(c)
+	if !ok {
+		return
+	}
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", "10000"))
+	order, purpose := c.DefaultQuery("order", "desc"), c.Query("purpose")
+	if err != nil || limit < 1 || limit > 10000 || (order != "asc" && order != "desc") || len(purpose) > 128 {
+		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	data, err := h.store.ListFiles(c.Request.Context(), owner, c.Query("after"), purpose, order, limit+1)
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	more := len(data) > limit
+	if more {
+		data = data[:limit]
+	}
+	c.JSON(200, localList(data, more))
 }
 
 type localFile struct {
@@ -140,6 +153,7 @@ type localFile struct {
 	Object    string `json:"object"`
 	Bytes     int    `json:"bytes"`
 	CreatedAt int64  `json:"created_at"`
+	ExpiresAt *int64 `json:"expires_at,omitempty"`
 	Filename  string `json:"filename"`
 	Purpose   string `json:"purpose"`
 	Status    string `json:"status"`
@@ -153,6 +167,31 @@ func makeLocalFile(filename, purpose string, data []byte) (localopenai.Object, l
 	}
 	o.Content = data
 	return o, f, localMetadata(&o, f)
+}
+
+type localFileExpiry struct {
+	Anchor  string `json:"anchor"`
+	Seconds int64  `json:"seconds"`
+}
+
+func validLocalFileExpiry(policy *localFileExpiry) bool {
+	return policy == nil || (policy.Anchor == "created_at" && policy.Seconds >= 3600 && policy.Seconds <= 2592000)
+}
+
+func applyLocalFileExpiry(o *localopenai.Object, f *localFile, policy *localFileExpiry) error {
+	if policy == nil && f.Purpose == "batch" {
+		policy = &localFileExpiry{Anchor: "created_at", Seconds: 2592000}
+	}
+	if !validLocalFileExpiry(policy) {
+		return localopenai.ErrInvalid
+	}
+	if policy != nil {
+		expires := o.Created.Add(time.Duration(policy.Seconds) * time.Second)
+		o.Expires = &expires
+		epoch := expires.Unix()
+		f.ExpiresAt = &epoch
+	}
+	return localMetadata(o, *f)
 }
 
 func validFileFields(name, purpose string) bool {
@@ -223,6 +262,9 @@ func (h *LocalOpenAIHandler) createFile(c *gin.Context) {
 	}
 	o, f, err := makeLocalFile(name, purpose, data)
 	if err == nil {
+		err = applyLocalFileExpiry(&o, &f, nil)
+	}
+	if err == nil {
 		err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error { return tx.Put(o) })
 	}
 	if err != nil {
@@ -241,17 +283,24 @@ type localUploadPart struct {
 	Offset    int    `json:"offset"`
 }
 type localUpload struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	Bytes     int               `json:"bytes"`
-	CreatedAt int64             `json:"created_at"`
-	ExpiresAt int64             `json:"expires_at"`
-	Filename  string            `json:"filename"`
-	Purpose   string            `json:"purpose"`
-	MIMEType  string            `json:"mime_type"`
-	Status    string            `json:"status"`
-	File      *localFile        `json:"file,omitempty"`
-	Parts     []localUploadPart `json:"parts,omitempty"`
+	ID         string            `json:"id"`
+	Object     string            `json:"object"`
+	Bytes      int               `json:"bytes"`
+	CreatedAt  int64             `json:"created_at"`
+	ExpiresAt  int64             `json:"expires_at"`
+	Filename   string            `json:"filename"`
+	Purpose    string            `json:"purpose"`
+	MIMEType   string            `json:"mime_type"`
+	Status     string            `json:"status"`
+	File       *localFile        `json:"file,omitempty"`
+	Parts      []localUploadPart `json:"parts,omitempty"`
+	FileExpiry *localFileExpiry  `json:"file_expires_after,omitempty"`
+}
+
+func publicLocalUpload(u localUpload) localUpload {
+	u.FileExpiry = nil
+	u.Parts = nil
+	return u
 }
 
 func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
@@ -260,14 +309,15 @@ func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Bytes    int    `json:"bytes"`
-		Filename string `json:"filename"`
-		Purpose  string `json:"purpose"`
-		MIMEType string `json:"mime_type"`
+		Bytes        int              `json:"bytes"`
+		Filename     string           `json:"filename"`
+		Purpose      string           `json:"purpose"`
+		MIMEType     string           `json:"mime_type"`
+		ExpiresAfter *localFileExpiry `json:"expires_after"`
 	}
 	err := localDecode(c, &req)
 	_, _, mimeErr := mime.ParseMediaType(req.MIMEType)
-	if err != nil || req.Bytes <= 0 || req.Bytes > localopenai.MaxFileBytes || !validFileFields(req.Filename, req.Purpose) || mimeErr != nil || len(req.MIMEType) > 128 {
+	if err != nil || req.Bytes <= 0 || req.Bytes > localopenai.MaxFileBytes || !validFileFields(req.Filename, req.Purpose) || !validLocalFileExpiry(req.ExpiresAfter) || mimeErr != nil || len(req.MIMEType) > 128 {
 		localError(c, localopenai.ErrInvalid)
 		return
 	}
@@ -278,7 +328,7 @@ func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
 	}
 	exp := o.Created.Add(time.Hour)
 	o.Expires = &exp
-	u := localUpload{ID: o.ID, Object: "upload", Bytes: req.Bytes, CreatedAt: o.Created.Unix(), ExpiresAt: exp.Unix(), Filename: req.Filename, Purpose: req.Purpose, MIMEType: req.MIMEType, Status: "pending"}
+	u := localUpload{ID: o.ID, Object: "upload", Bytes: req.Bytes, CreatedAt: o.Created.Unix(), ExpiresAt: exp.Unix(), Filename: req.Filename, Purpose: req.Purpose, MIMEType: req.MIMEType, Status: "pending", FileExpiry: req.ExpiresAfter}
 	err = localMetadata(&o, u)
 	if err == nil {
 		err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error { return tx.Put(o) })
@@ -287,7 +337,7 @@ func (h *LocalOpenAIHandler) createUpload(c *gin.Context) {
 		localError(c, err)
 		return
 	}
-	c.JSON(200, u)
+	c.JSON(200, publicLocalUpload(u))
 }
 
 func (h *LocalOpenAIHandler) addPart(c *gin.Context) {
@@ -356,6 +406,18 @@ func assembleUpload(u localUpload, content []byte, ids []string) ([]byte, error)
 	return out, nil
 }
 
+func validateUploadMD5(data []byte, expected string) error {
+	if expected == "" {
+		return nil
+	}
+	// MD5 is required by the legacy API as an optional integrity check only.
+	digest := md5.Sum(data) // #nosec G401
+	if !strings.EqualFold(hex.EncodeToString(digest[:]), expected) {
+		return localopenai.ErrInvalid
+	}
+	return nil
+}
+
 func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 	owner, ok := localOwner(c)
 	if !ok {
@@ -363,6 +425,7 @@ func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 	}
 	var req struct {
 		PartIDs []string `json:"part_ids"`
+		MD5     string   `json:"md5"`
 	}
 	if err := localDecode(c, &req); err != nil {
 		localError(c, err)
@@ -381,8 +444,14 @@ func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		if err := validateUploadMD5(data, req.MD5); err != nil {
+			return err
+		}
 		file, meta, err := makeLocalFile(u.Filename, u.Purpose, data)
 		if err != nil {
+			return err
+		}
+		if err := applyLocalFileExpiry(&file, &meta, u.FileExpiry); err != nil {
 			return err
 		}
 		u.Status = "completed"
@@ -401,7 +470,7 @@ func (h *LocalOpenAIHandler) completeUpload(c *gin.Context) {
 		localError(c, err)
 		return
 	}
-	c.JSON(200, u)
+	c.JSON(200, publicLocalUpload(u))
 }
 
 func (h *LocalOpenAIHandler) cancelUpload(c *gin.Context) {
@@ -433,7 +502,7 @@ func (h *LocalOpenAIHandler) cancelUpload(c *gin.Context) {
 		localError(c, err)
 		return
 	}
-	c.JSON(200, u)
+	c.JSON(200, publicLocalUpload(u))
 }
 
 type localConversation struct {
@@ -459,11 +528,13 @@ func validConversationMetadata(m map[string]string) bool {
 	return true
 }
 
-// The local conversation contract accepts messages with explicit roles and
-// preserves their content verbatim, rather than inventing upstream IDs.
+// Validate only replayable item types and preserve their stored representation.
 func prepareLocalItems(items []json.RawMessage) ([]json.RawMessage, error) {
 	if len(items) > 100 {
 		return nil, localopenai.ErrLimit
+	}
+	if _, err := localMessageHistory(items); err != nil {
+		return nil, err
 	}
 	out := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
@@ -471,21 +542,15 @@ func prepareLocalItems(items []json.RawMessage) ([]json.RawMessage, error) {
 		if json.Unmarshal(item, &m) != nil || m == nil {
 			return nil, localopenai.ErrInvalid
 		}
-		var typ, role string
+		var typ string
 		_ = json.Unmarshal(m["type"], &typ)
-		_ = json.Unmarshal(m["role"], &role)
-		if typ != "" && typ != "message" {
-			return nil, localopenai.ErrInvalid
+		prefix := "msg_local_"
+		if typ == "" || typ == "message" {
+			m["type"] = json.RawMessage(`"message"`)
+		} else {
+			prefix = "item_local_"
 		}
-		switch role {
-		case "user", "assistant", "system", "developer":
-		default:
-			return nil, localopenai.ErrInvalid
-		}
-		if len(m["content"]) == 0 || string(m["content"]) == "null" {
-			return nil, localopenai.ErrInvalid
-		}
-		id, err := localopenai.ID("msg_local_")
+		id, err := localopenai.ID(prefix)
 		if err != nil {
 			return nil, err
 		}
@@ -493,7 +558,6 @@ func prepareLocalItems(items []json.RawMessage) ([]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		m["type"] = json.RawMessage(`"message"`)
 		raw, err := json.Marshal(m)
 		if err != nil {
 			return nil, err
@@ -512,7 +576,7 @@ func (h *LocalOpenAIHandler) createConversation(c *gin.Context) {
 		Metadata map[string]string `json:"metadata"`
 		Items    []json.RawMessage `json:"items"`
 	}
-	if localDecode(c, &req) != nil || !validConversationMetadata(req.Metadata) {
+	if localDecode(c, &req) != nil || !validConversationMetadata(req.Metadata) || len(req.Items) > 20 {
 		localError(c, localopenai.ErrInvalid)
 		return
 	}
@@ -605,7 +669,7 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 	var req struct {
 		Items []json.RawMessage `json:"items"`
 	}
-	if localDecode(c, &req) != nil || len(req.Items) == 0 {
+	if localDecode(c, &req) != nil || len(req.Items) == 0 || len(req.Items) > 20 {
 		localError(c, localopenai.ErrInvalid)
 		return
 	}
@@ -622,7 +686,7 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 		return nil
 	})
 	if ok {
-		c.JSON(200, gin.H{"object": "list", "data": items, "has_more": false})
+		c.JSON(200, localList(items, false))
 	}
 }
 
@@ -632,6 +696,46 @@ func itemID(raw json.RawMessage) string {
 	}
 	_ = json.Unmarshal(raw, &item)
 	return item.ID
+}
+
+func localItemIncludes(c *gin.Context) (map[string]bool, error) {
+	includes := make(map[string]bool)
+	for _, value := range append(c.QueryArray("include"), c.QueryArray("include[]")...) {
+		switch value {
+		case "message.input_image.image_url", "message.output_text.logprobs":
+			includes[value] = true
+		default:
+			return nil, localopenai.ErrInvalid
+		}
+	}
+	return includes, nil
+}
+
+func localProjectItem(raw json.RawMessage, includes map[string]bool) (json.RawMessage, error) {
+	var item map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, err
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(item["content"], &parts) != nil || len(parts) == 0 {
+		return raw, nil
+	}
+	for _, part := range parts {
+		var typ string
+		_ = json.Unmarshal(part["type"], &typ)
+		if typ == "input_image" && !includes["message.input_image.image_url"] {
+			delete(part, "image_url")
+		}
+		if typ == "output_text" && !includes["message.output_text.logprobs"] {
+			delete(part, "logprobs")
+		}
+	}
+	content, err := json.Marshal(parts)
+	if err != nil {
+		return nil, err
+	}
+	item["content"] = content
+	return json.Marshal(item)
 }
 
 func (h *LocalOpenAIHandler) listItems(c *gin.Context) {
@@ -644,6 +748,11 @@ func (h *LocalOpenAIHandler) listItems(c *gin.Context) {
 	if err == nil {
 		err = json.Unmarshal(o.Metadata, &rec)
 	}
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	includes, err := localItemIncludes(c)
 	if err != nil {
 		localError(c, err)
 		return
@@ -678,7 +787,14 @@ func (h *LocalOpenAIHandler) listItems(c *gin.Context) {
 	if more {
 		items = items[:limit]
 	}
-	c.JSON(200, gin.H{"object": "list", "data": items, "has_more": more})
+	for i, item := range items {
+		items[i], err = localProjectItem(item, includes)
+		if err != nil {
+			localError(c, err)
+			return
+		}
+	}
+	c.JSON(200, localList(items, more))
 }
 
 func (h *LocalOpenAIHandler) getItem(c *gin.Context) {
@@ -695,9 +811,19 @@ func (h *LocalOpenAIHandler) getItem(c *gin.Context) {
 		localError(c, err)
 		return
 	}
+	includes, err := localItemIncludes(c)
+	if err != nil {
+		localError(c, err)
+		return
+	}
 	for _, item := range rec.Items {
 		if itemID(item) == c.Param("item_id") {
-			c.Data(200, "application/json", item)
+			projected, err := localProjectItem(item, includes)
+			if err != nil {
+				localError(c, err)
+				return
+			}
+			c.Data(200, "application/json", projected)
 			return
 		}
 	}
@@ -722,7 +848,7 @@ func (h *LocalOpenAIHandler) deleteItem(c *gin.Context) {
 
 func (h *LocalOpenAIHandler) Register(r *gin.RouterGroup) {
 	r.POST("/files", h.createFile)
-	r.GET("/files", h.list("file"))
+	r.GET("/files", h.listFiles)
 	r.GET("/files/:id", h.get("file", false))
 	r.GET("/files/:id/content", h.get("file", true))
 	r.DELETE("/files/:id", h.remove("file"))

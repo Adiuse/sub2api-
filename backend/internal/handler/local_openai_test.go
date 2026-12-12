@@ -12,9 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +52,7 @@ func TestLocalConversationPreservesRolesAndRejectsUnsupportedContent(t *testing.
 	require.NotEmpty(t, itemID(items[0]))
 	_, err = localMessageHistory([]json.RawMessage{json.RawMessage(`{"type":"function_call","name":"test"}`)})
 	require.ErrorIs(t, err, localopenai.ErrInvalid)
-	_, err = localMessageHistory([]json.RawMessage{json.RawMessage(`{"role":"user","content":[{"type":"input_file","file_id":"file_local_a"}]}`)})
+	_, err = localMessageHistory([]json.RawMessage{json.RawMessage(`{"role":"user","content":[{"type":"input_file"}]}`)})
 	require.ErrorIs(t, err, localopenai.ErrInvalid)
 }
 
@@ -104,7 +108,7 @@ func TestImageVariationAdaptsToEdit(t *testing.T) {
 	require.Len(t, r.MultipartForm.File["image"], 1)
 	file, err := r.MultipartForm.File["image"][0].Open()
 	require.NoError(t, err)
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	header := make([]byte, 8)
 	_, err = io.ReadFull(file, header)
 	require.NoError(t, err)
@@ -113,7 +117,7 @@ func TestImageVariationAdaptsToEdit(t *testing.T) {
 	for _, fields := range [][][2]string{
 		{{"model", "allowed"}, {"model", "forbidden"}},
 		{{"model", "gpt-image-1"}, {"prompt", "override"}},
-		{{"model", "gpt-image-1"}, {"n", "2"}},
+		{{"model", "gpt-image-1"}, {"n", "11"}},
 		{{"model", "gpt-image-1"}, {"response_format", "url"}},
 		{{"model", "gpt-image-1"}, {"size", "9999x9999"}},
 	} {
@@ -150,8 +154,13 @@ func TestPrepareImageVariationMiddlewareRewritesEndpoint(t *testing.T) {
 				require.Equal(t, EndpointImagesEdits, c.GetString(ctxKeyInboundEndpoint))
 				rewritten, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 				require.NoError(t, err)
-				_, _, err = prepareVariation(rewritten, c.GetHeader("Content-Type"))
-				require.NoError(t, err)
+				edit := httptest.NewRequest(http.MethodPost, testCase.want, bytes.NewReader(rewritten))
+				edit.Header.Set("Content-Type", c.GetHeader("Content-Type"))
+				require.NoError(t, edit.ParseMultipartForm(1<<20))
+				t.Cleanup(func() { _ = edit.MultipartForm.RemoveAll() })
+				require.Equal(t, variationPrompt, edit.FormValue("prompt"))
+				require.Equal(t, "gpt-image-1", edit.FormValue("model"))
+				require.Len(t, edit.MultipartForm.File["image"], 1)
 				c.Status(http.StatusNoContent)
 			})
 			req := httptest.NewRequest(http.MethodPost, testCase.route, bytes.NewReader(body))
@@ -177,4 +186,115 @@ func TestLocalUnaryBufferDoesNotCommitBeforeStorage(t *testing.T) {
 	_, err = w.Write(make([]byte, localopenai.MaxMetadataBytes))
 	require.ErrorIs(t, err, localopenai.ErrLimit)
 	require.True(t, w.overflow)
+}
+
+func TestLocalUploadOptionalIntegrityAndFileExpiry(t *testing.T) {
+	require.NoError(t, validateUploadMD5([]byte("abc"), "900150983cd24fb0d6963f7d28e17f72"))
+	require.NoError(t, validateUploadMD5([]byte("abc"), ""))
+	require.ErrorIs(t, validateUploadMD5([]byte("abc"), "bad"), localopenai.ErrInvalid)
+	o, f, err := makeLocalFile("input.jsonl", "batch", []byte("abc"))
+	require.NoError(t, err)
+	require.NoError(t, applyLocalFileExpiry(&o, &f, nil))
+	require.Equal(t, 30*24*time.Hour, o.Expires.Sub(o.Created))
+	require.Equal(t, o.Expires.Unix(), *f.ExpiresAt)
+	for _, p := range []*localFileExpiry{
+		{Anchor: "invalid", Seconds: 3600},
+		{Anchor: "created_at", Seconds: 3599},
+		{Anchor: "created_at", Seconds: 2592001},
+	} {
+		require.False(t, validLocalFileExpiry(p))
+	}
+	require.NoError(t, applyLocalFileExpiry(&o, &f, &localFileExpiry{Anchor: "created_at", Seconds: 3600}))
+	require.Equal(t, time.Hour, o.Expires.Sub(o.Created))
+}
+
+func TestLocalListIncludesPageBoundaries(t *testing.T) {
+	require.Equal(t, gin.H{"object": "list", "data": []json.RawMessage{}, "has_more": false, "first_id": nil, "last_id": nil}, localList(nil, false))
+	page := localList([]json.RawMessage{json.RawMessage(`{"id":"a"}`), json.RawMessage(`{"id":"b"}`)}, true)
+	require.Equal(t, "a", page["first_id"])
+	require.Equal(t, "b", page["last_id"])
+	require.Equal(t, true, page["has_more"])
+}
+
+func TestImageVariationRejectsTruncatedValidHeader(t *testing.T) {
+	var img bytes.Buffer
+	require.NoError(t, png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+	truncated := img.Bytes()[:33]
+	_, _, err := image.DecodeConfig(bytes.NewReader(truncated))
+	require.NoError(t, err)
+	body, contentType := variationRequestWithImage(t, truncated, [][2]string{{"model", "gpt-image-1"}})
+	_, _, err = prepareVariation(body, contentType)
+	require.ErrorIs(t, err, localopenai.ErrInvalid)
+}
+
+func TestLocalConversationStructuredReplayAndIncludes(t *testing.T) {
+	original := []json.RawMessage{
+		json.RawMessage(`{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png","detail":"auto"},{"type":"input_file","file_id":"file_local_abc"}]}`),
+		json.RawMessage(`{"type":"function_call","id":"fc_upstream","call_id":"call_1","name":"lookup","arguments":"{}"}`),
+		json.RawMessage(`{"type":"function_call_output","call_id":"call_1","output":"result"}`),
+	}
+	stored, err := prepareLocalItems(original)
+	require.NoError(t, err)
+	require.Len(t, stored, 3)
+	replay, err := localMessageHistory(stored)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png","detail":"auto"},{"type":"input_file","file_id":"file_local_abc"}]}`, string(replay[0]))
+	require.JSONEq(t, `{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}`, string(replay[1]))
+	require.JSONEq(t, string(original[2]), string(replay[2]))
+	projected, err := localProjectItem(stored[0], nil)
+	require.NoError(t, err)
+	require.NotContains(t, string(projected), "image_url")
+	projected, err = localProjectItem(stored[0], map[string]bool{"message.input_image.image_url": true})
+	require.NoError(t, err)
+	require.Contains(t, string(projected), "image_url")
+	require.NotContains(t, string(replay[1]), "fc_upstream")
+}
+
+func TestLocalResponsesAndAttachmentSuccessPath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	h := NewLocalOpenAIHandler(localopenai.New(db))
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		groupID := int64(10)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 7, GroupID: &groupID, Group: &service.Group{Platform: service.PlatformOpenAI}})
+		c.Next()
+	})
+	next := func(c *gin.Context) {
+		body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+		require.NoError(t, err)
+		require.Contains(t, string(body), "data:text/plain;base64,aGVsbG8=")
+		require.NotContains(t, string(body), "file_local_example")
+		c.Data(http.StatusOK, "application/json", []byte(`{"id":"resp_test","object":"response","status":"completed","output":[]}`))
+	}
+	router.POST("/v1/responses", h.WrapResponses(h.ResolveFileReferences(1<<20, next)))
+	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
+			AddRow("file_local_example", "file", []byte(`{"filename":"input.txt"}`), []byte("hello"), time.Now(), nil))
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_test", int64(10), "response").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+	mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_test", int64(7), int64(10), "response", `{"id":"resp_test","object":"response","status":"completed","output":[]}`, []byte{}, sqlmock.AnyArg(), nil).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"gpt-image-1","store":true,"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_example"}]}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, request)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.JSONEq(t, `{"id":"resp_test","object":"response","status":"completed","output":[]}`, w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestImageVariationMultipleOutputsUseEditCount(t *testing.T) {
+	body, contentType := variationRequest(t, [][2]string{{"model", "gpt-image-1"}, {"n", "3"}})
+	out, ct, err := prepareVariation(body, contentType)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(out))
+	req.Header.Set("Content-Type", ct)
+	require.NoError(t, req.ParseMultipartForm(1<<20))
+	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+	require.Equal(t, "3", req.FormValue("n"))
 }

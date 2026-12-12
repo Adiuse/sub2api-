@@ -14,14 +14,14 @@ for actual generation.
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
-| Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; no live-provider acceptance claimed |
-| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus message CRUD; unary Responses text-message conversation replay, optimistic conflict detection; tools, multimodal and streaming conversation generation not supported |
-| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | Explicit store:true on non-streaming /v1/responses in OpenAI groups, original response IDs scoped locally; default and streaming storage semantics unchanged |
-| Files | handler/local_openai.go | Local multipart create, list, get, content, delete |
-| Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, cancel; one-hour expiry |
-| Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for OpenAI requests; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
+| Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
+| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary Responses replay for text messages, user image/file input, function calls and string function outputs, with optimistic conflict detection; two message include selectors supported; other item types and streaming conversation generation remain unsupported |
+| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | Explicit store:true on non-streaming /v1/responses and /responses in OpenAI groups, original response IDs scoped locally; GET/DELETE /v1/responses/:id; default and streaming storage semantics unchanged (not full Responses compatibility) |
+| Files | handler/local_openai.go | Local multipart create, list, get, content, delete; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
+| Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
+| Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
 | Text Batch | Existing V6 image worker is not a text worker | Not implemented; durable dispatch must revalidate authorization, account scheduling, rate limits and billing without retaining plaintext client credentials |
-| Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1, b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
+| Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1–10 (subject to the existing native image capability/scheduler), b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
 
 ## ChatGPT Web requirements and authentication
 
@@ -56,7 +56,7 @@ existing API key row and verify active ownership, serialize per-key limits and
 commit atomically. The key/group scope is shared across replicas through SQL,
 so there is no separate Redis cache of sensitive objects. Explicit caps:
 25 MiB per file/upload, 2 MiB metadata, 128 MiB and 1000 objects per key,
-100 parts per upload, 1000 messages per conversation. Expired upload objects
+100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless an upload specifies a shorter/other valid file expiry. Expired upload/file objects
 are inaccessible and lazily reclaimed on the next successful owner mutation.
 Hard deletion of a key/group cascades; soft-deleted keys are inaccessible
 through the normal authentication path, but their objects are not yet
@@ -69,19 +69,70 @@ upstream request can still be billable if the local storage transaction fails
 or a conversation changes concurrently; the request returns an error rather
 than falsely reporting local persistence. There is no automatic retry of this
 operation. The variation endpoint is an edit-based approximation, not a new
-upstream model or a native variation contract.
+upstream model or a native variation contract. A full image decode and decoded-memory reservation are required before rewriting the request.
 
 ## Verification
 
 - Unit: local upload part ordering, duplicate/missing parts and cancellation;
-  message role preservation, unsupported content rejection, unauthenticated
+  item role and call-ID preservation, supported structured replay, include projection, pagination, upload checksum and expiry; unsupported content rejection, unauthenticated
   access, variation rewrite/route aliases and real image decoding; Requirements
   Broker allowlist, redirect/error/size handling and credential non-disclosure;
   OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403.
 - PostgreSQL integration: isolation between keys in the same group, scoped
-  pagination, cross-key delete denial, rollback, expired uploads and deletion.
+  pagination, Files purpose filtering and both cursor directions, cross-key delete denial, rollback, expired uploads and deletion.
 - No live ChatGPT Web credentials, authorized Web protocol, or live model list
   are available. No live-provider acceptance is claimed.
 - The exact Go 1.27.5 toolchain was obtained from the release used by CI.
   The existing GitHub Actions workflow remains the compilation/test/lint gate.
   This draft is not a release or production acceptance.
+
+## Acceptance and remaining gaps
+
+The V7 API remains a **draft**, not a complete replica of the official OpenAI API.
+Source anchors for the local production path are
+`server/routes/gateway.go:RegisterGatewayRoutes`,
+`handler/local_openai.go:Register`,
+`handler/local_openai_responses.go:WrapResponses`,
+`handler/local_openai_attachments.go:ResolveFileReferences`, and
+`pkg/localopenai/store.go:Mutate`. Existing authentication, model policy and
+conflicting-field rejection precede the local wrappers; the existing gateway
+dispatcher still performs prompt auditing, model scheduling and billing.
+The ordinary generation aliases use the same wrappers; Codex-specific routes
+and non-OpenAI groups retain their pre-existing generation behavior.
+
+Release blockers and limitations must not be represented as implemented:
+
+- The independent Web transport remains text-only: no Responses API adapter,
+  tool/function calls, multimodal transport, JSON mode, or unsupported sampling
+  controls. Its usage counters are estimates. A live authorized OAuth account
+  and the actual upstream protocol/model catalog must be tested separately.
+- Local response persistence is explicit and unary. Streaming terminal-event
+  persistence and default-storage semantics require an explicit retention and
+  error-delivery contract; do not silently store existing clients' responses.
+- Conversation replay supports messages, function calls, and string function
+  outputs only. The supported `include` selectors are
+  `message.input_image.image_url` and `message.output_text.logprobs`;
+  unsupported selectors/item types are rejected rather than fabricated.
+- The 25 MiB local object cap is materially smaller than the public Uploads
+  API's maximum; it is a deliberate PostgreSQL/memory protection, not an
+  assertion of full size compatibility. Removing it requires a bounded,
+  streaming storage design and corresponding quota/migration tests.
+- Long-context automation must not promise to exceed a model's own context
+  window. Local attachment resolution does not make Web or other providers
+  support files; automatic prompt-to-file conversion and chunk aggregation
+  remain unimplemented.
+- Text batches are not implemented. Acceptance requires durable scoped jobs
+  and items, worker claims across replicas, cancellation and terminal output/
+  error files, credential-free job records, authorization and group membership
+  revalidation at dispatch, preserved prompt audit/billing/rate-limit paths,
+  and an explicit policy for ambiguous interrupted billable requests (no
+  automatic duplicate execution). The image batch worker alone is not evidence.
+- Image variations remain an edit-based approximation with an explicitly
+  allowlisted model and base64 response; requests for multiple images require a capable existing image-edits account; upstream support is not
+  guaranteed. Do not add synthetic URLs or unverified model defaults.
+
+Contract references:
+[Files list](https://developers.openai.com/api/reference/resources/files/methods/list),
+[Create upload](https://developers.openai.com/api/reference/resources/uploads/methods/create),
+[Create conversation items](https://developers.openai.com/api/reference/resources/conversations/subresources/items/methods/create),
+[List conversation items](https://developers.openai.com/api/reference/resources/conversations/subresources/items/methods/list).

@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -45,6 +46,34 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		require.Equal(t, http.StatusUnauthorized, rec.Code, path)
+	}
+	// Both local generation hooks must execute before the upstream handler.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/responses", `{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`},
+		{"/responses", `{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`},
+		{"/v1/responses", `{"model":"approved-model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_test","file_data":"invalid"}]}]}`},
+		{"/responses", `{"model":"approved-model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_test","file_data":"invalid"}]}]}`},
+		{"/v1/chat/completions", `{"model":"approved-model","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_local_test","file_data":"invalid"}}]}]}`},
+		{"/chat/completions", `{"model":"approved-model","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_local_test","file_data":"invalid"}}]}]}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, tc.path+": "+rec.Body.String())
+		require.Contains(t, rec.Body.String(), "Invalid local API request")
+	}
+	for _, path := range []string{"/v1/conversations", "/v1/conversations/conv_local_test/items"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"items":[`+strings.Repeat(`{"role":"user","content":"hi"},`, 20)+`{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, path)
 	}
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)

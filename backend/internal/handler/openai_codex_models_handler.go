@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -214,7 +215,6 @@ func (h *OpenAIGatewayHandler) writeCodexModelsResponse(c *gin.Context, group *s
 	writeOpenAIModelsResponse(c, manifest)
 }
 
-
 // ChatGPTWebModels exposes the authenticated ChatGPT Web model catalog separately
 // from the Codex manifest endpoint.
 func (h *OpenAIGatewayHandler) ChatGPTWebModels(c *gin.Context) {
@@ -241,9 +241,21 @@ func (h *OpenAIGatewayHandler) ChatGPTWebModels(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Failed to retrieve ChatGPT Web model catalog")
 		return
 	}
+	models = filterChatGPTWebModelsForGroup(models, apiKey.Group)
 	data := make([]gin.H, 0, len(models))
 	for _, model := range models {
 		data = append(data, gin.H{"id": model.ID, "object": "model", "owned_by": "openai", "name": model.Name})
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
+}
+
+// Only advertise upstream models the caller's group can actually request.
+func filterChatGPTWebModelsForGroup(models []chatgptweb.Model, group *service.Group) []chatgptweb.Model {
+	out := make([]chatgptweb.Model, 0, len(models))
+	for _, model := range models {
+		if group == nil || group.ModelAllowlist.Allows(model.ID) {
+			out = append(out, model)
+		}
+	}
+	return out
 }

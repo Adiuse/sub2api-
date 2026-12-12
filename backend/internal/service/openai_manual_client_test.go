@@ -551,3 +551,43 @@ func TestLegacyPinnedCodexProfileWithoutSavedUserAgentFallsBackToCredentialIdent
 		t.Fatalf("V5 credential UA fallback was not preserved: (%q, %v)", resolved, err)
 	}
 }
+
+func TestCodexProfileWritesRejectMalformedOrIncompleteManualIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile map[string]any
+		ua      any
+	}{
+		{"numeric version mode", map[string]any{"mode": "manual", "clientVersionMode": 7}, nil},
+		{"null version mode", map[string]any{"mode": "manual", "clientVersionMode": nil}, nil},
+		{"unknown client without UA", map[string]any{"mode": "manual", "clientVersionMode": "pinned", "client": "unknown"}, nil},
+		{"new incomplete pinned marker", map[string]any{"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs"}, nil},
+		{"missing version mode", map[string]any{"mode": "manual", "client": "codex_cli_rs"}, nil},
+		{"malformed terminal", map[string]any{"mode": "manual", "clientVersionMode": "latest", "client": "codex_cli_rs", "os": "Linux", "osVersion": "6.8", "architecture": "x86_64", "terminal": 3}, nil},
+		{"pinned version mismatch without tuple", map[string]any{"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs", "clientVersion": "0.145.0"}, "codex_cli_rs/0.144.0 (Linux 6.8; x86_64)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := map[string]any{registeredDeviceKey: tc.profile}
+			if tc.ua != nil {
+				extra[manualOpenAIClientUAKey] = tc.ua
+			}
+			if err := validateOpenAICodexDeviceProfileForWrite(PlatformOpenAI, AccountTypeOAuth, nil, extra); err == nil || apperrors.Code(err) != http.StatusBadRequest {
+				t.Fatalf("malformed profile accepted: %v", err)
+			}
+		})
+	}
+	marker := map[string]any{registeredDeviceKey: map[string]any{"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs"}}
+	if err := validateOpenAICodexDeviceProfileForWrite(PlatformOpenAI, AccountTypeOAuth, marker, mergeMap(marker, map[string]any{"unrelated": true})); err != nil {
+		t.Fatalf("unchanged existing legacy marker rejected: %v", err)
+	}
+	for _, profile := range []map[string]any{
+		{"mode": "manual", "clientVersionMode": 7},
+		{"mode": "manual", "clientVersionMode": "pinned", "client": "unknown"},
+		{"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs", "os": "Windows"},
+	} {
+		account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{registeredDeviceKey: profile}}
+		if _, _, err := account.configuredOpenAICodexIdentityUA(); err == nil {
+			t.Fatalf("invalid stored profile did not fail closed: %v", profile)
+		}
+	}
+}

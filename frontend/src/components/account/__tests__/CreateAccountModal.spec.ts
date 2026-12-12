@@ -53,13 +53,21 @@ vi.mock('@/api/admin', () => ({
       checkMixedChannelRisk: vi.fn().mockResolvedValue({ has_risk: false }),
       importCodexSession: importCodexSessionMock,
       createOpenAICodexPAT: createOpenAICodexPATMock,
+      refreshOpenAIToken: vi.fn().mockResolvedValue({ access_token: 'test-access-token', refresh_token: 'test-refresh-token' }),
     },
     antigravity: {
       refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'test-access-token' }),
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
-      getSettings: vi.fn().mockResolvedValue({}),
+      getSettings: vi.fn().mockResolvedValue({
+        openai_codex_effective_client_version: '0.200.1',
+        openai_codex_minimum_client_version: '0.144.0',
+        openai_codex_device_profiles: [
+          { id: 'ubuntu-22-4-x86_64-xterm', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'xterm-256color' },
+          { id: 'windows-11-x86_64-windows-terminal', os: 'Windows', os_version: '11', architecture: 'x86_64', terminal: 'WindowsTerminal' },
+        ],
+      }),
     },
     tlsFingerprintProfiles: {
       list: vi.fn().mockResolvedValue([]),
@@ -1035,6 +1043,51 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(payload?.upstream_billing_probe_enabled).toBe(true)
     // 创建成功后前端立即发起一次首探（与其他 apikey 平台一致）。
     expect(probeUpstreamBillingMock).toHaveBeenCalledWith(42)
+  })
+
+  it.each(['oauth', 'session', 'pat'])('sends the selected structured Codex profile on %s creation', async (method) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await flushPromises()
+    await wrapper.get('[data-testid="device-registration-mode"]').setValue('manual')
+    await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain('codex_cli_rs/0.200.1 (Windows 11; x86_64) WindowsTerminal')
+    await wrapper.get('[data-testid="openai-device-apply"]').setValue(true)
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Codex profile')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    if (method === 'oauth') {
+      wrapper.getComponent(OAuthAuthorizationFlowStub).vm.$emit('validate-refresh-token', 'test-refresh-token')
+    } else {
+      await wrapper.get(`[data-testid="import-codex-${method}"]`).trigger('click')
+    }
+    await flushPromises()
+    const mock = method === 'oauth' ? createAccountMock : method === 'session' ? importCodexSessionMock : createOpenAICodexPATMock
+    expect(mock).toHaveBeenCalledTimes(1)
+    expect(mock.mock.calls[0]?.[0]?.extra).toMatchObject({
+      local_registered_device_v1: {
+        mode: 'manual', client: 'codex_cli_rs', clientVersionMode: 'latest', clientVersion: '',
+        os: 'Windows', osVersion: '11', architecture: 'x86_64', terminal: 'WindowsTerminal',
+      },
+      openai_manual_client_ua: '',
+    })
+    wrapper.unmount()
+  })
+
+  it('does not overwrite imported profiles unless explicitly applied', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await flushPromises()
+    await wrapper.get('[data-testid="device-registration-mode"]').setValue('manual')
+    await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Codex import')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.local_registered_device_v1).toBeUndefined()
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.openai_manual_client_ua).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('leaves Codex session import billing ownership to the backend', async () => {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"net/http"
+	"reflect"
 	"strings"
 
 	apperrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -54,14 +55,48 @@ func isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, termin
 	return false
 }
 
-// validateOpenAICodexDeviceProfileForAccount rejects unsupported new-style
-// profiles at the account API boundary. Legacy pinned profiles remain readable.
+// Existing legacy markers remain readable, but new or changed profiles must
+// carry a complete, validated identity. In particular, a write cannot create a
+// new "legacy" marker merely by omitting its User-Agent or version mode.
+func validateOpenAICodexDeviceProfileForWrite(platform, accountType string, previous, next map[string]any) error {
+	unchanged := previous != nil &&
+		reflect.DeepEqual(previous[registeredDeviceKey], next[registeredDeviceKey]) &&
+		reflect.DeepEqual(previous[manualOpenAIClientUAKey], next[manualOpenAIClientUAKey])
+	return validateOpenAICodexDeviceProfile(platform, accountType, next, unchanged)
+}
+
+func hasOpenAICodexDeviceProfileUpdates(extra map[string]any) bool {
+	_, profile := extra[registeredDeviceKey]
+	_, ua := extra[manualOpenAIClientUAKey]
+	return profile || ua
+}
+
+// ValidateOpenAICodexDeviceProfileExtraUpdate validates the effective JSONB
+// key-merge state before any reauthorization or bulk/extra update is persisted.
+func ValidateOpenAICodexDeviceProfileExtraUpdate(account *Account, accountType string, updates map[string]any) error {
+	if !hasOpenAICodexDeviceProfileUpdates(updates) {
+		return nil
+	}
+	return validateOpenAICodexDeviceProfileForWrite(account.Platform, accountType, account.Extra, mergeMap(account.Extra, updates))
+}
+
 func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, extra map[string]any) error {
+	return validateOpenAICodexDeviceProfile(platform, accountType, extra, true)
+}
+
+func validateOpenAICodexDeviceProfile(platform, accountType string, extra map[string]any, allowLegacy bool) error {
 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || extra == nil {
 		return nil
 	}
 	rawProfile, exists := extra[registeredDeviceKey]
+	rawUA, hasSavedUA := extra[manualOpenAIClientUAKey]
+	savedUA, isStringUA := rawUA.(string)
+	hasUA := hasSavedUA && !(isStringUA && strings.TrimSpace(savedUA) == "")
 	if !exists {
+		if hasUA {
+			_, err := validateLegacyOpenAICodexUserAgent(rawUA)
+			return err
+		}
 		return nil
 	}
 	profile, ok := rawProfile.(map[string]any)
@@ -70,64 +105,72 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	}
 	mode, _ := profile["mode"].(string)
 	switch mode {
-	case "":
-		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode is required.")
 	case "auto":
+		// Auto deliberately ignores stale manual fields and uses the automatic policy.
 		return nil
 	case "manual":
-		// Continue to the version-mode validation below.
 	default:
 		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode must be auto or manual.")
 	}
+
+	// Do not coerce malformed JSON values to empty legacy fields.
+	for _, key := range []string{"clientVersionMode", "client", "os", "osVersion", "architecture", "terminal", "clientVersion", "name"} {
+		if value, present := profile[key]; present {
+			if _, ok := value.(string); !ok {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile fields must be strings.")
+			}
+		}
+	}
 	versionMode, _ := profile["clientVersionMode"].(string)
+	client := registeredDeviceProfileString(profile, "client")
+	adapter, supportedClient := openAIClientIdentityAdapterFor(client)
+	if client != "" && !supportedClient {
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI client type.")
+	}
 	switch versionMode {
 	case "", "pinned":
-		// V5 allowed a legacy pinned marker without a saved UA. Such records did
-		// not define a manual outbound identity; runtime resolution fell back to
-		// the account credential/global policy. Preserve that behavior.
-		rawUA, hasSavedUA := extra[manualOpenAIClientUAKey]
-		if !hasSavedUA {
-			return nil
+		if versionMode == "" && !allowLegacy {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI Codex client-version mode is required.")
 		}
-		if savedUA, ok := rawUA.(string); ok && strings.TrimSpace(savedUA) == "" {
-			return nil
-		}
-		// When a legacy UA exists, validate it and ensure structured fields (if
-		// present) describe that same saved identity.
-		ua, err := validateLegacyOpenAICodexUserAgent(rawUA)
-		if err != nil {
-			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned OpenAI Codex profiles must include a valid saved User-Agent.")
-		}
-		client := registeredDeviceProfileString(profile, "client")
 		hasDeviceTuple := registeredDeviceProfileString(profile, "os") != "" ||
 			registeredDeviceProfileString(profile, "osVersion") != "" ||
 			registeredDeviceProfileString(profile, "architecture") != "" ||
 			registeredDeviceProfileString(profile, "terminal") != ""
-		if client != "" {
-			adapter, ok := openAIClientIdentityAdapterFor(client)
-			if !ok || adapter.validatePinnedUserAgent(profile, ua) != nil {
+		if !hasUA {
+			// V5 stored some marker-only records, with no actual manual identity.
+			// Preserve only those existing markers, not incomplete device profiles.
+			if allowLegacy && !hasDeviceTuple && registeredDeviceProfileString(profile, "clientVersion") == "" {
+				return nil
+			}
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned OpenAI Codex profiles must include a valid saved User-Agent.")
+		}
+		ua, err := validateLegacyOpenAICodexUserAgent(rawUA)
+		if err != nil {
+			return err
+		}
+		if !allowLegacy && registeredDeviceProfileString(profile, "clientVersion") == "" {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Pinned OpenAI Codex profiles require a saved client version.")
+		}
+		if !allowLegacy || hasDeviceTuple {
+			if !supportedClient || adapter.validateProfile(profile) != nil {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Pinned OpenAI Codex profiles require a supported client and device tuple.")
+			}
+		}
+		if supportedClient {
+			if err := adapter.validatePinnedUserAgent(profile, ua); err != nil {
 				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned User-Agent does not match a supported saved Codex profile.")
 			}
-		} else if hasDeviceTuple {
-			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned device fields require an explicit supported client type.")
+		} else if savedVersion := registeredDeviceProfileString(profile, "clientVersion"); savedVersion != "" &&
+			NormalizeCodexClientVersion(savedVersion) != NormalizeCodexClientVersion(openai.CodexUserAgentVersion(ua)) {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned User-Agent version does not match the saved version.")
 		}
 		return nil
 	case "latest":
-		// Resolve the client-specific schema through the registered adapter.
+		if !supportedClient || adapter.validateProfile(profile) != nil {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI Codex device profile. Select a supported client, operating system, architecture, and terminal combination.")
+		}
 	default:
 		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI Codex client-version mode.")
-	}
-
-	client := registeredDeviceProfileString(profile, "client")
-	adapter, ok := openAIClientIdentityAdapterFor(client)
-	if !ok {
-		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI client type.")
-	}
-	if err := adapter.validateProfile(profile); err != nil {
-		return apperrors.BadRequest(
-			"INVALID_OPENAI_DEVICE_PROFILE",
-			"Unsupported OpenAI Codex device profile. Select a supported client, operating system, architecture, and terminal combination.",
-		)
 	}
 	return nil
 }
@@ -251,7 +294,7 @@ func (a *Account) configuredOpenAICodexIdentityUA() (string, bool, error) {
 		if registeredDeviceProfileString(profile, "mode") == "auto" {
 			return "", true, nil
 		}
-		versionMode := registeredDeviceProfileString(profile, "clientVersionMode")
+		versionMode, _ := profile["clientVersionMode"].(string)
 		if versionMode == "" || versionMode == "pinned" {
 			rawUA, hasSavedUA := a.Extra[manualOpenAIClientUAKey]
 			if !hasSavedUA {

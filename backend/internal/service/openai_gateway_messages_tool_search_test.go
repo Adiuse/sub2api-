@@ -232,3 +232,17 @@ func TestForwardAsAnthropic_GrokOAuthKeepsFunctionToolSearch(t *testing.T) {
 	require.NotContains(t, string(upstream.lastBody), "tool_search_call")
 	require.NotContains(t, string(upstream.lastBody), "tool_search_output")
 }
+
+func TestForwardAsAnthropicPreservesStoredCodexIdentityAtSend(t *testing.T) {
+	setStoredCodexProfileTestVersion(t)
+	previous := codexIdentityEnforcement.Load()
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(previous) })
+	for _, enabled := range []bool{true, false} {
+		SetCodexIdentityEnforcementEnabled(enabled)
+		account := storedCodexManualProfileTestAccount()
+		account.Concurrency = 1
+		upstream, _ := forwardMessagesToolSearch(t, account, messagesToolSearchBody, toolSearchCallSSE, "gpt-6-astra")
+		require.NotNil(t, upstream.lastReq)
+		requireStoredCodexProfileOutboundIdentity(t, upstream.lastReq.Header)
+	}
+}

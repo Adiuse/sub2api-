@@ -704,3 +704,38 @@ func TestAccountTestService_OpenAIChatCompletionsPathRejectsNonJSONStream(t *tes
 	require.Contains(t, recorder.Body.String(), "/v1/chat/completions")
 	require.NotContains(t, recorder.Body.String(), `"success":true`)
 }
+
+func TestAccountTestService_CodexProbesRejectInvalidStoredIdentityBeforeUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, mode string
+	}{
+		{"responses", "gpt-5.4", ""},
+		{"compact", "gpt-5.4", AccountTestModeCompact},
+		{"image", "gpt-image-1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder := newTestContext()
+			upstream := &httpUpstreamRecorder{}
+			svc := &AccountTestService{httpUpstream: upstream}
+			account := storedCodexManualProfileTestAccount()
+			account.Extra[registeredDeviceKey].(map[string]any)["architecture"] = "x86_64"
+			err := svc.testOpenAIAccountConnection(c, account, tc.model, "", tc.mode)
+			require.ErrorContains(t, err, "stored OpenAI Codex profile is invalid")
+			require.Nil(t, upstream.lastReq)
+			require.Contains(t, recorder.Body.String(), "stored OpenAI Codex profile is invalid")
+		})
+	}
+}
+
+func TestAccountTestService_CodexProbeUsesStoredIdentity(t *testing.T) {
+	setStoredCodexProfileTestVersion(t)
+	c, _ := newTestContext()
+	resp := newJSONResponse(http.StatusOK, "data: {\"type\":\"response.completed\"}\n\n")
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	svc := &AccountTestService{cfg: cfg, httpUpstream: upstream}
+	require.NoError(t, svc.testOpenAIAccountConnection(c, storedCodexManualProfileTestAccount(), "gpt-5.4", "", ""))
+	require.Len(t, upstream.requests, 1)
+	requireStoredCodexProfileOutboundIdentity(t, upstream.requests[0].Header)
+}

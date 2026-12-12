@@ -51,12 +51,6 @@ func (a codexCLIIdentityAdapter) validatePinnedUserAgent(profile map[string]any,
 	architecture := registeredDeviceProfileString(profile, "architecture")
 	terminal := registeredDeviceProfileString(profile, "terminal")
 	hasDeviceTuple := osName != "" || osVersion != "" || architecture != "" || terminal != ""
-	if !hasDeviceTuple {
-		return nil
-	}
-	if err := a.validateProfile(profile); err != nil {
-		return err
-	}
 	version := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(userAgent))
 	if version == "" {
 		return errors.New("legacy User-Agent has an invalid client version")
@@ -64,6 +58,12 @@ func (a codexCLIIdentityAdapter) validatePinnedUserAgent(profile map[string]any,
 	if savedVersion := registeredDeviceProfileString(profile, "clientVersion"); savedVersion != "" &&
 		NormalizeCodexClientVersion(savedVersion) != version {
 		return errors.New("legacy User-Agent version does not match the saved pinned version")
+	}
+	if !hasDeviceTuple {
+		return nil
+	}
+	if err := a.validateProfile(profile); err != nil {
+		return err
 	}
 	expected := a.clientType() + "/" + version + " (" + osName + " " + osVersion + "; " + architecture + ")"
 	if terminal != "" {

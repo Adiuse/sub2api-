@@ -1663,6 +1663,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 // therefore takes precedence over ForceCodexCLI; auto mode deliberately delegates
 // to the credential/global identity policy.
 func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) (string, error) {
+	return accountCodexIdentityOverrideUA(account, s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+}
+
+func accountCodexIdentityOverrideUA(account *Account, forceCodexCLI bool) (string, error) {
 	if account == nil {
 		return "", nil
 	}
@@ -1670,7 +1674,6 @@ func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) (string
 	if err != nil {
 		return "", err
 	}
-	forceCodexCLI := s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI
 	if profileConfigured {
 		if profileUA != "" {
 			return profileUA, nil

@@ -363,3 +363,28 @@ func TestEnforceCodexIdentityHeaders_EnforcementDisabledPairsVersionWithSelected
 	require.Equal(t, "codex-tui", h.Get("originator"))
 	require.Equal(t, "0.145.2", h.Get("version"), "version must be derived from the selected User-Agent")
 }
+
+func TestEnforcementDisabledUpgradesPinnedVersionWithoutReplacingDevice(t *testing.T) {
+	setStoredCodexProfileTestVersion(t)
+	previous := codexIdentityEnforcement.Load()
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(previous) })
+	SetCodexIdentityEnforcementEnabled(false)
+
+	account := &Account{
+		Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode": "manual", "clientVersionMode": "pinned", "client": "codex_cli_rs",
+				"clientVersion": "0.100.0", "os": "Linux", "osVersion": "6.8",
+				"architecture": "x86_64", "terminal": "",
+			},
+			manualOpenAIClientUAKey: "codex_cli_rs/0.100.0 (Linux 6.8; x86_64)",
+		},
+	}
+	headers := make(http.Header)
+	ensureCodexIdentityHeaders(headers)
+	require.NoError(t, applyAccountCodexIdentityHeaders(headers, account, true))
+	require.Equal(t, "codex_cli_rs/0.200.1 (Linux 6.8; x86_64)", headers.Get("User-Agent"))
+	require.Equal(t, "codex_cli_rs", headers.Get("Originator"))
+	require.Equal(t, "0.200.1", headers.Get("Version"))
+}

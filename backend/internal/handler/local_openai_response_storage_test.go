@@ -5,6 +5,7 @@ package handler
 import (
 	"bytes"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -178,4 +179,106 @@ func TestLocalStoredResponseStreamHTTPErrorAndStoreFalsePreserved(t *testing.T) 
 		require.Equal(t, localResponseTerminalFrame, w.Body.String())
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// Both store modes must append the conversation atomically. A conflict must
+// roll back an otherwise storable response and suppress the terminal event.
+func TestLocalStreamingConversationAtomicAppend(t *testing.T) {
+	const convID = "conv_local_stream"
+	const prior = `{"id":"conv_local_stream","object":"conversation","created_at":1,"metadata":{},"items":[{"id":"msg_local_old","type":"message","role":"user","content":"history"}]}`
+	const result = `{"id":"resp_stream_conv","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}`
+	terminal := "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":" + result + "}\n\n"
+	for _, tc := range []struct {
+		name            string
+		store, conflict bool
+	}{
+		{"default storage", true, false},
+		{"store false", false, false},
+		{"concurrent change rolls back response", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, h, mock := localStorageTestRouter(t)
+			created := time.Now().UTC()
+			rows := func(meta string) *sqlmock.Rows {
+				return sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow(convID, "conversation", []byte(meta), []byte{}, created, nil)
+			}
+			query := "SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects"
+			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID).WillReturnRows(rows(prior))
+			mock.ExpectBegin()
+			mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+			mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
+			if tc.store {
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_stream_conv", int64(10), "response").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_stream_conv", int64(7), int64(10), "response", result, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
+			}
+			latest := prior
+			if tc.conflict {
+				latest = strings.Replace(prior, "history", "changed", 1)
+			}
+			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID).WillReturnRows(rows(latest))
+			if tc.conflict {
+				mock.ExpectRollback()
+			} else {
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), convID, int64(10), "conversation").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(convID, int64(7), int64(10), "conversation", localConversationAppendMatcher{}, []byte{}, created, nil).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectCommit()
+			}
+			w := httptest.NewRecorder()
+			r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+				body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				require.NoError(t, err)
+				require.NotContains(t, string(body), `"conversation"`)
+				require.Contains(t, string(body), `"content":"history"`)
+				require.Contains(t, string(body), `"content":"new turn"`)
+				c.Header("Content-Type", "text/event-stream")
+				_, err = c.Writer.WriteString(localResponseDeltaFrame + terminal + localResponseDoneFrame)
+				require.NoError(t, err)
+				require.Equal(t, localResponseDeltaFrame, w.Body.String())
+			}))
+			body := `{"model":"gpt-test","conversation":"conv_local_stream","input":"new turn","stream":true}`
+			if !tc.store {
+				body = strings.Replace(body, `"stream":true`, `"stream":true,"store":false`, 1)
+			}
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			if tc.conflict {
+				require.Contains(t, w.Body.String(), `"code":"conversation_conflict"`)
+				require.NotContains(t, w.Body.String(), "response.completed")
+				require.NotContains(t, w.Body.String(), "[DONE]")
+			} else {
+				require.Equal(t, localResponseDeltaFrame+terminal+localResponseDoneFrame, w.Body.String())
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+type localConversationAppendMatcher struct{}
+
+func (localConversationAppendMatcher) Match(v driver.Value) bool {
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	var rec conversationRecord
+	if json.Unmarshal([]byte(s), &rec) != nil || len(rec.Items) != 3 {
+		return false
+	}
+	var items []struct {
+		ID, Role string
+		Content  json.RawMessage
+	}
+	for _, raw := range rec.Items {
+		var item struct {
+			ID, Role string
+			Content  json.RawMessage
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return false
+		}
+		items = append(items, item)
+	}
+	return items[0].ID == "msg_local_old" && items[0].Role == "user" && string(items[0].Content) == `"history"` &&
+		strings.HasPrefix(items[1].ID, "msg_local_") && items[1].Role == "user" && string(items[1].Content) == `"new turn"` &&
+		strings.HasPrefix(items[2].ID, "msg_local_") && items[2].Role == "assistant" && strings.Contains(string(items[2].Content), "answer") &&
+		items[0].ID != items[1].ID && items[1].ID != items[2].ID
 }

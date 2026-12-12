@@ -401,10 +401,82 @@ func replaceLocalBody(c *gin.Context, body []byte) {
 	c.Request.Header.Del("Content-Length")
 }
 
-// streamStoredResponse persists a streamed non-conversation response before
-// forwarding its terminal event. If persistence fails, the client receives an
-// SSE error event instead of a false response.completed event.
-func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.HandlerFunc, owner localopenai.Owner) {
+// responseConversation is a snapshot taken before dispatch. The same snapshot
+// check and atomic append are used for unary and streamed generation.
+type responseConversation struct {
+	id       string
+	previous localopenai.Object
+	added    []json.RawMessage
+}
+
+type localResponseResult struct {
+	ID     string            `json:"id"`
+	Object string            `json:"object"`
+	Status string            `json:"status"`
+	Output []json.RawMessage `json:"output"`
+}
+
+func (h *LocalOpenAIHandler) persistLocalResponse(c *gin.Context, owner localopenai.Owner, store bool, conv *responseConversation, response []byte, result localResponseResult) error {
+	return h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
+		if store {
+			created := time.Now().UTC()
+			expires := created.Add(30 * 24 * time.Hour)
+			if err := tx.Put(localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}); err != nil {
+				return err
+			}
+		}
+		if conv == nil {
+			return nil
+		}
+		latest, err := tx.Get("conversation", conv.id)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(latest.Metadata, conv.previous.Metadata) {
+			return errConversationChanged
+		}
+		if result.Status != "completed" {
+			return nil
+		}
+		var rec conversationRecord
+		if err = json.Unmarshal(latest.Metadata, &rec); err != nil {
+			return err
+		}
+		visible := make([]json.RawMessage, 0, len(result.Output))
+		for _, item := range result.Output {
+			var typ struct {
+				Type string `json:"type"`
+			}
+			if err = json.Unmarshal(item, &typ); err != nil {
+				return err
+			}
+			if typ.Type == "reasoning" {
+				continue
+			}
+			visible = append(visible, item)
+		}
+		if len(visible) == 0 {
+			return localopenai.ErrInvalid
+		}
+		items, err := prepareLocalItems(append(append([]json.RawMessage(nil), conv.added...), visible...))
+		if err != nil {
+			return err
+		}
+		if len(rec.Items)+len(items) > 1000 {
+			return localopenai.ErrLimit
+		}
+		rec.Items = append(rec.Items, items...)
+		if err = localMetadata(&latest, rec); err != nil {
+			return err
+		}
+		return tx.Put(latest)
+	})
+}
+
+// streamStoredResponse persists a streamed response and/or its conversation
+// before forwarding the terminal event. A failed transaction is reported as an
+// SSE error, never a false response.completed event.
+func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.HandlerFunc, owner localopenai.Owner, store bool, conv *responseConversation) {
 	original := c.Writer
 	capture := &responseStreamCaptureWriter{ResponseWriter: original}
 	c.Writer = capture
@@ -445,27 +517,19 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event did not contain a storable response")
 		return
 	}
-	var result struct {
-		ID     string `json:"id"`
-		Object string `json:"object"`
-		Status string `json:"status"`
-	}
+	var result localResponseResult
 	if json.Unmarshal(capture.response, &result) != nil || result.ID == "" || result.Object != "response" ||
 		(result.Status != "completed" && result.Status != "incomplete" && result.Status != "failed") ||
 		capture.terminalType != "response."+result.Status {
 		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event contained an invalid response object")
 		return
 	}
-	created := time.Now().UTC()
-	expires := created.Add(30 * 24 * time.Hour)
-	err := h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
-		return tx.Put(localopenai.Object{
-			ID: result.ID, Kind: "response", Metadata: capture.response,
-			Created: created, Expires: &expires,
-		})
-	})
-	if err != nil {
-		_ = capture.writePersistenceError("local_persistence_failed", "The response could not be stored")
+	if err := h.persistLocalResponse(c, owner, store, conv, capture.response, result); err != nil {
+		if errors.Is(err, errConversationChanged) {
+			_ = capture.writePersistenceError("conversation_conflict", "Conversation changed concurrently; response was not appended")
+		} else {
+			_ = capture.writePersistenceError("local_persistence_failed", "The response or conversation could not be stored")
+		}
 		return
 	}
 	_ = capture.writeTerminalAndTrailing()
@@ -520,10 +584,6 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			next(c)
 			return
 		}
-		if stream && localConv {
-			localError(c, localopenai.ErrInvalid)
-			return
-		}
 		// Only conversation replay persists input metadata. Ordinary generation
 		// is bounded by the existing gateway request-body limit, not the output
 		// storage cap, even when store defaults to true.
@@ -535,13 +595,10 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 		if !ok {
 			return
 		}
-		if stream {
-			h.streamStoredResponse(c, next, owner)
-			return
-		}
-		var previous localopenai.Object
-		var added []json.RawMessage
+		var conv *responseConversation
 		if localConv {
+			var previous localopenai.Object
+			var added []json.RawMessage
 			if len(req["previous_response_id"]) > 0 && string(req["previous_response_id"]) != "null" {
 				localError(c, localopenai.ErrInvalid)
 				return
@@ -579,6 +636,11 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 				return
 			}
 			replaceLocalBody(c, body)
+			conv = &responseConversation{id: convID, previous: previous, added: added}
+		}
+		if stream {
+			h.streamStoredResponse(c, next, owner, store, conv)
+			return
 		}
 		original := c.Writer
 		w := &bufferUnaryResponse{ResponseWriter: original, status: http.StatusOK}
@@ -594,72 +656,13 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			return
 		}
 		if status >= 200 && status < 300 {
-			var result struct {
-				ID     string            `json:"id"`
-				Object string            `json:"object"`
-				Status string            `json:"status"`
-				Output []json.RawMessage `json:"output"`
-			}
+			var result localResponseResult
 			if json.Unmarshal(response, &result) != nil || result.ID == "" || result.Object != "response" {
 				c.Writer.Header().Del("Content-Length")
 				localError(c, localopenai.ErrInvalid)
 				return
 			}
-			err = h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
-				if store {
-					created := time.Now().UTC()
-					expires := created.Add(30 * 24 * time.Hour)
-					o := localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}
-					if err := tx.Put(o); err != nil {
-						return err
-					}
-				}
-				if !localConv {
-					return nil
-				}
-				latest, err := tx.Get("conversation", convID)
-				if err != nil {
-					return err
-				}
-				if !bytes.Equal(latest.Metadata, previous.Metadata) {
-					return errConversationChanged
-				}
-				if result.Status != "completed" {
-					return nil
-				}
-				var rec conversationRecord
-				if err = json.Unmarshal(latest.Metadata, &rec); err != nil {
-					return err
-				}
-				visible := make([]json.RawMessage, 0, len(result.Output))
-				for _, item := range result.Output {
-					var typ struct {
-						Type string `json:"type"`
-					}
-					if err = json.Unmarshal(item, &typ); err != nil {
-						return err
-					}
-					if typ.Type == "reasoning" {
-						continue
-					}
-					visible = append(visible, item)
-				}
-				if len(visible) == 0 {
-					return localopenai.ErrInvalid
-				}
-				items, err := prepareLocalItems(append(added, visible...))
-				if err != nil {
-					return err
-				}
-				if len(rec.Items)+len(items) > 1000 {
-					return localopenai.ErrLimit
-				}
-				rec.Items = append(rec.Items, items...)
-				if err = localMetadata(&latest, rec); err != nil {
-					return err
-				}
-				return tx.Put(latest)
-			})
+			err = h.persistLocalResponse(c, owner, store, conv, response, result)
 			if err != nil {
 				c.Writer.Header().Del("Content-Length")
 				if errors.Is(err, errConversationChanged) {

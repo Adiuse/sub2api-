@@ -239,15 +239,15 @@ func TestExtractContentModerationInputOpenAIInlineFileImagesAndInvalidFiles(t *t
 		wantImages []string
 	}{
 		{
-			name:     "chat image file",
-			protocol: ContentModerationProtocolOpenAIChat,
-			body:     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:image/png;base64,aGVsbG8="}}]}]}`,
+			name:       "chat image file",
+			protocol:   ContentModerationProtocolOpenAIChat,
+			body:       `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:image/png;base64,aGVsbG8="}}]}]}`,
 			wantImages: []string{"data:image/png;base64,aGVsbG8="},
 		},
 		{
-			name:     "responses image file",
-			protocol: ContentModerationProtocolOpenAIResponses,
-			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/jpeg;base64,aGVsbG8="}]}]}`,
+			name:       "responses image file",
+			protocol:   ContentModerationProtocolOpenAIResponses,
+			body:       `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/jpeg;base64,aGVsbG8="}]}]}`,
 			wantImages: []string{"data:image/jpeg;base64,aGVsbG8="},
 		},
 		{
@@ -280,7 +280,11 @@ func TestExtractContentModerationInputOpenAIInlineFileImagesAndInvalidFiles(t *t
 		t.Run(tc.name, func(t *testing.T) {
 			input := ExtractContentModerationInput(tc.protocol, []byte(tc.body))
 			require.Equal(t, tc.wantText, input.Text)
-			require.Equal(t, tc.wantImages, input.Images)
+			if len(tc.wantImages) == 0 {
+				require.Empty(t, input.Images)
+			} else {
+				require.Equal(t, tc.wantImages, input.Images)
+			}
 		})
 	}
 }

@@ -60,8 +60,8 @@ so there is no separate Redis cache of sensitive objects. Explicit caps:
 25 MiB per file/upload, 2 MiB metadata, 128 MiB and 1000 objects per key,
 100 parts per upload, 1000 items per conversation. The Files list contract accepts up to 10,000 entries per page; the independent owner quota remains 1,000 objects. Batch-purpose files expire in 30 days unless Files Create or Upload specifies a different valid file expiry. Expired upload/file/response objects are inaccessible immediately and reclaimed
 both lazily on the next successful owner mutation and by a scheduled cleanup
-worker. The worker also purges objects belonging to soft-deleted API keys;
-hard deletion of a key/group continues to cascade. Cleanup runs in bounded
+worker. The worker also purges objects belonging to soft-deleted API keys,
+including objects created before a group reassignment; hard deletion of a key/group continues to cascade. Cleanup runs in bounded
 batches and uses row-level SKIP LOCKED coordination across replicas.
 
 Conversation and response data is stored in the deployment's PostgreSQL
@@ -78,9 +78,14 @@ upstream model or a native variation contract. A full image decode and decoded-m
   item role and call-ID preservation, supported structured replay, include projection, pagination, upload checksum and expiry; unsupported content rejection, unauthenticated
   access, variation rewrite/route aliases and real image decoding; Requirements
   Broker allowlist, redirect/error/size handling and credential non-disclosure;
-  OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403.
+  OAuth 401 refresh, concurrent token-rotation reuse and no-refresh-on-403. Default response storage and retention,
+  incomplete/contradictory terminal SSE sequences, rollback before terminal
+  forwarding, store:false and normal HTTP errors, gateway-sized request bodies,
+  and cleanup worker start/stop/bounded batches are covered by regression tests.
 - PostgreSQL integration: isolation between keys in the same group, scoped
-  pagination, Files purpose filtering and both cursor directions, cross-key delete denial, rollback, expired uploads and deletion.
+  pagination, Files purpose filtering and both cursor directions, cross-key delete denial, rollback, expired uploads and deletion. Scheduled retention
+  tests cover expired objects, soft-deleted keys after group reassignment, and
+  preservation of active objects.
 - No live ChatGPT Web credentials, authorized Web protocol, or live model list
   are available. No live-provider acceptance is claimed.
 - The exact Go 1.27.5 toolchain was obtained from the release used by CI.
@@ -112,8 +117,11 @@ Release blockers and limitations must not be represented as implemented:
   local retention period. For streaming requests, nonterminal events are
   forwarded immediately but the terminal response event is withheld until the
   storage transaction commits. If storage fails, the terminal success event is
-  replaced with a standard SSE error event. Upstream error events and streams
-  without a terminal response object are never stored. Conversation streaming
+  replaced with a standard SSE error event. Upstream error events (including
+  late errors), incomplete/duplicate terminal frames, terminal type/status
+  mismatches, and streams without a terminal response object are never stored.
+  The metadata cap limits stored output and conversation replay, not ordinary
+  request bodies (the existing gateway body limit still applies). Conversation streaming
   remains unsupported.
 - Conversation replay supports messages, function calls, and string function
   outputs only. The supported `include` selectors are

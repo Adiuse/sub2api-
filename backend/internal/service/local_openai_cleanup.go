@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	localOpenAICleanupInterval = 15 * time.Minute
+	localOpenAICleanupInterval  = 15 * time.Minute
 	localOpenAICleanupBatchSize = 500
-	localOpenAICleanupTimeout = 2 * time.Minute
+	localOpenAICleanupTimeout   = 2 * time.Minute
 )
 
 const localOpenAICleanupSQL = `
@@ -23,7 +23,6 @@ WITH doomed AS (
 		SELECT 1
 		FROM api_keys AS k
 		WHERE k.id = o.api_key_id
-		  AND k.group_id = o.group_id
 		  AND k.deleted_at IS NOT NULL
 	   )
 	ORDER BY o.created_at ASC, o.id ASC
@@ -84,9 +83,10 @@ func (s *LocalOpenAICleanupService) Start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	s.done = make(chan struct{})
+	done := make(chan struct{})
+	s.done = done
 	go func() {
-		defer close(s.done)
+		defer close(done)
 		run := func() {
 			runCtx, runCancel := context.WithTimeout(ctx, localOpenAICleanupTimeout)
 			defer runCancel()
@@ -118,13 +118,10 @@ func (s *LocalOpenAICleanupService) Stop() {
 		return
 	}
 	s.mu.Lock()
-	cancel, done := s.cancel, s.done
-	s.cancel, s.done = nil, nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		<-s.done
+		s.cancel, s.done = nil, nil
 	}
 }

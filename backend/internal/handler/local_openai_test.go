@@ -280,7 +280,7 @@ func TestLocalResponsesAndAttachmentSuccessPath(t *testing.T) {
 	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
 	mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_test", int64(10), "response").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
-	mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_test", int64(7), int64(10), "response", `{"id":"resp_test","object":"response","status":"completed","output":[]}`, []byte{}, sqlmock.AnyArg(), nil).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_test", int64(7), int64(10), "response", `{"id":"resp_test","object":"response","status":"completed","output":[]}`, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"gpt-image-1","store":true,"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_example"}]}]}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -520,7 +520,7 @@ func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExp
 	mock.ExpectCommit()
 
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(
-			`{"model":"gpt-5.6","conversation":"conv_local_image","input":"describe this image"}`))
+		`{"model":"gpt-5.6","store":false,"conversation":"conv_local_image","input":"describe this image"}`))
 	request.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, request)
@@ -528,4 +528,77 @@ func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExp
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.JSONEq(t, string(response), w.Body.String())
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type localFileExpiryArgument struct{ seconds int64 }
+
+func (m localFileExpiryArgument) Match(value driver.Value) bool {
+	expiry, ok := value.(time.Time)
+	if !ok {
+		return false
+	}
+	delta := time.Until(expiry) - time.Duration(m.seconds)*time.Second
+	return delta > -time.Minute && delta < time.Minute
+}
+
+func TestLocalFilesCreateExpiryContract(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fields  [][2]string
+		seconds int64
+		status  int
+	}{
+		{"custom", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "created_at"}, {"expires_after[seconds]", "3600"}}, 3600, 200},
+		{"batch default", [][2]string{{"purpose", "batch"}}, 2592000, 200},
+		{"ordinary without expiry", [][2]string{{"purpose", "user_data"}}, 0, 200},
+		{"missing seconds", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "created_at"}}, 0, 400},
+		{"duplicate seconds", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "created_at"}, {"expires_after[seconds]", "3600"}, {"expires_after[seconds]", "7200"}}, 0, 400},
+		{"invalid anchor", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "now"}, {"expires_after[seconds]", "3600"}}, 0, 400},
+		{"too short", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "created_at"}, {"expires_after[seconds]", "3599"}}, 0, 400},
+		{"too long", [][2]string{{"purpose", "user_data"}, {"expires_after[anchor]", "created_at"}, {"expires_after[seconds]", "2592001"}}, 0, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, h, mock := localStorageTestRouter(t)
+			r.POST("/v1/files", h.createFile)
+			if tc.status == 200 {
+				mock.ExpectBegin()
+				mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+				mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), sqlmock.AnyArg(), int64(10), "file").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+				var expiry driver.Value
+				if tc.seconds > 0 {
+					expiry = localFileExpiryArgument{tc.seconds}
+				}
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(sqlmock.AnyArg(), int64(7), int64(10), "file", sqlmock.AnyArg(), []byte("hello"), sqlmock.AnyArg(), expiry).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectCommit()
+			}
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			part, err := form.CreateFormFile("file", "input.txt")
+			require.NoError(t, err)
+			_, err = part.Write([]byte("hello"))
+			require.NoError(t, err)
+			for _, f := range tc.fields {
+				require.NoError(t, form.WriteField(f[0], f[1]))
+			}
+			require.NoError(t, form.Close())
+			req := httptest.NewRequest(http.MethodPost, "/v1/files", &body)
+			req.Header.Set("Content-Type", form.FormDataContentType())
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == 200 {
+				var result localFile
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+				require.Equal(t, tc.fields[0][1], result.Purpose)
+				if tc.seconds == 0 {
+					require.Nil(t, result.ExpiresAt)
+				} else {
+					require.NotNil(t, result.ExpiresAt)
+					require.Equal(t, result.CreatedAt+tc.seconds, *result.ExpiresAt)
+				}
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

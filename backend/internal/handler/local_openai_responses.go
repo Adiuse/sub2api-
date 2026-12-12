@@ -65,6 +65,7 @@ type responseStreamCaptureWriter struct {
 	pending        []byte
 	trailing       []byte
 	terminalFrame  []byte
+	terminalType   string
 	response       json.RawMessage
 	terminalSeen   bool
 	upstreamFailed bool
@@ -73,6 +74,8 @@ type responseStreamCaptureWriter struct {
 }
 
 const maxResponseSSEFrameBytes = localopenai.MaxMetadataBytes + (1 << 20)
+
+var errInvalidResponseStream = errors.New("invalid Responses SSE terminal sequence")
 
 func (w *responseStreamCaptureWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
@@ -94,6 +97,12 @@ func (w *responseStreamCaptureWriter) Write(p []byte) (int, error) {
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
+	// A streaming request can still fail before opening an SSE stream.
+	// Preserve its ordinary HTTP error body and status without SSE parsing.
+	if !w.isSSE() {
+		return w.ResponseWriter.Write(p)
+	}
+	w.Header().Del("Content-Length")
 	written := len(p)
 	for len(p) > 0 {
 		chunkSize := len(p)
@@ -131,13 +140,36 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 			SequenceNumber int64           `json:"sequence_number"`
 			Response       json.RawMessage `json:"response"`
 		}
-		if len(data) > 0 {
-			_ = json.Unmarshal(data, &envelope)
+		var decodeErr error
+		doneMarker := bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]"))
+		// Clients may stop reading at [DONE]. Do not forward that marker
+		// unless an actual terminal response event is already withheld.
+		if doneMarker && !w.terminalSeen {
+			return errInvalidResponseStream
+		}
+		if len(data) > 0 && !doneMarker {
+			decodeErr = json.Unmarshal(data, &envelope)
 		}
 		if eventType == "" {
 			eventType = envelope.Type
 		}
+		terminal := eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.failed"
+		if eventType == "error" || envelope.Type == "error" {
+			w.upstreamFailed = true
+			// A late error is delivered instead of the withheld success.
+			if err := w.writeFrame(frame); err != nil {
+				return err
+			}
+			w.ResponseWriter.Flush()
+			continue
+		}
+		if terminal && (decodeErr != nil || (envelope.Type != "" && envelope.Type != eventType)) {
+			return errInvalidResponseStream
+		}
 		if w.terminalSeen {
+			if terminal {
+				return errInvalidResponseStream
+			}
 			if len(w.trailing)+len(frame) > localopenai.MaxMetadataBytes {
 				return localopenai.ErrLimit
 			}
@@ -151,10 +183,9 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 		case "response.completed", "response.incomplete", "response.failed":
 			w.terminalSeen = true
 			w.terminalFrame = frame
+			w.terminalType = eventType
 			w.response = append(json.RawMessage(nil), envelope.Response...)
 			continue
-		case "error":
-			w.upstreamFailed = true
 		}
 		if err := w.writeFrame(frame); err != nil {
 			return err
@@ -195,22 +226,13 @@ func parseResponseSSEFrame(frame []byte) (string, []byte) {
 }
 
 func (w *responseStreamCaptureWriter) finishPending() error {
-	if len(w.pending) == 0 {
-		return nil
-	}
-	if w.terminalSeen {
-		if len(w.trailing)+len(w.pending) > localopenai.MaxMetadataBytes {
-			return localopenai.ErrLimit
-		}
-		w.trailing = append(w.trailing, w.pending...)
-		w.pending = nil
-		return nil
-	}
-	if err := w.writeFrame(w.pending); err != nil {
-		return err
+	// An SSE frame requires its terminating blank line. Never expose a
+	// partial terminal event before its response has been validated/stored.
+	// Appending an error to a partial frame would also corrupt the SSE grammar.
+	if len(bytes.TrimSpace(w.pending)) != 0 {
+		return errInvalidResponseStream
 	}
 	w.pending = nil
-	w.ResponseWriter.Flush()
 	return nil
 }
 
@@ -391,23 +413,23 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 		next(c)
 	}()
 
+	if !capture.isSSE() {
+		return
+	}
 	if capture.writeErr != nil {
-		if errors.Is(capture.writeErr, localopenai.ErrLimit) && capture.isSSE() {
+		if errors.Is(capture.writeErr, localopenai.ErrLimit) {
 			_ = capture.writePersistenceError("response_capture_failed", "The streamed response exceeded the local storage limit")
+		} else if errors.Is(capture.writeErr, errInvalidResponseStream) {
+			_ = capture.writePersistenceError("invalid_terminal_sequence", "The upstream stream sent an invalid terminal sequence")
 		}
 		return
 	}
 	if err := capture.finishPending(); err != nil {
-		if errors.Is(err, localopenai.ErrLimit) && capture.isSSE() {
-			_ = capture.writePersistenceError("response_capture_failed", "The streamed response could not be captured for storage")
-		}
+		_ = capture.writePersistenceError("invalid_terminal_sequence", "The upstream stream ended with an incomplete event")
 		return
 	}
 	status := capture.Status()
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
-		if capture.terminalSeen {
-			_ = capture.writeTerminalAndTrailing()
-		}
 		return
 	}
 	if capture.upstreamFailed {
@@ -429,7 +451,8 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 		Status string `json:"status"`
 	}
 	if json.Unmarshal(capture.response, &result) != nil || result.ID == "" || result.Object != "response" ||
-		(result.Status != "completed" && result.Status != "incomplete" && result.Status != "failed") {
+		(result.Status != "completed" && result.Status != "incomplete" && result.Status != "failed") ||
+		capture.terminalType != "response."+result.Status {
 		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event contained an invalid response object")
 		return
 	}
@@ -501,8 +524,11 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
-		if len(body) > localopenai.MaxMetadataBytes {
-			localError(c, localopenai.ErrInvalid)
+		// Only conversation replay persists input metadata. Ordinary generation
+		// is bounded by the existing gateway request-body limit, not the output
+		// storage cap, even when store defaults to true.
+		if localConv && len(body) > localopenai.MaxMetadataBytes {
+			localError(c, localopenai.ErrLimit)
 			return
 		}
 		owner, ok := localOwner(c)

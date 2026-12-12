@@ -97,3 +97,59 @@ func TestLocalOpenAIStoreOwnerIsolationAndAtomicity(t *testing.T) {
 	_, err = s.Get(ctx, a, "file", o.ID)
 	require.ErrorIs(t, err, localopenai.ErrNotFound)
 }
+
+// The cleanup predicate follows the immutable key ID; a key moved to another
+// group before deletion must not leave its older, non-expiring objects behind.
+func TestLocalOpenAICleanupExpiredAndSoftDeletedAcrossGroups(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	suffix, err := localopenai.ID("cleanup-")
+	require.NoError(t, err)
+	user, err := client.User.Create().SetEmail(suffix + "@example.test").SetPasswordHash("test-password-hash").
+		SetStatus(service.StatusActive).SetRole(service.RoleUser).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.User.DeleteOneID(user.ID).Exec(ctx) })
+	oldGroup, err := client.Group.Create().SetName(suffix + "-old").SetStatus(service.StatusActive).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Group.DeleteOneID(oldGroup.ID).Exec(ctx) })
+	newGroup, err := client.Group.Create().SetName(suffix + "-new").SetStatus(service.StatusActive).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Group.DeleteOneID(newGroup.ID).Exec(ctx) })
+	repo := NewAPIKeyRepository(client, integrationDB)
+	deleted := &service.APIKey{UserID: user.ID, GroupID: &oldGroup.ID, Key: "sk-" + suffix + "-deleted", Name: "deleted", Status: service.StatusActive}
+	active := &service.APIKey{UserID: user.ID, GroupID: &oldGroup.ID, Key: "sk-" + suffix + "-active", Name: "active", Status: service.StatusActive}
+	require.NoError(t, repo.Create(ctx, deleted))
+	require.NoError(t, repo.Create(ctx, active))
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM api_keys WHERE id IN ($1,$2)", deleted.ID, active.ID)
+	})
+	store := localopenai.New(integrationDB)
+	deletedOwner := localopenai.Owner{KeyID: deleted.ID, GroupID: oldGroup.ID}
+	activeOwner := localopenai.Owner{KeyID: active.ID, GroupID: oldGroup.ID}
+	now := time.Now().UTC()
+	expiry := now.Add(-time.Hour)
+	makeFile := func(id string, expires *time.Time) localopenai.Object {
+		return localopenai.Object{ID: id, Kind: "file", Metadata: json.RawMessage(`{"object":"file","purpose":"user_data"}`), Content: []byte("test"), Created: now, Expires: expires}
+	}
+	require.NoError(t, store.Mutate(ctx, deletedOwner, func(tx *localopenai.Tx) error {
+		return tx.Put(makeFile("file_old_"+suffix, nil))
+	}))
+	require.NoError(t, store.Mutate(ctx, activeOwner, func(tx *localopenai.Tx) error {
+		if err := tx.Put(makeFile("file_active_"+suffix, nil)); err != nil {
+			return err
+		}
+		return tx.Put(makeFile("file_expired_"+suffix, &expiry))
+	}))
+	_, err = integrationDB.ExecContext(ctx, "UPDATE api_keys SET group_id=$1 WHERE id=$2", newGroup.ID, deleted.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.Delete(ctx, deleted.ID))
+	_, err = service.NewLocalOpenAICleanupService(integrationDB).RunOnce(ctx)
+	require.NoError(t, err)
+	var deletedCount, expiredCount, activeCount int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM local_openai_objects WHERE api_key_id=$1", deleted.ID).Scan(&deletedCount))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM local_openai_objects WHERE api_key_id=$1 AND id=$2", active.ID, "file_expired_"+suffix).Scan(&expiredCount))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM local_openai_objects WHERE api_key_id=$1 AND id=$2", active.ID, "file_active_"+suffix).Scan(&activeCount))
+	require.Zero(t, deletedCount)
+	require.Zero(t, expiredCount)
+	require.Equal(t, 1, activeCount)
+}

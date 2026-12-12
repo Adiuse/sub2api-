@@ -8,7 +8,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
-	"net/http"
+	"net/textproto"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -81,7 +81,10 @@ func prepareVariation(body []byte, contentType string) ([]byte, string, error) {
 			default:
 				return nil, "", localopenai.ErrInvalid
 			}
-			header := part.Header.Clone()
+			header := make(textproto.MIMEHeader, len(part.Header))
+			for key, values := range part.Header {
+				header[key] = append([]string(nil), values...)
+			}
 			header.Set("Content-Type", canonicalType)
 			dest, createErr := writer.CreatePart(header)
 			if createErr != nil {

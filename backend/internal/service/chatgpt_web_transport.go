@@ -359,9 +359,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 			result.ClientDisconnect = true
 			return result, err
 		}
-		if _, err := fmt.Fprint(c.Writer, "data: [DONE]
-
-"); err != nil {
+		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
 			result.ClientDisconnect = true
 			return result, err
 		}
@@ -491,9 +489,7 @@ func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, de
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(c.Writer, "data: %s
-
-", payload); err != nil {
+	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", payload); err != nil {
 		return err
 	}
 	c.Writer.Flush()

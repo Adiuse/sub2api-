@@ -58,6 +58,200 @@ func (w *bufferUnaryResponse) Write(p []byte) (int, error) {
 func (w *bufferUnaryResponse) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
 func (w *bufferUnaryResponse) Flush()                            { w.WriteHeaderNow() }
 
+// responseStreamCaptureWriter streams nonterminal SSE frames immediately while
+// withholding the terminal response event until local storage has committed.
+type responseStreamCaptureWriter struct {
+	gin.ResponseWriter
+	pending        []byte
+	trailing       []byte
+	terminalFrame  []byte
+	response       json.RawMessage
+	terminalSeen   bool
+	upstreamFailed bool
+	sequenceNumber int64
+	writeErr       error
+}
+
+const maxResponseSSEFrameBytes = localopenai.MaxMetadataBytes + (1 << 20)
+
+func (w *responseStreamCaptureWriter) WriteHeader(code int) {
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *responseStreamCaptureWriter) WriteHeaderNow() {
+	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (w *responseStreamCaptureWriter) WriteString(value string) (int, error) {
+	return w.Write([]byte(value))
+}
+
+func (w *responseStreamCaptureWriter) Flush() {
+	w.ResponseWriter.Flush()
+}
+
+func (w *responseStreamCaptureWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	w.pending = append(w.pending, p...)
+	if err := w.processFrames(); err != nil {
+		w.writeErr = err
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *responseStreamCaptureWriter) processFrames() error {
+	for {
+		start, delimiter := responseSSEFrameBoundary(w.pending)
+		if start < 0 {
+			if len(w.pending) > maxResponseSSEFrameBytes {
+				return localopenai.ErrLimit
+			}
+			return nil
+		}
+		end := start + delimiter
+		frame := append([]byte(nil), w.pending[:end]...)
+		w.pending = append(w.pending[:0], w.pending[end:]...)
+		eventType, data := parseResponseSSEFrame(frame)
+		var envelope struct {
+			Type           string          `json:"type"`
+			SequenceNumber int64           `json:"sequence_number"`
+			Response       json.RawMessage `json:"response"`
+		}
+		if len(data) > 0 {
+			_ = json.Unmarshal(data, &envelope)
+		}
+		if eventType == "" {
+			eventType = envelope.Type
+		}
+		if envelope.SequenceNumber > w.sequenceNumber {
+			w.sequenceNumber = envelope.SequenceNumber
+		}
+
+		if w.terminalSeen {
+			if len(w.trailing)+len(frame) > localopenai.MaxMetadataBytes {
+				return localopenai.ErrLimit
+			}
+			w.trailing = append(w.trailing, frame...)
+			continue
+		}
+		switch eventType {
+		case "response.completed", "response.incomplete", "response.failed":
+			w.terminalSeen = true
+			w.terminalFrame = frame
+			w.response = append(json.RawMessage(nil), envelope.Response...)
+			continue
+		case "error":
+			w.upstreamFailed = true
+		}
+		if err := w.writeFrame(frame); err != nil {
+			return err
+		}
+		w.ResponseWriter.Flush()
+	}
+}
+
+func responseSSEFrameBoundary(data []byte) (int, int) {
+	lf := bytes.Index(data, []byte("\n\n"))
+	crlf := bytes.Index(data, []byte("\r\n\r\n"))
+	if crlf >= 0 && (lf < 0 || crlf < lf) {
+		return crlf, 4
+	}
+	if lf >= 0 {
+		return lf, 2
+	}
+	return -1, 0
+}
+
+func parseResponseSSEFrame(frame []byte) (string, []byte) {
+	var eventType string
+	var dataLines [][]byte
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		switch {
+		case bytes.HasPrefix(line, []byte("event:")):
+			eventType = strings.TrimSpace(string(line[len("event:"):]))
+		case bytes.HasPrefix(line, []byte("data:")):
+			value := line[len("data:"):]
+			if len(value) > 0 && value[0] == ' ' {
+				value = value[1:]
+			}
+			dataLines = append(dataLines, value)
+		}
+	}
+	return eventType, bytes.Join(dataLines, []byte("\n"))
+}
+
+func (w *responseStreamCaptureWriter) finishPending() error {
+	if len(w.pending) == 0 {
+		return nil
+	}
+	if w.terminalSeen {
+		if len(w.trailing)+len(w.pending) > localopenai.MaxMetadataBytes {
+			return localopenai.ErrLimit
+		}
+		w.trailing = append(w.trailing, w.pending...)
+		w.pending = nil
+		return nil
+	}
+	if err := w.writeFrame(w.pending); err != nil {
+		return err
+	}
+	w.pending = nil
+	w.ResponseWriter.Flush()
+	return nil
+}
+
+func (w *responseStreamCaptureWriter) writeFrame(frame []byte) error {
+	n, err := w.ResponseWriter.Write(frame)
+	if err != nil {
+		return err
+	}
+	if n != len(frame) {
+		return errors.New("short write while forwarding Responses SSE")
+	}
+	return nil
+}
+
+func (w *responseStreamCaptureWriter) writeTerminalAndTrailing() error {
+	if len(w.terminalFrame) > 0 {
+		if err := w.writeFrame(w.terminalFrame); err != nil {
+			return err
+		}
+	}
+	if len(w.trailing) > 0 {
+		if err := w.writeFrame(w.trailing); err != nil {
+			return err
+		}
+	}
+	w.ResponseWriter.Flush()
+	return nil
+}
+
+func (w *responseStreamCaptureWriter) writePersistenceError(code, message string) error {
+	payload, err := json.Marshal(struct {
+		Type           string  `json:"type"`
+		Code           string  `json:"code"`
+		Message        string  `json:"message"`
+		Param          *string `json:"param"`
+		SequenceNumber int64   `json:"sequence_number"`
+	}{
+		Type: "error", Code: code, Message: message, SequenceNumber: w.sequenceNumber + 1,
+	})
+	if err != nil {
+		return err
+	}
+	frame := append([]byte("event: error\ndata: "), payload...)
+	frame = append(frame, '\n', '\n')
+	if err := w.writeFrame(frame); err != nil {
+		return err
+	}
+	w.ResponseWriter.Flush()
+	return nil
+}
+
 var errConversationChanged = errors.New("conversation was changed concurrently")
 
 func localInput(raw json.RawMessage) ([]json.RawMessage, error) {
@@ -171,6 +365,68 @@ func replaceLocalBody(c *gin.Context, body []byte) {
 	c.Request.Header.Del("Content-Length")
 }
 
+// streamStoredResponse persists a streamed non-conversation response before
+// forwarding its terminal event. If persistence fails, the client receives an
+// SSE error event instead of a false response.completed event.
+func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.HandlerFunc, owner localopenai.Owner) {
+	original := c.Writer
+	capture := &responseStreamCaptureWriter{ResponseWriter: original}
+	c.Writer = capture
+	func() {
+		defer func() { c.Writer = original }()
+		next(c)
+	}()
+
+	if capture.writeErr != nil {
+		return
+	}
+	if err := capture.finishPending(); err != nil {
+		_ = capture.writePersistenceError("response_capture_failed", "The streamed response could not be captured for storage")
+		return
+	}
+	status := capture.Status()
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		if capture.terminalSeen {
+			_ = capture.writeTerminalAndTrailing()
+		}
+		return
+	}
+	if capture.upstreamFailed {
+		return
+	}
+	if !capture.terminalSeen {
+		_ = capture.writePersistenceError("missing_terminal_event", "The upstream stream ended without a terminal response event")
+		return
+	}
+	if len(capture.response) == 0 || len(capture.response) > localopenai.MaxMetadataBytes {
+		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event did not contain a storable response")
+		return
+	}
+	var result struct {
+		ID     string `json:"id"`
+		Object string `json:"object"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(capture.response, &result) != nil || result.ID == "" || result.Object != "response" ||
+		(result.Status != "completed" && result.Status != "incomplete" && result.Status != "failed") {
+		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event contained an invalid response object")
+		return
+	}
+	created := time.Now().UTC()
+	expires := created.Add(30 * 24 * time.Hour)
+	err := h.store.Mutate(c.Request.Context(), owner, func(tx *localopenai.Tx) error {
+		return tx.Put(localopenai.Object{
+			ID: result.ID, Kind: "response", Metadata: capture.response,
+			Created: created, Expires: &expires,
+		})
+	})
+	if err != nil {
+		_ = capture.writePersistenceError("local_persistence_failed", "The response could not be stored")
+		return
+	}
+	_ = capture.writeTerminalAndTrailing()
+}
+
 // WrapResponses handles explicit unary local storage and supported conversation items.
 // The supplied dispatcher is the existing V6 gateway, including its billing,
 // moderation, account selection and usage-recording paths.
@@ -216,16 +472,24 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			convID = ref.ID
 		}
 		localConv := strings.HasPrefix(convID, "conv_local_")
-		if !localConv && (!store || stream) {
+		if !localConv && !store {
 			next(c)
 			return
 		}
-		if stream || len(body) > localopenai.MaxMetadataBytes {
+		if stream && localConv {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
+		if len(body) > localopenai.MaxMetadataBytes {
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
 		owner, ok := localOwner(c)
 		if !ok {
+			return
+		}
+		if stream {
+			h.streamStoredResponse(c, next, owner)
 			return
 		}
 		var previous localopenai.Object

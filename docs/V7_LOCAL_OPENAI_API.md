@@ -16,7 +16,7 @@ for actual generation.
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true. Text-only; no tools, multimodal input, or live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary Responses replay for text messages, user image/file input, function calls and string function outputs, with optimistic conflict detection; two message include selectors supported; other item types and streaming conversation generation remain unsupported |
-| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary responses are stored for 30 days unless store:false; original response IDs are scoped locally; GET/DELETE /v1/responses/:id; streaming storage remains unsupported |
+| Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed non-conversation responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; conversation streaming remains unsupported |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
 | Very long text via attachments | handler/local_openai_attachments.go | Explicit local file_id becomes an inline file_data reference for ordinary OpenAI Responses and Chat Completions (including root aliases); conversation replay resolves historical IDs after reconstruction, including user image file IDs as inline image_url; no automatic prompt-to-file conversion, no claim that an upstream accepts any particular file or exceeds native context |
@@ -108,9 +108,13 @@ Release blockers and limitations must not be represented as implemented:
   controls. Its usage counters are estimates. A live authorized OAuth account
   and the actual upstream protocol/model catalog must be tested separately.
 - Local response persistence follows the Responses API default store=true
-  behavior for unary responses, with a 30-day local retention period. Streaming
-  terminal-event persistence remains unsupported and requires a separate
-  terminal-event/error-delivery contract.
+  behavior for unary and non-conversation streaming responses, with a 30-day
+  local retention period. For streaming requests, nonterminal events are
+  forwarded immediately but the terminal response event is withheld until the
+  storage transaction commits. If storage fails, the terminal success event is
+  replaced with a standard SSE error event. Upstream error events and streams
+  without a terminal response object are never stored. Conversation streaming
+  remains unsupported.
 - Conversation replay supports messages, function calls, and string function
   outputs only. The supported `include` selectors are
   `message.input_image.image_url` and `message.output_text.logprobs`;

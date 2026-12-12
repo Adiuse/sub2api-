@@ -505,6 +505,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	if err := validateOpenAICodexDeviceProfileForWrite(input.Platform, input.Type, nil, accountExtra); err != nil {
+		return nil, err
+	}
 	accountExtra, err = normalizeGrokMediaEligibilityExtra(input.Platform, accountExtra)
 	if err != nil {
 		return nil, err
@@ -621,6 +624,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	prevOutboundSet := append([]string(nil), ollamaCloudOutboundModelNames(account)...)
 	prevSchedulable := ollamaCloudSchedulableBySave(account)
 	var normalizedExtra map[string]any
+	effectiveType := account.Type
+	if input.Type != "" {
+		effectiveType = input.Type
+	}
 	if input.Extra != nil {
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
 		if err != nil {
@@ -630,15 +637,20 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err != nil {
 			return nil, err
 		}
-		effectiveType := account.Type
-		if input.Type != "" {
-			effectiveType = input.Type
+		if err := validateOpenAICodexDeviceProfileForWrite(account.Platform, effectiveType, account.Extra, normalizedExtra); err != nil {
+			return nil, err
 		}
 		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
 		if err != nil {
 			return nil, err
 		}
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+	} else if input.Type != "" && input.Type != account.Type {
+		// A type change changes profile eligibility even when the caller does not
+		// submit Extra. Validate the stored profile against the effective type.
+		if err := validateOpenAICodexDeviceProfileForAccount(account.Platform, effectiveType, account.Extra); err != nil {
 			return nil, err
 		}
 	}
@@ -1015,6 +1027,15 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(updates, OpenCodeGoUsageSnapshotExtraKey)
+	if hasOpenAICodexDeviceProfileUpdates(updates) {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := ValidateOpenAICodexDeviceProfileExtraUpdate(account, account.Type, updates); err != nil {
+			return err
+		}
+	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -1109,6 +1130,17 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	for _, account := range cachedTargets {
 		if account != nil {
 			targetsByID[account.ID] = account
+		}
+	}
+	if hasOpenAICodexDeviceProfileUpdates(input.Extra) {
+		for _, accountID := range input.AccountIDs {
+			account, ok := targetsByID[accountID]
+			if !ok {
+				return nil, ErrAccountNotFound
+			}
+			if err := ValidateOpenAICodexDeviceProfileExtraUpdate(account, account.Type, input.Extra); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if openAISettings.any() {

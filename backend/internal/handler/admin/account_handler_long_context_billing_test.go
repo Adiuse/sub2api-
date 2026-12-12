@@ -201,3 +201,89 @@ func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAILongContextBillingValu
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
 	require.Equal(t, "OPENAI_LONG_CONTEXT_BILLING_INVALID", responseBody.Reason)
 }
+
+func TestAccountAdminBoundariesForwardCodexDeviceProfileValidationErrors(t *testing.T) {
+	invalidProfile := `"extra":{"local_registered_device_v1":{"mode":"manual","client":"codex_cli_rs","clientVersionMode":"latest","os":"Windows","osVersion":"11","architecture":"arm64","terminal":"WindowsTerminal"}}`
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		mount  func(*gin.Engine, *AccountHandler)
+		setup  func(*stubAdminService)
+		assert func(*testing.T, *stubAdminService)
+	}{
+		{
+			name:   "create",
+			method: http.MethodPost,
+			path:   "/accounts",
+			body:   `{"name":"codex","platform":"openai","type":"oauth","credentials":{"access_token":"test"},` + invalidProfile + `}`,
+			mount:  func(router *gin.Engine, handler *AccountHandler) { router.POST("/accounts", handler.Create) },
+			setup: func(stub *stubAdminService) {
+				stub.createAccountErr = infraerrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "invalid profile")
+			},
+			assert: func(t *testing.T, stub *stubAdminService) {
+				require.Len(t, stub.createdAccounts, 1)
+				require.Contains(t, stub.createdAccounts[0].Extra, "local_registered_device_v1")
+			},
+		},
+		{
+			name:   "update",
+			method: http.MethodPut,
+			path:   "/accounts/1",
+			body:   `{` + invalidProfile + `}`,
+			mount:  func(router *gin.Engine, handler *AccountHandler) { router.PUT("/accounts/:id", handler.Update) },
+			setup: func(stub *stubAdminService) {
+				stub.updateAccountErr = infraerrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "invalid profile")
+			},
+			assert: func(t *testing.T, stub *stubAdminService) {
+				require.Equal(t, 1, stub.updateAccountCalls)
+				require.NotNil(t, stub.lastUpdateAccountInput)
+				require.Contains(t, stub.lastUpdateAccountInput.Extra, "local_registered_device_v1")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			stub := newStubAdminService()
+			tt.setup(stub)
+			handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			tt.mount(router, handler)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(tt.method, tt.path, bytes.NewBufferString(tt.body))
+			request.Header.Set("Content-Type", "application/json")
+
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var responseBody struct {
+				Reason string `json:"reason"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
+			require.Equal(t, "INVALID_OPENAI_DEVICE_PROFILE", responseBody.Reason)
+			tt.assert(t, stub)
+		})
+	}
+}
+
+func TestApplyOAuthCredentialsRejectsInvalidCodexProfileBeforeMutation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stub := newStubAdminService()
+	stub.getAccountResult = &service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
+	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(
+		`{"type":"oauth","credentials":{"access_token":"new-token"},"extra":{"local_registered_device_v1":{"mode":"manual","clientVersionMode":"pinned","client":"unknown"}}}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "INVALID_OPENAI_DEVICE_PROFILE")
+	require.Zero(t, stub.updateAccountCalls)
+	require.Zero(t, stub.updateAccountExtraCalls)
+}

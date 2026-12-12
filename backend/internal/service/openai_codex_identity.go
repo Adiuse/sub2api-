@@ -141,6 +141,12 @@ type codexOutboundIdentity struct {
 // 永久钉死在陈旧版本上，绕过版本自动同步，落回上游身份风控更严格的一侧。
 // 需要固定版本请填「Codex 客户端版本号」并关闭自动同步。
 func resolveCodexOutboundIdentity(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity {
+	return resolveOpenAICodexOutboundIdentity(candidateUA, explicitAccountVersion...)
+}
+
+// resolveCodexOutboundIdentityCore contains the Codex-specific identity algorithm.
+// The enabled Codex adapter owns calls to this implementation.
+func resolveCodexOutboundIdentityCore(candidateUA string, explicitAccountVersion ...string) codexOutboundIdentity {
 	canonical := codexCanonicalUserAgent()
 	if _, _, ok := openai.PairCodexClientIdentity(canonical); !ok {
 		canonical = codexCLIUserAgent
@@ -240,7 +246,7 @@ func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string, explici
 		return
 	}
 	if !codexIdentityEnforcement.Load() {
-		pairCodexIdentityHeaders(h)
+		pairCodexIdentityHeaders(h, overrideUA)
 		return
 	}
 	identity := resolveCodexOutboundIdentity(overrideUA, explicitAccountVersion...)
@@ -249,18 +255,43 @@ func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string, explici
 	h.Set("version", identity.version)
 }
 
+// applyAccountCodexIdentityHeaders is also used by compatibility forwarding
+// and account probes, which must not silently replace an invalid/manual profile.
+func applyAccountCodexIdentityHeaders(h http.Header, account *Account, forceCodexCLI bool) error {
+	overrideUA, err := accountCodexIdentityOverrideUA(account, forceCodexCLI)
+	if err != nil {
+		return err
+	}
+	if overrideUA != "" {
+		h.Set("user-agent", overrideUA)
+	} else if forceCodexCLI {
+		h.Set("user-agent", CodexCanonicalUserAgent())
+	}
+	enforceCodexIdentityHeadersWithUA(h, overrideUA, account.manualOpenAIClientVersion())
+	return nil
+}
+
 // pairCodexIdentityHeaders 是关闭强制统一后的兜底收口：保留客户端真实身份，
 // 仅保证 originator 与最终 User-Agent 首段配套、version 不低于上游门槛（issue #3901）。
-func pairCodexIdentityHeaders(h http.Header) {
+func pairCodexIdentityHeaders(h http.Header, overrideUA string) {
 	originator, pairedUA, ok := openai.PairCodexClientIdentity(h.Get("user-agent"))
 	if !ok {
 		identity := resolveCodexOutboundIdentity("")
 		originator, pairedUA = identity.originator, identity.userAgent
 		h.Set("version", identity.version)
+	} else {
+		// The version header is part of the same identity tuple; never preserve a
+		// conflicting inbound value when the selected User-Agent is authoritative.
+		uaVersion := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(pairedUA))
+		if uaVersion == "" || CompareVersions(uaVersion, codexUpstreamMinVersion) < 0 {
+			// Upgrade the version without replacing a valid account-selected device tuple.
+			identity := resolveCodexOutboundIdentity(overrideUA)
+			originator, pairedUA = identity.originator, identity.userAgent
+			h.Set("version", identity.version)
+		} else {
+			h.Set("version", uaVersion)
+		}
 	}
 	h.Set("user-agent", pairedUA)
 	h.Set("originator", originator)
-	if v := strings.TrimSpace(h.Get("version")); v != "" && CompareVersions(v, codexUpstreamMinVersion) < 0 {
-		h.Set("version", resolveCodexOutboundIdentity("").version)
-	}
 }

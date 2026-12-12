@@ -232,7 +232,7 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 	if req.Platform == PlatformTypeSafe && req.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
-	if err := validateOpenAICodexDeviceProfileForAccount(req.Platform, req.Type, req.Extra); err != nil {
+	if err := validateOpenAICodexDeviceProfileForWrite(req.Platform, req.Type, nil, req.Extra); err != nil {
 		return nil, err
 	}
 	// 验证分组是否存在（如果指定了分组）
@@ -341,7 +341,7 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	}
 
 	if req.Extra != nil {
-		if err := validateOpenAICodexDeviceProfileForAccount(account.Platform, account.Type, *req.Extra); err != nil {
+		if err := validateOpenAICodexDeviceProfileForWrite(account.Platform, account.Type, account.Extra, *req.Extra); err != nil {
 			return nil, err
 		}
 	}

@@ -2642,3 +2642,52 @@ func TestOpenAIWSConnPool_SnapshotTransportMetrics(t *testing.T) {
 	require.Equal(t, int64(2), snapshot.ProxyClientCacheMisses)
 	require.InDelta(t, 1.0/3.0, snapshot.TransportReuseRatio, 0.0001)
 }
+
+func TestOpenAIWSConnPool_RequiresMatchingCodexHandshakeIdentity(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
+	dialer := &openAIWSCountingDialer{}
+	pool.setClientDialerForTest(dialer)
+	account := &Account{ID: 995, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	first := openAIWSAcquireRequest{
+		Account: account, WSURL: "wss://example.com/v1/responses",
+		Headers: http.Header{
+			"User-Agent": {"codex_cli_rs/0.200.1 (Linux 6.8; x86_64)"},
+			"Originator": {"codex_cli_rs"},
+			"Version":    {"0.200.1"},
+		},
+	}
+	lease, err := pool.Acquire(context.Background(), first)
+	require.NoError(t, err)
+	oldID := lease.ConnID()
+	lease.Release()
+
+	// Each handshake identity field participates independently.
+	for _, field := range []string{"User-Agent", "Originator", "Version"} {
+		changed := first.Headers.Clone()
+		changed.Set(field, "different")
+		require.NotEqual(t, normalizeOpenAIWSHandshakeCompatibility(account, first.Headers), normalizeOpenAIWSHandshakeCompatibility(account, changed))
+	}
+
+	second := first
+	second.Headers = first.Headers.Clone()
+	second.Headers.Set("User-Agent", "codex_cli_rs/0.200.2 (Windows 11; x86_64) WindowsTerminal")
+	second.Headers.Set("Version", "0.200.2")
+	second.PreferredConnID = oldID
+	lease, err = pool.Acquire(context.Background(), second)
+	require.NoError(t, err)
+	require.False(t, lease.Reused())
+	require.NotEqual(t, oldID, lease.ConnID())
+	newID := lease.ConnID()
+	lease.Release()
+	lease, err = pool.Acquire(context.Background(), second)
+	require.NoError(t, err)
+	require.True(t, lease.Reused())
+	require.Equal(t, newID, lease.ConnID())
+	lease.Release()
+	require.Equal(t, 2, dialer.DialCount())
+}

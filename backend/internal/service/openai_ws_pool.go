@@ -84,6 +84,9 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	userAgent           string
+	originator          string
+	version             string
 	betaFeatures        string
 	codexInstallationID string
 	sessionIDHyphen     string
@@ -2375,6 +2378,13 @@ func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Head
 	key := openAIWSHandshakeCompatibilityKey{
 		betaFeatures:     normalizeOpenAIWSBetaFeatures(headers),
 		reportedIdentity: account.headerOverrideReportedIdentity(headers),
+	}
+	// A Codex handshake fixes its client identity for the life of the socket.
+	// Reuse requires the same effective tuple even with fingerprint mode off.
+	if account != nil && account.UsesOpenAICodexProtocol() {
+		key.userAgent = normalizeOpenAIWSStableIdentityHeader(headers, "User-Agent")
+		key.originator = normalizeOpenAIWSStableIdentityHeader(headers, "Originator")
+		key.version = normalizeOpenAIWSStableIdentityHeader(headers, "Version")
 	}
 	mode := activeCodexFingerprintMode(account)
 	if mode == codexFingerprintOff {

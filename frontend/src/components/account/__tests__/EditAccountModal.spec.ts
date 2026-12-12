@@ -39,7 +39,14 @@ vi.mock('@/api/admin', () => ({
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
-      getSettings: vi.fn().mockResolvedValue({})
+      getSettings: vi.fn().mockResolvedValue({
+        openai_codex_effective_client_version: '0.200.1',
+        openai_codex_minimum_client_version: '0.144.0',
+        openai_codex_device_profiles: [
+          { id: 'ubuntu-22-4-x86_64-xterm', os: 'Ubuntu', os_version: '22.4.0', architecture: 'x86_64', terminal: 'xterm-256color' },
+          { id: 'windows-11-x86_64-windows-terminal', os: 'Windows', os_version: '11', architecture: 'x86_64', terminal: 'WindowsTerminal' },
+        ],
+      })
     },
     tlsFingerprintProfiles: {
       list: vi.fn().mockResolvedValue([])
@@ -337,6 +344,38 @@ describe('EditAccountModal', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it('saves and reloads a selected Codex profile without replacing unrelated account metadata', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = { openai_device_id: 'installation-id', openai_session_id: 'session-id' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    await wrapper.get('[data-testid="device-registration-mode"]').setValue('manual')
+    await wrapper.get('[data-testid="device-os-profile"]').setValue('Windows|11')
+    expect(wrapper.get('[data-testid="generated-user-agent"]').text()).toContain('codex_cli_rs/0.200.1 (Windows 11; x86_64) WindowsTerminal')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra).toMatchObject({
+      local_registered_device_v1: {
+        mode: 'manual', client: 'codex_cli_rs', clientVersionMode: 'latest', clientVersion: '',
+        os: 'Windows', osVersion: '11', architecture: 'x86_64', terminal: 'WindowsTerminal',
+      },
+      openai_manual_client_ua: '',
+      openai_device_id: 'installation-id',
+      openai_session_id: 'session-id',
+    })
+    wrapper.unmount()
+
+    const reloaded = mountModal({ ...account, extra })
+    await flushPromises()
+    expect(reloaded.get<HTMLSelectElement>('[data-testid="device-os-profile"]').element.value).toBe('Windows|11')
+    expect(reloaded.get('[data-testid="generated-user-agent"]').text()).toContain('codex_cli_rs/0.200.1 (Windows 11; x86_64) WindowsTerminal')
+    reloaded.unmount()
+  })
 
   it('uses the saved connection until the administrator changes the upstream', async () => {
     const account = buildAccount()

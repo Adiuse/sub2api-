@@ -842,3 +842,42 @@ func TestForwardAlphaSearchAPIKeyBadRequestUnrecognizedFailsOverWithoutAccountSt
 	require.Zero(t, repo.setErrorCalls)
 	require.False(t, c.Writer.Written())
 }
+
+func TestOpenAIAlphaSearchRequestsPreserveStoredCodexProfileWhenEnforcementDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousEnforcement := codexIdentityEnforcement.Load()
+	SetCodexIdentityEnforcementEnabled(false)
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(previousEnforcement) })
+	setStoredCodexProfileTestVersion(t)
+
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	service := &OpenAIGatewayService{cfg: cfg}
+	account := storedCodexManualProfileTestAccount()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"id":"alpha-session"}`))
+
+	responsesBody := []byte(`{"model":"gpt-5","input":[]}`)
+	responsesRequest, err := service.buildOpenAIAlphaSearchResponsesWebSearchRequest(
+		context.Background(),
+		c,
+		account,
+		[]byte(`{"id":"alpha-session"}`),
+		responsesBody,
+		"oauth-token",
+	)
+	require.NoError(t, err)
+	requireStoredCodexProfileOutboundIdentity(t, responsesRequest.Header)
+
+	alphaSearchRequest, err := service.buildOpenAIAlphaSearchRequest(
+		context.Background(),
+		c,
+		account,
+		[]byte(`{"id":"alpha-session","model":"gpt-5.6-sol"}`),
+		"oauth-token",
+	)
+	require.NoError(t, err)
+	requireStoredCodexProfileOutboundIdentity(t, alphaSearchRequest.Header)
+}

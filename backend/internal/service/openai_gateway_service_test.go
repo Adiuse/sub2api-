@@ -4146,3 +4146,108 @@ func TestHandleCompatErrorResponseCyberPolicyEarlyReturn(t *testing.T) {
 	require.NotContains(t, gotMsg, "Upstream request failed")
 	require.NotNil(t, GetOpsCyberPolicy(c))
 }
+
+func storedCodexManualProfileTestAccount() *Account {
+	return &Account{
+		ID:       740,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":       "test-token",
+			"chatgpt_account_id": "test-chatgpt-account",
+			"user_agent":         "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color",
+		},
+		Extra: map[string]any{
+			registeredDeviceKey: map[string]any{
+				"mode":              "manual",
+				"client":            "codex_cli_rs",
+				"clientVersionMode": "latest",
+				"os":                "Mac OS X",
+				"osVersion":         "14.0",
+				"architecture":      "arm64",
+				"terminal":          "iTerm",
+			},
+		},
+	}
+}
+
+func setStoredCodexProfileTestVersion(t *testing.T) {
+	t.Helper()
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1 (Ubuntu 22.4.0; x86_64) xterm-256color"
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+}
+
+func requireStoredCodexProfileOutboundIdentity(t *testing.T, headers http.Header) {
+	t.Helper()
+	require.Equal(t, "codex_cli_rs/0.200.1 (Mac OS X 14.0; arm64) iTerm", headers.Get("User-Agent"))
+	require.Equal(t, "codex_cli_rs", headers.Get("Originator"))
+	require.Equal(t, "0.200.1", headers.Get("Version"))
+}
+
+func TestOpenAIBuildUpstreamRequestUsesStoredCodexProfileIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setStoredCodexProfileTestVersion(t)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"gpt-5","input":"hello"}`)))
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	account := storedCodexManualProfileTestAccount()
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: &codexAccountIdentityRepoStub{account: account}}
+
+	req, err := svc.buildUpstreamRequest(c.Request.Context(), c, account, []byte(`{"model":"gpt-5","input":"hello"}`), "oauth-token", false, "", true)
+	require.NoError(t, err)
+	requireStoredCodexProfileOutboundIdentity(t, req.Header)
+}
+
+func TestOpenAIBuildUpstreamRequestPassthroughUsesStoredCodexProfileIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setStoredCodexProfileTestVersion(t)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"gpt-5","input":"hello"}`)))
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	svc := &OpenAIGatewayService{cfg: cfg}
+	account := storedCodexManualProfileTestAccount()
+
+	req, err := svc.buildUpstreamRequestOpenAIPassthrough(c.Request.Context(), c, account, []byte(`{"model":"gpt-5","input":"hello"}`), "oauth-token")
+	require.NoError(t, err)
+	requireStoredCodexProfileOutboundIdentity(t, req.Header)
+}
+
+func TestOpenAIWSHeadersUseStoredCodexProfileIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setStoredCodexProfileTestVersion(t)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	cfg := &config.Config{}
+	cfg.Gateway.ForceCodexCLI = true
+	account := storedCodexManualProfileTestAccount()
+	svc := &OpenAIGatewayService{
+		cfg:         cfg,
+		accountRepo: &codexAccountIdentityRepoStub{account: account},
+	}
+
+	headers, _, err := svc.buildOpenAIWSHeaders(
+		context.Background(),
+		c,
+		account,
+		"oauth-token",
+		OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2},
+		true,
+		"",
+		"",
+		"client-session",
+		"",
+		"",
+	)
+	require.NoError(t, err)
+	requireStoredCodexProfileOutboundIdentity(t, headers)
+}

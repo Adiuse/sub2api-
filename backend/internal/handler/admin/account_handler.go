@@ -1646,6 +1646,11 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
+	if err := service.ValidateOpenAICodexDeviceProfileExtraUpdate(existing, req.Type, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
 	// Re-auth only returns authentication fields. Preserve account configuration
 	// stored alongside them (for example model_mapping), while allowing the new
 	// OAuth values to replace their existing counterparts.

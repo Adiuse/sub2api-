@@ -1,6 +1,8 @@
 package service
 
 import (
+	"net/http"
+	"reflect"
 	"strings"
 
 	apperrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -53,14 +55,48 @@ func isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, termin
 	return false
 }
 
-// validateOpenAICodexDeviceProfileForAccount rejects unsupported new-style
-// profiles at the account API boundary. Legacy pinned profiles remain readable.
+// Existing legacy markers remain readable, but new or changed profiles must
+// carry a complete, validated identity. In particular, a write cannot create a
+// new "legacy" marker merely by omitting its User-Agent or version mode.
+func validateOpenAICodexDeviceProfileForWrite(platform, accountType string, previous, next map[string]any) error {
+	unchanged := previous != nil &&
+		reflect.DeepEqual(previous[registeredDeviceKey], next[registeredDeviceKey]) &&
+		reflect.DeepEqual(previous[manualOpenAIClientUAKey], next[manualOpenAIClientUAKey])
+	return validateOpenAICodexDeviceProfile(platform, accountType, next, unchanged)
+}
+
+func hasOpenAICodexDeviceProfileUpdates(extra map[string]any) bool {
+	_, profile := extra[registeredDeviceKey]
+	_, ua := extra[manualOpenAIClientUAKey]
+	return profile || ua
+}
+
+// ValidateOpenAICodexDeviceProfileExtraUpdate validates the effective JSONB
+// key-merge state before any reauthorization or bulk/extra update is persisted.
+func ValidateOpenAICodexDeviceProfileExtraUpdate(account *Account, accountType string, updates map[string]any) error {
+	if !hasOpenAICodexDeviceProfileUpdates(updates) {
+		return nil
+	}
+	return validateOpenAICodexDeviceProfileForWrite(account.Platform, accountType, account.Extra, mergeMap(account.Extra, updates))
+}
+
 func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, extra map[string]any) error {
+	return validateOpenAICodexDeviceProfile(platform, accountType, extra, true)
+}
+
+func validateOpenAICodexDeviceProfile(platform, accountType string, extra map[string]any, allowLegacy bool) error {
 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || extra == nil {
 		return nil
 	}
 	rawProfile, exists := extra[registeredDeviceKey]
+	rawUA, hasSavedUA := extra[manualOpenAIClientUAKey]
+	savedUA, isStringUA := rawUA.(string)
+	hasUA := hasSavedUA && (!isStringUA || strings.TrimSpace(savedUA) != "")
 	if !exists {
+		if hasUA {
+			_, err := validateLegacyOpenAICodexUserAgent(rawUA)
+			return err
+		}
 		return nil
 	}
 	profile, ok := rawProfile.(map[string]any)
@@ -69,43 +105,99 @@ func validateOpenAICodexDeviceProfileForAccount(platform, accountType string, ex
 	}
 	mode, _ := profile["mode"].(string)
 	switch mode {
-	case "":
-		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode is required.")
 	case "auto":
+		// Auto deliberately ignores stale manual fields and uses the automatic policy.
 		return nil
 	case "manual":
-		// Continue to the version-mode validation below.
 	default:
 		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile mode must be auto or manual.")
 	}
+
+	// Do not coerce malformed JSON values to empty legacy fields.
+	for _, key := range []string{"clientVersionMode", "client", "os", "osVersion", "architecture", "terminal", "clientVersion", "name"} {
+		if value, present := profile[key]; present {
+			if _, ok := value.(string); !ok {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI device profile fields must be strings.")
+			}
+		}
+	}
 	versionMode, _ := profile["clientVersionMode"].(string)
+	client := registeredDeviceProfileString(profile, "client")
+	adapter, supportedClient := openAIClientIdentityAdapterFor(client)
+	if client != "" && !supportedClient {
+		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI client type.")
+	}
 	switch versionMode {
 	case "", "pinned":
-		// Legacy versioned User-Agents are kept readable for existing accounts.
+		if versionMode == "" && !allowLegacy {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "OpenAI Codex client-version mode is required.")
+		}
+		hasDeviceTuple := registeredDeviceProfileString(profile, "os") != "" ||
+			registeredDeviceProfileString(profile, "osVersion") != "" ||
+			registeredDeviceProfileString(profile, "architecture") != "" ||
+			registeredDeviceProfileString(profile, "terminal") != ""
+		if !hasUA {
+			// V5 stored some marker-only records, with no actual manual identity.
+			// Preserve only those existing markers, not incomplete device profiles.
+			if allowLegacy && !hasDeviceTuple && registeredDeviceProfileString(profile, "clientVersion") == "" {
+				return nil
+			}
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned OpenAI Codex profiles must include a valid saved User-Agent.")
+		}
+		ua, err := validateLegacyOpenAICodexUserAgent(rawUA)
+		if err != nil {
+			return err
+		}
+		if !allowLegacy && registeredDeviceProfileString(profile, "clientVersion") == "" {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Pinned OpenAI Codex profiles require a saved client version.")
+		}
+		if !allowLegacy || hasDeviceTuple {
+			if !supportedClient || adapter.validateProfile(profile) != nil {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Pinned OpenAI Codex profiles require a supported client and device tuple.")
+			}
+		}
+		if supportedClient {
+			if err := adapter.validatePinnedUserAgent(profile, ua); err != nil {
+				return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned User-Agent does not match a supported saved Codex profile.")
+			}
+		} else if savedVersion := registeredDeviceProfileString(profile, "clientVersion"); savedVersion != "" &&
+			NormalizeCodexClientVersion(savedVersion) != NormalizeCodexClientVersion(openai.CodexUserAgentVersion(ua)) {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy pinned User-Agent version does not match the saved version.")
+		}
 		return nil
 	case "latest":
-		// New profiles must match the backend-owned catalogue.
+		if !supportedClient || adapter.validateProfile(profile) != nil {
+			return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI Codex device profile. Select a supported client, operating system, architecture, and terminal combination.")
+		}
 	default:
 		return apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Unsupported OpenAI Codex client-version mode.")
-	}
-
-	client := registeredDeviceProfileString(profile, "client")
-	osName := registeredDeviceProfileString(profile, "os")
-	osVersion := registeredDeviceProfileString(profile, "osVersion")
-	architecture := registeredDeviceProfileString(profile, "architecture")
-	terminal := registeredDeviceProfileString(profile, "terminal")
-	if client != openai.CodexCLIOriginator ||
-		!isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, terminal) {
-		return apperrors.BadRequest(
-			"INVALID_OPENAI_DEVICE_PROFILE",
-			"Unsupported OpenAI Codex device profile. Select a supported client, operating system, architecture, and terminal combination.",
-		)
 	}
 	return nil
 }
 
-// An administrator's explicit client configuration is a candidate for the
-// existing identity resolver, not a replacement for authentication or isolation.
+func validateLegacyOpenAICodexUserAgent(raw any) (string, error) {
+	ua, ok := raw.(string)
+	if !ok {
+		return "", apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy OpenAI Codex User-Agent must be a string.")
+	}
+	for _, r := range ua {
+		if r < 0x20 || r > 0x7e {
+			return "", apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy OpenAI Codex User-Agent contains unsupported characters.")
+		}
+	}
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return "", apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy OpenAI Codex User-Agent is required.")
+	}
+	if _, _, ok := openai.PairCodexClientIdentity(ua); !ok ||
+		NormalizeCodexClientVersion(openai.CodexUserAgentVersion(ua)) == "" {
+		return "", apperrors.BadRequest("INVALID_OPENAI_DEVICE_PROFILE", "Legacy OpenAI Codex User-Agent is not a supported Codex identity.")
+	}
+	return ua, nil
+}
+
+// An administrator-selected manual profile is authoritative for outbound
+// client identity; it never replaces the account's authentication or isolation.
 func (a *Account) manualOpenAIClientUA() string {
 	if a == nil || !a.IsOpenAIOAuth() {
 		return ""
@@ -167,27 +259,13 @@ func (a *Account) manualOpenAIClientUAFromProfile() (string, bool) {
 		return "", true
 	}
 
-	// A latest-version profile is authoritative. If its exact tuple is not in
-	// the project catalogue, do not fall back to a stale legacy User-Agent.
 	client := registeredDeviceProfileString(profile, "client")
-	osName := registeredDeviceProfileString(profile, "os")
-	osVersion := registeredDeviceProfileString(profile, "osVersion")
-	architecture := registeredDeviceProfileString(profile, "architecture")
-	terminal := registeredDeviceProfileString(profile, "terminal")
-	if client != openai.CodexCLIOriginator ||
-		!isSupportedOpenAICodexDeviceProfile(osName, osVersion, architecture, terminal) {
+	adapter, ok := openAIClientIdentityAdapterFor(client)
+	if !ok {
 		return "", true
 	}
-
-	version := NormalizeCodexClientVersion(CodexCanonicalClientVersion())
-	if version == "" || CompareVersions(version, codexUpstreamMinVersion) < 0 {
-		return "", true
-	}
-	ua := client + "/" + version + " (" + osName + " " + osVersion + "; " + architecture + ")"
-	if terminal != "" {
-		ua += " " + terminal
-	}
-	if _, _, valid := openai.PairCodexClientIdentity(ua); !valid {
+	ua, err := adapter.buildProfileUserAgent(profile)
+	if err != nil {
 		return "", true
 	}
 	return ua, true
@@ -196,6 +274,53 @@ func (a *Account) manualOpenAIClientUAFromProfile() (string, bool) {
 func registeredDeviceProfileString(profile map[string]any, key string) string {
 	value, _ := profile[key].(string)
 	return strings.TrimSpace(value)
+}
+
+// configuredOpenAICodexIdentityUA resolves an explicitly stored per-account
+// identity. The bool distinguishes an explicit auto profile (which intentionally
+// delegates to the configured automatic identity policy) from no stored profile.
+func (a *Account) configuredOpenAICodexIdentityUA() (string, bool, error) {
+	if a == nil || !a.IsOpenAIOAuth() || a.Extra == nil {
+		return "", false, nil
+	}
+	if _, exists := a.Extra[registeredDeviceKey]; exists {
+		if err := validateOpenAICodexDeviceProfileForAccount(a.Platform, a.Type, a.Extra); err != nil {
+			return "", true, apperrors.New(http.StatusInternalServerError, "INVALID_STORED_OPENAI_DEVICE_PROFILE", "The stored OpenAI Codex profile is invalid. Update the account profile before retrying.")
+		}
+		profile, ok := a.Extra[registeredDeviceKey].(map[string]any)
+		if !ok {
+			return "", true, apperrors.New(http.StatusInternalServerError, "INVALID_STORED_OPENAI_DEVICE_PROFILE", "The stored OpenAI Codex profile is invalid. Update the account profile before retrying.")
+		}
+		if registeredDeviceProfileString(profile, "mode") == "auto" {
+			return "", true, nil
+		}
+		versionMode, _ := profile["clientVersionMode"].(string)
+		if versionMode == "" || versionMode == "pinned" {
+			rawUA, hasSavedUA := a.Extra[manualOpenAIClientUAKey]
+			if !hasSavedUA {
+				return "", false, nil
+			}
+			if savedUA, ok := rawUA.(string); ok && strings.TrimSpace(savedUA) == "" {
+				return "", false, nil
+			}
+		}
+		ua := a.manualOpenAIClientUA()
+		if ua == "" {
+			return "", true, apperrors.New(http.StatusInternalServerError, "INVALID_STORED_OPENAI_DEVICE_PROFILE", "The stored OpenAI Codex profile could not be resolved. Update the account profile before retrying.")
+		}
+		return ua, true, nil
+	}
+	if raw, exists := a.Extra[manualOpenAIClientUAKey]; exists {
+		if value, ok := raw.(string); ok && strings.TrimSpace(value) == "" {
+			return "", false, nil
+		}
+		ua, err := validateLegacyOpenAICodexUserAgent(raw)
+		if err != nil {
+			return "", true, apperrors.New(http.StatusInternalServerError, "INVALID_STORED_OPENAI_DEVICE_PROFILE", "The stored OpenAI Codex User-Agent is invalid. Update the account profile before retrying.")
+		}
+		return ua, true, nil
+	}
+	return "", false, nil
 }
 
 func (a *Account) manualOpenAIClientVersion() string {

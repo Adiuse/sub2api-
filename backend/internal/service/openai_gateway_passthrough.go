@@ -676,7 +676,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		req.Header.Set("accept", "application/json")
 	}
 
-	// 透传模式也支持账户自定义 User-Agent 与 ForceCodexCLI 兜底。
+	// Passthrough supports account-specific User-Agent and the ForceCodexCLI
+	// automatic default; the final resolver gives an explicit manual profile priority.
 	customUA := account.GetOpenAIUserAgent()
 	if customUA != "" {
 		req.Header.Set("user-agent", customUA)
@@ -693,7 +694,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 终态收口：透传路径的 OAuth 与非透传完全一致，同样强制统一出站身份
 	// （User-Agent / originator / version 同源自洽），客户端自报身份不会到达上游。
 	if account.UsesOpenAICodexProtocol() {
-		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account), account.manualOpenAIClientVersion())
+		overrideUA, identityErr := s.codexIdentityOverrideUA(account)
+		if identityErr != nil {
+			return nil, identityErr
+		}
+		if overrideUA != "" {
+			req.Header.Set("user-agent", overrideUA)
+		}
+		enforceCodexIdentityHeadersWithUA(req.Header, overrideUA, account.manualOpenAIClientVersion())
 	}
 
 	if req.Header.Get("content-type") == "" {

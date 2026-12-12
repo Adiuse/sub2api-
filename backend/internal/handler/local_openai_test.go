@@ -5,6 +5,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -12,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -422,4 +424,108 @@ func TestLocalConversationIncludeProjectionForCreatedItems(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+type localJSONTextMatcher struct {
+	contains []string
+	excludes []string
+}
+
+func (m localJSONTextMatcher) Match(value driver.Value) bool {
+	got, ok := value.(string)
+	if !ok {
+		return false
+	}
+	for _, want := range m.contains {
+		if !strings.Contains(got, want) {
+			return false
+		}
+	}
+	for _, unwanted := range m.excludes {
+		if strings.Contains(got, unwanted) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExpanded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var pngData bytes.Buffer
+	require.NoError(t, png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	h := NewLocalOpenAIHandler(localopenai.New(db))
+	groupID := int64(10)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			ID: 7, GroupID: &groupID, Group: &service.Group{Platform: service.PlatformOpenAI},
+		})
+		c.Next()
+	})
+
+	created := time.Now().UTC()
+	conversationMetadata := []byte(`{"id":"conv_local_image","object":"conversation","created_at":1,"metadata":{},"items":[{"id":"msg_local_image","type":"message","role":"user","content":[{"type":"input_image","file_id":"file_local_image","detail":"high"}]}]}`)
+	conversationRows := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
+			AddRow("conv_local_image", "conversation", conversationMetadata, []byte{}, created, nil)
+	}
+	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+		WithArgs(int64(7), int64(10), "conversation", "conv_local_image").
+		WillReturnRows(conversationRows())
+	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+		WithArgs(int64(7), int64(10), "file", "file_local_image").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
+			AddRow("file_local_image", "file", []byte(`{"filename":"image.png"}`), pngData.Bytes(), created, nil))
+
+	response := []byte(`{"id":"resp_conv_image","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"image received"}]}]}`)
+	router.POST("/v1/responses", h.WrapResponses(h.ResolveFileReferences(1<<20, func(c *gin.Context) {
+		body, readErr := httputil.ReadRequestBodyWithPrealloc(c.Request)
+		require.NoError(t, readErr)
+		require.Contains(t, string(body), `"image_url":"data:image/png;base64,`)
+		require.Contains(t, string(body), `"detail":"high"`)
+		require.Contains(t, string(body), "describe this image")
+		require.NotContains(t, string(body), "file_id")
+		require.NotContains(t, string(body), "file_local_image")
+		c.Data(http.StatusOK, "application/json", response)
+	})))
+
+	// A successful response appends the new user turn and assistant output.
+	// The persisted conversation must retain the local file reference, never
+	// the expanded base64 payload that was sent only to the upstream request.
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM api_keys").
+		WithArgs(int64(7), int64(10)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectExec("DELETE FROM local_openai_objects").
+		WithArgs(int64(7), int64(10)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
+		WithArgs(int64(7), int64(10), "conversation", "conv_local_image").
+		WillReturnRows(conversationRows())
+	mock.ExpectQuery("SELECT COALESCE").
+		WithArgs(int64(7), "conv_local_image", int64(10), "conversation").
+		WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
+	mock.ExpectExec("INSERT INTO local_openai_objects").
+		WithArgs("conv_local_image", int64(7), int64(10), "conversation",
+			localJSONTextMatcher{
+				contains: []string{`"file_id":"file_local_image"`, "describe this image", "image received"},
+				excludes: []string{"data:image/png;base64,"},
+			},
+			[]byte{}, created, nil).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(
+			`{"model":"gpt-5.6","conversation":"conv_local_image","input":"describe this image"}`))
+	request.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, request)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.JSONEq(t, string(response), w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
 }

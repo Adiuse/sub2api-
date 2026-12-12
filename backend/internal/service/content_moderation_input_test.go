@@ -229,3 +229,47 @@ func TestExtractContentModerationInputOpenAIInlineTextFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractContentModerationInputOpenAIInlineFileImagesAndInvalidFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		protocol   string
+		body       string
+		wantText   string
+		wantImages []string
+	}{
+		{
+			name:     "chat image file",
+			protocol: ContentModerationProtocolOpenAIChat,
+			body:     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:image/png;base64,aGVsbG8="}}]}]}`,
+			wantImages: []string{"data:image/png;base64,aGVsbG8="},
+		},
+		{
+			name:     "responses image file",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/jpeg;base64,aGVsbG8="}]}]}`,
+			wantImages: []string{"data:image/jpeg;base64,aGVsbG8="},
+		},
+		{
+			name:     "chat binary document is not treated as text",
+			protocol: ContentModerationProtocolOpenAIChat,
+			body:     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQ="}}]}]}`,
+		},
+		{
+			name:     "responses malformed text base64 is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,%%%not-base64%%%"}]}]}`,
+		},
+		{
+			name:     "responses malformed data url is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain,plain-without-base64"}]}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := ExtractContentModerationInput(tc.protocol, []byte(tc.body))
+			require.Equal(t, tc.wantText, input.Text)
+			require.Equal(t, tc.wantImages, input.Images)
+		})
+	}
+}

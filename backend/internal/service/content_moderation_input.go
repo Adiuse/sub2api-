@@ -436,12 +436,16 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
 			if value.Get("content").Exists() {
 				collector.collectContentValue(value.Get("content"), parts, images)
 			}
+		case "input_file":
+			collector.collectInlineModerationFile(value.Get("file_data").String(), parts, images)
+		case "file":
+			collector.collectInlineModerationFile(value.Get("file.file_data").String(), parts, images)
 		case "image_url", "input_image", "image":
 		}
 	}
 }
 
-// Local file references are expanded before moderation. Inspect the inline
+// Inline file payloads are inspected before moderation.
 // text and image forms using the existing current-user moderation boundaries;
 // other binary documents still require format-specific extraction.
 func (collector moderationTextCollector) collectInlineModerationFile(dataURL string, parts *[]string, images *[]string) {

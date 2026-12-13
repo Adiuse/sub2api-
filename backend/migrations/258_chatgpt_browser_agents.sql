@@ -25,3 +25,16 @@ CREATE INDEX IF NOT EXISTS idx_chatgpt_browser_agents_lease
 
 CREATE INDEX IF NOT EXISTS idx_chatgpt_browser_agents_status
     ON chatgpt_browser_agents (status, updated_at DESC);
+
+-- A pending pairing is persisted as a hash only. The raw one-time code remains
+-- in Gateway memory and is consumed once by the first WSS handshake.
+CREATE TABLE IF NOT EXISTS chatgpt_browser_agent_pairings (
+    account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    profile_id VARCHAR(32) NOT NULL,
+    pairing_code_hash BYTEA NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chatgpt_browser_agent_pairings_expiry
+    ON chatgpt_browser_agent_pairings (expires_at);

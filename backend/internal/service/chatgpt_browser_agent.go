@@ -492,9 +492,9 @@ WHERE id=$1::uuid AND chatgpt_user_id IS NULL`,
 	}
 	_, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
-SET chatgpt_email=$2, chatgpt_name=$3, last_seen_at=NOW(),
+SET chatgpt_email=$2, chatgpt_name=$3, status='active', last_seen_at=NOW(),
     lease_expires_at=NOW()+($4 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid AND status='active'`,
+WHERE id=$1::uuid AND status IN ('active', 'offline')`,
 		session.agentID, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()))
 	if err != nil {
 		return err
@@ -620,9 +620,8 @@ func (session *browserAgentSession) close() {
 		close(session.closed)
 		_ = session.conn.Close()
 		session.pendingMu.Lock()
-		for id, waiter := range session.pending {
+		for id := range session.pending {
 			delete(session.pending, id)
-			close(waiter)
 		}
 		session.pendingMu.Unlock()
 	})

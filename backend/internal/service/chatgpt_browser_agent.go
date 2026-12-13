@@ -755,9 +755,10 @@ VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'pending_identity', NOW(), NOW())`,
 		if txErr = tx.Commit(); txErr != nil {
 			return txErr
 		}
-		if err := s.markAccountUnavailable(ctx, accountID, "pending_identity"); err != nil {
-			return fmt.Errorf("exclude unverified Browser Agent account from scheduling: %w", err)
-		}
+		// The account is already blocked by the short-lived pairing intent.
+		// Do not fail after consuming the one-time code and persisting the device
+		// token: the Agent has not received that token yet. The heartbeat and
+		// identity-confirmation paths extend the block once the session is live.
 	} else {
 		agentID = strings.TrimSpace(hello.AgentID)
 		rawToken := strings.TrimSpace(hello.AgentToken)

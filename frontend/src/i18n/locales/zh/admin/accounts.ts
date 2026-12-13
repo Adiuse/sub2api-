@@ -26,6 +26,7 @@ export default {
         statusTitle: '连接状态',
         notPaired: '此账号尚未配对浏览器代理。',
         refresh: '刷新状态',
+        pairingPending: '配对码已生成，正在等待本地 Agent 连接。',
         pendingIdentity: '正在等待在本地浏览器个人资料中登录 ChatGPT。',
         pendingConfirmation: '已检测到 ChatGPT 身份，请确认这是目标账号。',
         active: '身份已确认，浏览器代理已连接并就绪。',

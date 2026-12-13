@@ -45,7 +45,7 @@ describe('admin ChatGPT Browser Agent API', () => {
     expect(get).toHaveBeenCalledWith('/admin/accounts/42/browser-agent')
   })
 
-  it('requires an explicit user ID when confirming and supports revocation', async () => {
+  it('requires an explicit identity fingerprint when confirming and supports revocation', async () => {
     post.mockResolvedValueOnce({ data: { confirmed: true } })
     del.mockResolvedValueOnce({ data: undefined })
 

@@ -1155,7 +1155,7 @@ export interface ChatGPTBrowserAgentStatus {
   agent_id: string
   account_id: number
   profile_id: string
-  status: 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
+  status: 'pairing_pending' | 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
   chatgpt_user_id?: string
   email?: string
   name?: string

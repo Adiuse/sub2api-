@@ -251,10 +251,145 @@ Open WebUI must continue to call the existing Sub2API-compatible endpoints. The 
 
 The Agent is an internal execution transport, not a new public API for Open WebUI.
 
+
+### 7.5 Account identity verification and binding protocol
+
+This section defines the required verification sequence for the selected direct-`chatgpt.com` browser-session design. It does not use the Codex login flow or call `https://auth.openai.com/api/accounts/authorize`.
+
+#### Identity source and exact verification calls
+
+Identity must be verified inside the selected persistent browser profile, from a page whose origin is exactly `https://chatgpt.com`. The Agent must use same-origin fetch with browser credentials and redirect rejection.
+
+**Step I-1 — Read the ChatGPT Web session**
+
+- Method: `GET`
+- URL: `https://chatgpt.com/api/auth/session`
+- Browser request: `credentials: include`, `mode: same-origin`, `cache: no-store`, `redirect: error`.
+- Required response: HTTP 200 and a JSON object containing a non-empty `user.id`.
+- Identity fields accepted for the binding: `user.id` (required), `user.email` (optional display attribute), `user.name` (optional display attribute), and `user.image` / `user.picture` (optional display attribute).
+- An absent session, a non-200 response, malformed JSON, missing `user.id`, or a redirect is an authentication failure. Do not infer identity from the visible page, a cookie name, browser profile name, or email alone.
+
+Some ChatGPT Web session responses may contain credential-bearing fields such as `accessToken`. The page-context adapter may retain such a value only in its private JavaScript closure if the actual Web request requires it for a same-origin request. It must not return it through CDP, the Agent Go process, the WSS protocol, Gateway logs, telemetry, database fields, error messages, or Admin UI. The Gateway must never supply an Authorization value to the Agent. The browser page itself constructs any required Authorization header locally.
+
+**Step I-2 — Cross-check the account identity**
+
+- Method: `GET`
+- URL: `https://chatgpt.com/backend-api/me`
+- Browser request: same-origin, `credentials: include`, `cache: no-store`, `redirect: error`; use only the browser-session authorization material locally if the live Web contract requires it.
+- Required response: HTTP 200 JSON with a non-empty stable user identifier.
+- The identifier returned by this endpoint must exactly match `user.id` from Step I-1.
+- If the endpoint is unavailable, the response schema is unknown, or the identifiers differ, identity verification fails closed. Do not fall back to email-only matching.
+
+Both paths are ChatGPT Web internal endpoints, not a versioned public identity API. Their existence and response schema must be confirmed against an explicitly authorized test account before enabling the feature in production. A schema change or endpoint failure must make the account unverified; it must not silently downgrade verification.
+
+#### Pairing and proof-of-possession sequence
+
+1. An authorized Sub2API administrator creates a pending account-binding intent for one Sub2API account. The Gateway generates a cryptographically random, single-use pairing secret, stores only its hash, scopes it to the initiating administrator and target account, sets a five-minute expiry, and rate-limits failed attempts.
+2. The Local Agent generates a device key pair locally. The private key is stored using the operating-system credential store where available; otherwise it is stored in a user-only file with restrictive permissions. It is never uploaded.
+3. The Agent opens an outbound TLS-protected WSS connection to the configured Gateway. The pairing secret is presented only for the pairing exchange and is immediately consumed after successful pairing.
+4. The Gateway issues a fresh random challenge. The Agent signs the protocol version, challenge, Agent ID, and timestamp with its device private key. The Gateway verifies the signature, expiry, one-time use, and pairing scope before registering the Agent public key.
+5. The user selects one local browser profile and signs in directly at `https://chatgpt.com/`. The Agent runs Steps I-1 and I-2 in that profile.
+6. The Agent sends a sanitized identity assertion containing only the Sub2API account ID, Agent ID, profile ID, stable ChatGPT user ID, optional email/name for display, verification timestamp, and Gateway nonce. The assertion is signed by the paired Agent key. It contains no cookie, password, access token, refresh token, raw session JSON, or browser storage.
+7. The Gateway verifies the Agent signature, nonce, timestamp, pairing state, and requested account scope. It stores a keyed hash of the stable ChatGPT user ID for comparison, plus only the minimum display metadata required by the Admin UI.
+8. The Admin UI displays the detected ChatGPT identity and requires an explicit user confirmation before activating the binding. Launching a browser or seeing an HTTP 200 response alone must never activate an account.
+9. Before each routed request, the Agent re-reads `/api/auth/session` and confirms that `user.id` still equals the bound identity. It re-runs the `/backend-api/me` cross-check at binding time, after browser restart, after any 401/403, and at least once every five minutes while the profile is active. Any mismatch, missing identity, expired session, logout, or failed check moves the binding to `reauth_required` / `identity_mismatch` and stops routing.
+10. Unpairing, administrator revocation, device-key rotation, or profile deletion immediately invalidates the binding and its routing lease.
+
+#### What this verification proves — and does not prove
+
+This flow proves that the paired local Agent observed a particular signed-in ChatGPT Web identity in the selected browser profile, that the identity matched two same-origin session/profile responses, and that the user confirmed the displayed identity. The Agent signature proves which paired Agent made the assertion.
+
+It is **not** an OpenAI-signed identity token. The Gateway must not describe the Agent assertion as a cryptographic identity attestation issued by OpenAI. If the product requirement changes to require an independently verifiable OpenAI-signed identity, that is a separate integration using OpenAI's official Sign in with ChatGPT OIDC flow (PKCE, nonce, issuer/audience/signature validation and ID-token claims such as `sub`). That flow is not silently substituted here because the selected user experience is direct sign-in at `chatgpt.com`. OpenAI's identity-only OIDC scopes do not themselves grant access to ChatGPT conversations or plan usage; any such usage permission is separate. References: [OpenAI Sign in with ChatGPT — website integration](https://developers.openai.com/siwc/website) and [OIDC quickstart](https://developers.openai.com/siwc/quickstart).
+
+### 7.6 Exact ChatGPT Web operation contract
+
+The Agent protocol must use typed operation names, not arbitrary caller-supplied URL/method pairs. The Gateway may request only the operations listed below. The Agent maps each operation to its fixed method, path, headers, body schema and response mode.
+
+#### Contract v1 — identity, models and text generation
+
+| Operation ID | Method and exact path | Request contract | Response contract | Enablement |
+| --- | --- | --- | --- | --- |
+| `identity.session.read` | `GET /api/auth/session` | No body. Same-origin browser credentials. | Sanitized identity projection only; never return token-bearing fields. | Required for onboarding and preflight |
+| `identity.profile.read` | `GET /backend-api/me` | No body. Browser session authorization remains inside page context if required. | Stable user ID and minimal identity fields; ID must match `identity.session.read`. | Required for binding |
+| `models.list` | `GET /backend-api/models` | No body; `Accept: application/json`. | JSON model catalog; Gateway applies existing group/model allowlists and excludes disabled, hidden or unavailable entries. | V1 |
+| `conversation.create_stream` | `POST /backend-api/f/conversation` | JSON request; `Accept: text/event-stream`; `Content-Type: application/json`. Plain-text messages only in V1. | Ordered SSE response chunks; Gateway maps them to the existing OpenAI-compatible stream and emits exactly one terminal event. | V1 |
+
+For `conversation.create_stream`, the initial request schema is the schema already constructed by `backend/internal/pkg/chatgptweb/client.go`:
+
+- Top-level fields: `action` (fixed to `next`), `messages`, `parent_message_id`, `model`, `client_prepare_state`, `timezone`, `timezone_offset_min`, `history_and_training_disabled`, `conversation_mode`, `enable_message_followups`, `system_hints`, `supports_buffering`, `supported_encodings`, `client_contextual_info`, `paragen_cot_summary_display_override`, and `force_parallel_switch`.
+- Each message contains a generated `id`, `author.role`, `content.content_type = text`, `content.parts`, metadata, and creation time.
+- Supported roles are limited to the roles accepted by the Gateway's OpenAI-compatible input validator. `developer` is mapped to `system` as in the existing client.
+- V1 does not permit arbitrary tool definitions, function calling, plugin/connector invocation, browser actions, code interpreter, image generation, audio, video, or file/image attachments.
+- The selected model must come from the account's verified model catalog and pass Sub2API group/model policy. The Gateway must not let the Agent select a model independently.
+
+#### Contract v1.1 — optional attachment operations
+
+These operations are not enabled in the initial text-only vertical slice. They may be enabled only after a separate review and integration test.
+
+| Operation ID | Method and exact path | Request contract | Restrictions |
+| --- | --- | --- | --- |
+| `attachment.create` | `POST /backend-api/files` | JSON: `file_name`, `file_size`, `use_case = multimodal`. | Max 10 attachments and 25 MiB total under the current PR4 validator. |
+| `attachment.upload_blob` | `PUT` to the one-time `upload_url` returned by `attachment.create`. | Raw validated file bytes; `Content-Type` and `x-ms-blob-type: BlockBlob`. | HTTPS only; hostname must match the validated `*.blob.core.windows.net` allowlist; port 443 only; no ChatGPT cookies, session credentials, Authorization header or redirects. |
+| `attachment.complete` | `POST /backend-api/files/{file_id}/uploaded` | Empty JSON object. | `file_id` must match the strict ID format and originate from the preceding create response. |
+| `attachment.status` | `GET /backend-api/files/{file_id}` | No body. | Poll only the file created by the same request; bounded timeout and polling interval. |
+
+The upload URL is a short-lived capability. It must never be logged, persisted beyond the upload operation, sent to Open WebUI, or included in an error. The signed blob upload is a separate constrained upload path; it is not permission for arbitrary cross-origin fetches.
+
+#### Request headers and transport ownership
+
+- Chromium owns `Origin`, `Referer`, `Host`, `User-Agent`, `Sec-Fetch-*`, TLS and browser cookies. The Gateway cannot override these values.
+- The Gateway cannot supply `Cookie`, `Authorization`, `Origin`, `Referer`, `Host`, proxy, or arbitrary browser headers.
+- If ChatGPT Web requires a Bearer value obtained from the same-origin session response, the page-context adapter may attach it internally to the same-origin request. It must never cross the CDP result boundary, Agent process boundary, WSS channel, or Gateway.
+- Application-controlled headers are limited to the exact per-operation allowlist. For text generation this includes only the required content negotiation and request-correlation/device headers (for example `Accept`, `Content-Type`, `OAI-Device-Id`, `OAI-Language`, `OAI-Session-Id`, and `X-OAI-Turn-Trace-Id`). No caller-supplied Sentinel or challenge headers are accepted.
+- The Agent rejects absolute URLs, query-controlled host changes, path traversal, encoded path confusion, unexpected redirects and any operation ID not present in this contract.
+- The existing generic validator that accepts every `/backend-api/*` path and GET/POST/PUT/PATCH/DELETE is insufficient. It must be replaced by an exact operation registry. `PATCH` and `DELETE` are not permitted by Contract v1.
+
+#### Explicitly prohibited operations in this integration
+
+Unless a separate, reviewed contract is added, the Agent must reject:
+
+- `/auth/*`, `/api/accounts/authorize`, Codex login/token flows, and any request to `auth.openai.com`;
+- all `/backend-api/sentinel/*` challenge, proof, Turnstile or anti-abuse token-generation/finalization operations;
+- conversation history listing/search, conversation retrieval, rename, branch, archive, update or delete;
+- account/profile/settings mutation, workspace switching, billing, payment, subscription or plan-management operations;
+- file listing, file deletion, file retrieval beyond the bounded upload-status check above, and arbitrary file operations;
+- GPT Store, plugins, connectors, tools, function execution, remote browsing, code interpreter, image/audio/video generation or other unlisted product operations;
+- arbitrary cross-origin requests, arbitrary URLs, arbitrary HTTP methods and any unlisted `/backend-api/*` route.
+
+If ChatGPT returns a CAPTCHA, Turnstile, Sentinel, proof-of-work or other interactive security challenge, the Agent must stop and return a typed `interaction_required` / `upstream_challenge` result. It must not solve, outsource, replay or bypass that challenge. The user may complete any required interaction in the visible ChatGPT browser window, after which identity/session verification is repeated.
+
+### 7.7 Required protocol messages and binding states
+
+The WSS protocol uses operation IDs and structured messages; it must not expose a generic HTTP tunnel.
+
+Minimum client/server message types:
+
+- `agent.pair.start`: one-time pairing secret, protocol version and Agent public key.
+- `agent.pair.challenge`: server nonce and expiry.
+- `agent.pair.proof`: Agent signature over the challenge and pairing context.
+- `agent.pair.accepted`: Agent ID, key ID and connection lease.
+- `profile.status`: local process state only; it is not proof of login.
+- `identity.verify.request` / `identity.verify.result`: nonce-bound, sanitized identity assertion and Agent signature.
+- `account.binding.confirm` / `account.binding.revoked`: explicit confirmation and revocation.
+- `operation.request`: request ID, account ID, profile ID, operation ID, bounded operation payload and deadline.
+- `operation.headers`, `operation.chunk`, `operation.complete`, `operation.error`: ordered response stream and terminal state.
+- `operation.cancel`: cancellation by request ID.
+- `agent.heartbeat`, `agent.lease.expired`, `agent.reconnect`: liveness and recovery.
+
+Binding states are exactly:
+
+`unpaired` -> `paired` -> `profile_selected` -> `identity_pending` -> `awaiting_user_confirmation` -> `active`
+
+Failure/revocation states:
+
+`reauth_required`, `identity_mismatch`, `profile_offline`, `agent_offline`, `revoked`, `protocol_incompatible`.
+
+Only `active` may be selected by Account Pool. A process-started or browser-open state must never be treated as active. Every operation must include the bound Account ID and Profile ID; the Agent rejects any mismatch before touching the browser context.
+
 ## 8. Implementation sequence
 
 1. **Integrate and baseline the prototype.** Review the companion branch against PR4 head, bring the local Agent package and tests into PR4, resolve package/config conflicts, and record the exact integrated commit.
-2. **Define the authorization and identity contract.** Specify the allowed account/session use, identity verification, consent, revocation and the exact Web operations covered by the project owner's OpenAI authorization.
+2. **Implement identity verification and the operation registry.** Add the exact `/api/auth/session` and `/backend-api/me` checks, nonce-bound Agent attestation, user confirmation, revalidation, and the typed operation allowlist in Sections 7.5–7.7. Confirm the internal endpoint schemas against an authorized live account before enabling routing.
 3. **Build the local Agent manager.** Support one device service managing multiple independent persistent profiles, graceful shutdown, profile locks and health reporting.
 4. **Implement secure pairing and WSS.** Add one-time pairing, device credentials, outbound authenticated connection, heartbeat, reconnect, leases and revocation.
 5. **Implement account/profile binding.** Add persistence, migrations, Admin UI, explicit consent and verified account identity. A successful browser launch alone must never create a connected account.
@@ -272,9 +407,9 @@ The work is not complete until all of the following pass:
 2. The user can sign in directly at ChatGPT in a dedicated persistent local profile.
 3. The Agent can identify and verify the signed-in account using an approved, documented verification mechanism without exporting cookies or raw session credentials.
 4. The visible login window can be closed while the Agent's required background browser context remains alive and usable.
-5. The Gateway can identify the exact Agent/profile bound to the selected account.
-6. An authenticated model-list request reaches the correct profile and returns only models permitted by the existing group/model policy.
-7. A real text request reaches the same profile and its response is streamed through Agent -> Gateway -> Open WebUI.
+5. The Gateway verifies the one-time pairing proof, Agent signature, nonce, account/profile scope, and user-confirmed identity binding; it can identify the exact Agent/profile bound to the selected account.
+6. Only the typed Contract v1 operations are routable: identity session/profile checks, model listing, and text conversation streaming. Unknown paths, methods, headers and operation IDs are rejected.
+7. A real text request reaches the same profile through `POST /backend-api/f/conversation` and its response is streamed through Agent -> Gateway -> Open WebUI.
 8. Two different accounts remain isolated under concurrent requests; no cookie, response or request is crossed between profiles.
 9. Cancellation, timeout, Agent shutdown, network loss and reconnection produce deterministic errors and release account/profile leases.
 10. No credentials, cookies, authorization headers, prompts or response bodies are written to logs unless explicitly required by a separately approved redacted diagnostic mode.
@@ -303,7 +438,7 @@ The work is not complete until all of the following pass:
 
 1. **Private Web API drift:** ChatGPT Web internal endpoints and payloads may change without notice. Maintain a small compatibility layer, contract tests and a clear unsupported-version error.
 2. **Authorization scope:** the project must retain evidence that the owner's OpenAI authorization covers the exact use of ChatGPT Web sessions, local browser-context HTTP requests, the internal endpoints involved and the Gateway relay.
-3. **Identity binding:** opening ChatGPT is not proof of account identity or permission. A verified identity-binding mechanism is required before routing.
+3. **Identity binding:** opening ChatGPT is not proof of account identity. The selected design uses a same-origin session/profile check plus a paired-Agent signature and explicit user confirmation. This is not an OpenAI-signed OIDC identity assertion; use official Sign in with ChatGPT OIDC only if that stronger proof is required and separately approved.
 4. **Agent compromise:** the Agent can act within the authority of the local browser profile. Pairing, local consent, least privilege, revocation and strict request validation are mandatory.
 5. **Browser lifecycle:** closing the background execution context or terminating Chromium makes its account unavailable. The UI must display this state accurately.
 6. **Fingerprint compatibility:** native Chromium TLS cannot be made equivalent to a server-side uTLS profile by copying its settings. Option A intentionally keeps these paths separate.

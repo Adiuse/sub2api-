@@ -9,6 +9,27 @@ import (
 	"time"
 )
 
+func TestProfileLockIsExclusiveAndReleased(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".agent.lock")
+	first, err := acquireProfileLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireProfileLock(path); err == nil {
+		t.Fatal("second Agent acquired the same browser profile lock")
+	}
+	if err := releaseProfileLock(first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := acquireProfileLock(path)
+	if err != nil {
+		t.Fatalf("profile lock was not released: %v", err)
+	}
+	if err := releaseProfileLock(second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNormalizeConfig(t *testing.T) {
 	got, err := normalizeConfig(Config{})
 	if err != nil {
@@ -99,6 +120,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 		Headers: map[string]string{
 			"Content-Type": "application/json",
 			"OAI-Device-Id": "device-1",
+			"ChatGPT-Account-ID": "account-1",
 		},
 		Body: []byte(`{"hello":"world"}`),
 	}
@@ -106,7 +128,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Method != "POST" || got.Headers["content-type"] != "application/json" {
+	if got.Method != "POST" || got.Headers["content-type"] != "application/json" || got.Headers["chatgpt-account-id"] != "account-1" {
 		t.Fatalf("request was not normalized: %#v", got)
 	}
 	newline := string([]byte{13, 10})

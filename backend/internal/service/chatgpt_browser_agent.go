@@ -48,12 +48,6 @@ type BrowserAgentStatus struct {
 	Online        bool       `json:"online"`
 }
 
-type browserAgentPairingRecord struct {
-	accountID int64
-	profileID string
-	expiresAt time.Time
-}
-
 type browserAgentFrame struct {
 	Type           string            `json:"type"`
 	PairingCode    string            `json:"pairing_code,omitempty"`
@@ -98,7 +92,6 @@ type BrowserAgentService struct {
 	db          *sql.DB
 	accountRepo AccountRepository
 	mu          sync.RWMutex
-	pairings    map[[32]byte]browserAgentPairingRecord
 	sessions    map[int64]*browserAgentSession
 }
 
@@ -106,7 +99,6 @@ func NewBrowserAgentService(db *sql.DB, accountRepo AccountRepository) *BrowserA
 	return &BrowserAgentService{
 		db:          db,
 		accountRepo: accountRepo,
-		pairings:    make(map[[32]byte]browserAgentPairingRecord),
 		sessions:    make(map[int64]*browserAgentSession),
 	}
 }
@@ -154,12 +146,6 @@ VALUES ($1, $2, $3, $4)`, accountID, profileID, hash[:], expiresAt); err != nil 
 		return nil, err
 	}
 	s.mu.Lock()
-	for key, existing := range s.pairings {
-		if time.Now().After(existing.expiresAt) || existing.accountID == accountID {
-			delete(s.pairings, key)
-		}
-	}
-	s.pairings[hash] = browserAgentPairingRecord{accountID: accountID, profileID: profileID, expiresAt: expiresAt}
 	old := s.sessions[accountID]
 	delete(s.sessions, accountID)
 	s.mu.Unlock()
@@ -310,11 +296,6 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64) error
 	s.mu.Lock()
 	session := s.sessions[accountID]
 	delete(s.sessions, accountID)
-	for hash, pairing := range s.pairings {
-		if pairing.accountID == accountID {
-			delete(s.pairings, hash)
-		}
-	}
 	s.mu.Unlock()
 	if session != nil {
 		session.close()
@@ -350,58 +331,51 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 	var rawToken string
 	if strings.TrimSpace(hello.PairingCode) != "" {
 		hash := sha256.Sum256([]byte(hello.PairingCode))
-		s.mu.Lock()
-		pairing, ok := s.pairings[hash]
-		if ok {
-			delete(s.pairings, hash)
-		}
-		s.mu.Unlock()
-		if !ok || time.Now().After(pairing.expiresAt) || pairing.profileID != hello.ProfileID {
-			return errors.New("Browser Agent pairing code is invalid, expired or bound to a different profile")
-		}
-		rawToken, err = browserAgentRandomToken(32)
-		if err != nil {
-			return err
-		}
-		agentID, err = browserAgentRandomUUID()
-		if err != nil {
-			return err
-		}
-		accountID, profileID = pairing.accountID, pairing.profileID
-		tokenHash := sha256.Sum256([]byte(rawToken))
-		var storedHash []byte
-		var storedProfile string
-		var storedExpiry time.Time
-		if err := s.db.QueryRowContext(ctx, `
-SELECT profile_id, pairing_code_hash, expires_at
-FROM chatgpt_browser_agent_pairings
-WHERE account_id=$1`, accountID).Scan(&storedProfile, &storedHash, &storedExpiry); err != nil {
-			return errors.New("Browser Agent pairing code is no longer valid")
-		}
-		if storedProfile != profileID || time.Now().After(storedExpiry) || subtle.ConstantTimeCompare(storedHash, hash[:]) != 1 {
-			return errors.New("Browser Agent pairing code is invalid or expired")
-		}
 		tx, txErr := s.db.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
+		var storedHash []byte
+		var storedExpiry time.Time
+		if txErr = tx.QueryRowContext(ctx, `
+SELECT account_id, profile_id, pairing_code_hash, expires_at
+FROM chatgpt_browser_agent_pairings
+WHERE pairing_code_hash=$1
+FOR UPDATE`, hash[:]).Scan(&accountID, &profileID, &storedHash, &storedExpiry); txErr != nil {
+			_ = tx.Rollback()
+			return errors.New("Browser Agent pairing code is invalid or expired")
+		}
+		if profileID != hello.ProfileID || time.Now().After(storedExpiry) || subtle.ConstantTimeCompare(storedHash, hash[:]) != 1 {
+			_ = tx.Rollback()
+			return errors.New("Browser Agent pairing code is invalid, expired or bound to a different profile")
+		}
+		rawToken, err = browserAgentRandomToken(32)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		agentID, err = browserAgentRandomUUID()
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		tokenHash := sha256.Sum256([]byte(rawToken))
 		if _, txErr = tx.ExecContext(ctx, `
 INSERT INTO chatgpt_browser_agents
 (id, account_id, profile_id, device_id, device_token_hash, status, created_at, updated_at)
-VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, accountID, profileID, hello.DeviceID, tokenHash[:]); txErr == nil {
-			var result sql.Result
-			result, txErr = tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, hash[:])
-			if txErr == nil {
-				var affected int64
-				affected, txErr = result.RowsAffected()
-				if txErr == nil && affected != 1 {
-					txErr = errors.New("Browser Agent pairing code was already consumed")
-				}
-			}
-		}
-		if txErr != nil {
+VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, accountID, profileID, hello.DeviceID, tokenHash[:]); txErr != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("persist Browser Agent pairing: %w", txErr)
+		}
+		result, txErr := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, hash[:])
+		if txErr != nil {
+			_ = tx.Rollback()
+			return txErr
+		}
+		affected, txErr := result.RowsAffected()
+		if txErr != nil || affected != 1 {
+			_ = tx.Rollback()
+			return errors.New("Browser Agent pairing code was already consumed")
 		}
 		if txErr = tx.Commit(); txErr != nil {
 			return txErr

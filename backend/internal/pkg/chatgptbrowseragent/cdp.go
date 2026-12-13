@@ -46,7 +46,7 @@ type cdpClient struct {
 func dialCDP(ctx context.Context, endpoint string) (*cdpClient, error) {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 8 * time.Second,
-		Proxy:            http.ProxyFromEnvironment,
+		Proxy:            nil,
 	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, http.Header{})
 	if err != nil {

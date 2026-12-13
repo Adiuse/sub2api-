@@ -176,8 +176,12 @@ func (s *BrowserAgentService) ReconcileStartup(ctx context.Context) error {
 		}
 	}
 
-	pendingPairingIDs, err := collectIDs(`
-SELECT account_id
+	type pendingPairing struct {
+		accountID int64
+		expiresAt time.Time
+	}
+	pairingRows, err := s.db.QueryContext(ctx, `
+SELECT account_id, expires_at
 FROM chatgpt_browser_agent_pairings
 WHERE expires_at > NOW()
   AND account_id NOT IN (SELECT account_id FROM chatgpt_browser_agents)
@@ -185,9 +189,25 @@ WHERE expires_at > NOW()
 	if err != nil {
 		return fmt.Errorf("load pending Browser Agent pairings: %w", err)
 	}
-	for _, accountID := range pendingPairingIDs {
-		if err := s.markAccountUnavailable(ctx, accountID, "pairing_pending"); err != nil {
-			return fmt.Errorf("exclude account %d during Browser Agent pairing: %w", accountID, err)
+	pendingPairings := make([]pendingPairing, 0)
+	for pairingRows.Next() {
+		var pairing pendingPairing
+		if err := pairingRows.Scan(&pairing.accountID, &pairing.expiresAt); err != nil {
+			_ = pairingRows.Close()
+			return err
+		}
+		pendingPairings = append(pendingPairings, pairing)
+	}
+	if err := pairingRows.Err(); err != nil {
+		_ = pairingRows.Close()
+		return err
+	}
+	if err := pairingRows.Close(); err != nil {
+		return err
+	}
+	for _, pairing := range pendingPairings {
+		if err := s.markAccountUnavailableUntil(ctx, pairing.accountID, "pairing_pending", pairing.expiresAt); err != nil {
+			return fmt.Errorf("exclude account %d during Browser Agent pairing: %w", pairing.accountID, err)
 		}
 	}
 
@@ -218,6 +238,14 @@ WHERE a.deleted_at IS NULL
 // The repository implementation uses a reason-scoped update so it cannot
 // overwrite another scheduler block (for example a rate-limit or quota block).
 func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accountID int64, reason string) error {
+	until := browserAgentUnavailableUntil
+	if reason == "pairing_pending" {
+		until = time.Now().Add(browserAgentPairingTTL)
+	}
+	return s.markAccountUnavailableUntil(ctx, accountID, reason, until)
+}
+
+func (s *BrowserAgentService) markAccountUnavailableUntil(ctx context.Context, accountID int64, reason string, until time.Time) error {
 	if s == nil || s.accountRepo == nil || accountID <= 0 {
 		return errors.New("Browser Agent account availability repository is not configured")
 	}
@@ -232,10 +260,6 @@ func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accoun
 		reason = reason[:80]
 	}
 	scopedReason := browserAgentUnavailableReasonPrefix + reason
-	until := browserAgentUnavailableUntil
-	if reason == "pairing_pending" {
-		until = time.Now().Add(browserAgentPairingTTL)
-	}
 	if repo, ok := s.accountRepo.(browserAgentAvailabilityRepository); ok {
 		return repo.SetBrowserAgentUnavailable(ctx, accountID, until, scopedReason)
 	}
@@ -354,7 +378,7 @@ VALUES ($1, $2, $3, $4, $5)`, accountID, profileID, adminID, hash[:], expiresAt)
 	if old != nil {
 		old.close()
 	}
-	if err := s.markAccountUnavailable(ctx, accountID, "pairing_pending"); err != nil {
+	if err := s.markAccountUnavailableUntil(ctx, accountID, "pairing_pending", expiresAt); err != nil {
 		_, _ = s.db.ExecContext(context.Background(), `
 DELETE FROM chatgpt_browser_agent_pairings
 WHERE account_id=$1 AND created_by_admin_id=$2

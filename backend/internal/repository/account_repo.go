@@ -2736,7 +2736,11 @@ func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id i
 		} else {
 			state.State = encodedState
 		}
-		state.State = strings.TrimPrefix(reason, "browser_agent:")
+		desiredState := strings.TrimPrefix(reason, "browser_agent:")
+		if state.State == desiredState && currentUntil.Valid && !currentUntil.Time.Before(until) {
+			return nil
+		}
+		state.State = desiredState
 	} else {
 		state.PreviousReason = currentReason.String
 		if currentUntil.Valid {

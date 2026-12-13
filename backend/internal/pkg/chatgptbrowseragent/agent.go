@@ -442,7 +442,7 @@ func (a *Agent) createPageTarget(ctx context.Context, hidden bool) (string, erro
 		}
 		if err := a.cdp.command(ctx, "", "Browser.setWindowBounds", map[string]any{
 			"windowId": window.WindowID,
-			"bounds": map[string]any{"windowState": "minimized"},
+			"bounds":   map[string]any{"windowState": "minimized"},
 		}, nil); err != nil {
 			return "", fmt.Errorf("minimize background browser window: %w", err)
 		}
@@ -833,9 +833,9 @@ func sanitizeError(value string) string {
 	var builder strings.Builder
 	for _, character := range strings.TrimSpace(value) {
 		if character < 32 || character == 127 {
-			builder.WriteByte(' ')
+			_ = builder.WriteByte(' ')
 		} else {
-			builder.WriteRune(character)
+			_, _ = builder.WriteRune(character)
 		}
 	}
 	value = strings.TrimSpace(builder.String())
@@ -926,10 +926,7 @@ func (a *Agent) releaseProfileLock() {
 		return
 	}
 	a.lockOnce.Do(func() {
-		if err := releaseProfileLock(a.profileLock); err != nil {
-			// The profile lock is best-effort on shutdown; the OS releases it
-			// automatically when the Agent process exits.
-		}
+		_ = releaseProfileLock(a.profileLock)
 		a.profileLock = nil
 	})
 }

@@ -130,10 +130,12 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		}
 		if ctx.Err() != nil { return nil }
 		select { case <-agent.done: return errRemoteBrowserExited; default: }
-		if !hasCredential && remote.PairingCode != "" {
-			return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", err)
+		if errors.Is(err, errRemoteCredentialRejected) {
+			if !hasCredential && remote.PairingCode != "" {
+				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", err)
+			}
+			return err
 		}
-		if errors.Is(err, errRemoteCredentialRejected) { return err }
 		if err == nil { backoff = remote.ReconnectMin }
 		if sleepContext(ctx, backoff) != nil { return nil }
 		backoff *= 2

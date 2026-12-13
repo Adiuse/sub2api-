@@ -6,9 +6,11 @@ CREATE TABLE IF NOT EXISTS chatgpt_browser_agents (
     account_id BIGINT NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
     profile_id VARCHAR(32) NOT NULL,
     device_id VARCHAR(128) NOT NULL,
+    device_public_key BYTEA NOT NULL,
     device_token_hash BYTEA NOT NULL UNIQUE,
+    created_by_admin_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     status VARCHAR(32) NOT NULL DEFAULT 'pending_identity',
-    chatgpt_user_id TEXT,
+    chatgpt_user_id_hash BYTEA,
     chatgpt_email TEXT,
     chatgpt_name TEXT,
     last_seen_at TIMESTAMPTZ,
@@ -31,7 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_chatgpt_browser_agents_status
 CREATE TABLE IF NOT EXISTS chatgpt_browser_agent_pairings (
     account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     profile_id VARCHAR(32) NOT NULL,
+    created_by_admin_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     pairing_code_hash BYTEA NOT NULL UNIQUE,
+    failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts BETWEEN 0 AND 5),
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

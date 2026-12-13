@@ -3,15 +3,19 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +44,7 @@ type BrowserAgentStatus struct {
 	AccountID     int64      `json:"account_id"`
 	ProfileID     string     `json:"profile_id"`
 	Status        string     `json:"status"`
-	ChatGPTUserID string     `json:"chatgpt_user_id,omitempty"`
+	IdentityFingerprint string     `json:"identity_fingerprint,omitempty"`
 	Email         string     `json:"email,omitempty"`
 	Name          string     `json:"name,omitempty"`
 	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
@@ -55,6 +59,11 @@ type browserAgentFrame struct {
 	AgentToken     string            `json:"agent_token,omitempty"`
 	ProfileID      string            `json:"profile_id,omitempty"`
 	DeviceID       string            `json:"device_id,omitempty"`
+	PublicKey      string            `json:"public_key,omitempty"`
+	Nonce          string            `json:"nonce,omitempty"`
+	Timestamp      int64             `json:"timestamp,omitempty"`
+	Signature      string            `json:"signature,omitempty"`
+	ExpiresAt      int64             `json:"expires_at,omitempty"`
 	AccountID      int64             `json:"account_id,omitempty"`
 	ExpectedUserID string            `json:"expected_user_id,omitempty"`
 	Identity       *browserAgentIdentity `json:"identity,omitempty"`
@@ -75,10 +84,15 @@ type browserAgentIdentity struct {
 }
 
 type browserAgentSession struct {
-	conn      *websocket.Conn
-	accountID int64
-	agentID   string
-	profileID string
+	conn                *websocket.Conn
+	accountID           int64
+	agentID             string
+	profileID           string
+	adminID             int64
+	publicKey           ed25519.PublicKey
+	identityNonce       string
+	identityNonceExpiry time.Time
+	identityID          string
 	writeMu   sync.Mutex
 	pendingMu sync.Mutex
 	pending   map[string]chan browserAgentFrame
@@ -90,24 +104,40 @@ type browserAgentSession struct {
 
 type BrowserAgentService struct {
 	db          *sql.DB
-	accountRepo AccountRepository
-	mu          sync.RWMutex
+	accountRepo      AccountRepository
+	identityHashKey []byte
+	mu               sync.RWMutex
 	sessions    map[int64]*browserAgentSession
 }
 
-func NewBrowserAgentService(db *sql.DB, accountRepo AccountRepository) *BrowserAgentService {
+func NewBrowserAgentService(db *sql.DB, accountRepo AccountRepository, identityHashKey []byte) *BrowserAgentService {
+	key := append([]byte(nil), identityHashKey...)
 	return &BrowserAgentService{
-		db:          db,
-		accountRepo: accountRepo,
-		sessions:    make(map[int64]*browserAgentSession),
+		db: db, accountRepo: accountRepo, identityHashKey: key,
+		sessions: make(map[int64]*browserAgentSession),
 	}
 }
 
-func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64, profileID string) (*BrowserAgentPairing, error) {
+func (s *BrowserAgentService) hashIdentityID(userID string) []byte {
+	if s == nil || len(s.identityHashKey) < 32 || strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	mac := hmac.New(sha256.New, s.identityHashKey)
+	_, _ = mac.Write([]byte("sub2api/chatgpt-browser-agent/identity/v1\x00"))
+	_, _ = mac.Write([]byte(userID))
+	return mac.Sum(nil)
+}
+
+func browserAgentIdentityFingerprint(hash []byte) string {
+	if len(hash) == 0 { return "" }
+	return hex.EncodeToString(hash)
+}
+
+func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64, profileID string, adminID int64) (*BrowserAgentPairing, error) {
 	if s == nil || s.db == nil || s.accountRepo == nil {
 		return nil, errors.New("Browser Agent service is not configured")
 	}
-	if accountID <= 0 || !validBrowserAgentProfile(profileID) {
+	if accountID <= 0 || adminID <= 0 || !validBrowserAgentProfile(profileID) || len(s.identityHashKey) < 32 {
 		return nil, errors.New("a valid account ID and browser profile are required")
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
@@ -131,15 +161,22 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id = $1", accountID); err != nil {
+	var existingOwner int64
+	ownerErr := tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agents WHERE account_id=$1", accountID).Scan(&existingOwner)
+	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) { return nil, ownerErr }
+	if ownerErr == nil && existingOwner != adminID { return nil, errors.New("this Browser Agent binding belongs to another administrator") }
+	ownerErr = tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agent_pairings WHERE account_id=$1", accountID).Scan(&existingOwner)
+	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) { return nil, ownerErr }
+	if ownerErr == nil && existingOwner != adminID { return nil, errors.New("this Browser Agent pairing belongs to another administrator") }
+	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id = $1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return nil, fmt.Errorf("invalidate previous Browser Agent binding: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id = $1", accountID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id = $1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO chatgpt_browser_agent_pairings (account_id, profile_id, pairing_code_hash, expires_at)
-VALUES ($1, $2, $3, $4)`, accountID, profileID, hash[:], expiresAt); err != nil {
+INSERT INTO chatgpt_browser_agent_pairings (account_id, profile_id, created_by_admin_id, pairing_code_hash, expires_at)
+VALUES ($1, $2, $3, $4, $5)`, accountID, profileID, adminID, hash[:], expiresAt); err != nil {
 		return nil, fmt.Errorf("persist Browser Agent pairing: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -179,29 +216,30 @@ func browserAgentRandomToken(bytesCount int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(value), nil
 }
 
-func (s *BrowserAgentService) Status(ctx context.Context, accountID int64) (*BrowserAgentStatus, error) {
+func (s *BrowserAgentService) Status(ctx context.Context, accountID int64, adminID int64) (*BrowserAgentStatus, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("Browser Agent service is not configured")
 	}
-	if accountID <= 0 {
-		return nil, errors.New("invalid account ID")
+	if accountID <= 0 || adminID <= 0 {
+		return nil, errors.New("invalid account or administrator ID")
 	}
 	var status BrowserAgentStatus
+	var identityHash []byte
 	var lastSeen, lease sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
 SELECT id::text, account_id, profile_id, status,
-       COALESCE(chatgpt_user_id, ''), COALESCE(chatgpt_email, ''), COALESCE(chatgpt_name, ''),
+       COALESCE(chatgpt_user_id_hash, ''::bytea), COALESCE(chatgpt_email, ''), COALESCE(chatgpt_name, ''),
        last_seen_at, lease_expires_at
-FROM chatgpt_browser_agents WHERE account_id = $1`, accountID).Scan(
+FROM chatgpt_browser_agents WHERE account_id = $1 AND created_by_admin_id=$2`, accountID).Scan(
 		&status.AgentID, &status.AccountID, &status.ProfileID, &status.Status,
-		&status.ChatGPTUserID, &status.Email, &status.Name, &lastSeen, &lease,
+		&identityHash, &status.Email, &status.Name, &lastSeen, &lease,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		var profileID string
 		var expiresAt time.Time
 		pairErr := s.db.QueryRowContext(ctx, `
 SELECT profile_id, expires_at FROM chatgpt_browser_agent_pairings
-WHERE account_id=$1 AND expires_at>NOW()`, accountID).Scan(&profileID, &expiresAt)
+WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID).Scan(&profileID, &expiresAt)
 		if errors.Is(pairErr, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -216,6 +254,7 @@ WHERE account_id=$1 AND expires_at>NOW()`, accountID).Scan(&profileID, &expiresA
 	if err != nil {
 		return nil, err
 	}
+	status.IdentityFingerprint = browserAgentIdentityFingerprint(identityHash)
 	if lastSeen.Valid {
 		value := lastSeen.Time
 		status.LastSeenAt = &value
@@ -256,18 +295,26 @@ func (s *BrowserAgentService) IsAvailable(accountID int64) bool {
 	return session != nil && session.ready.Load() && time.Since(time.Unix(0, session.lastBeat.Load())) <= browserAgentLeaseTTL
 }
 
-func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int64, expectedUserID string) error {
+func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int64, adminID int64, identityFingerprint string) error {
 	if s == nil || s.db == nil {
 		return errors.New("Browser Agent service is not configured")
 	}
-	expectedUserID = strings.TrimSpace(expectedUserID)
-	if accountID <= 0 || expectedUserID == "" || len(expectedUserID) > 256 || strings.ContainsAny(expectedUserID, "\r\n\x00") {
-		return errors.New("a valid ChatGPT user ID is required for explicit confirmation")
+	identityFingerprint = strings.TrimSpace(identityFingerprint)
+	providedHash, decodeErr := hex.DecodeString(identityFingerprint)
+	if accountID <= 0 || adminID <= 0 || decodeErr != nil || len(providedHash) != sha256.Size {
+		return errors.New("a valid detected ChatGPT identity fingerprint is required")
+	}
+	var storedHash []byte
+	err := s.db.QueryRowContext(ctx, `
+SELECT chatgpt_user_id_hash FROM chatgpt_browser_agents
+WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'`, accountID, adminID).Scan(&storedHash)
+	if err != nil || subtle.ConstantTimeCompare(storedHash, providedHash) != 1 {
+		return errors.New("the detected ChatGPT identity is not awaiting confirmation or the fingerprint does not match")
 	}
 	result, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET status='active', updated_at=NOW()
-WHERE account_id=$1 AND status='pending_confirmation' AND chatgpt_user_id=$2`, accountID, expectedUserID)
+WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation' AND chatgpt_user_id_hash=$3`, accountID, adminID, storedHash)
 	if err != nil {
 		return err
 	}
@@ -276,21 +323,21 @@ WHERE account_id=$1 AND status='pending_confirmation' AND chatgpt_user_id=$2`, a
 		return err
 	}
 	if affected == 0 {
-		return errors.New("the detected ChatGPT identity is not awaiting confirmation or does not match the requested user ID")
+		return errors.New("the detected ChatGPT identity changed before confirmation; refresh status and retry")
 	}
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
-	if session != nil {
-		if err := session.write(browserAgentFrame{Type: "bind", AccountID: accountID, ProfileID: session.profileID, ExpectedUserID: expectedUserID}); err != nil {
+	if session != nil && session.identityID != "" {
+		if err := session.write(browserAgentFrame{Type: "bind", AccountID: accountID, ProfileID: session.profileID, ExpectedUserID: session.identityID}); err != nil {
 			return fmt.Errorf("identity was persisted but the connected Agent did not receive the binding; it will receive it on reconnect: %w", err)
 		}
 	}
 	return nil
 }
 
-func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64) error {
-	if s == nil || s.db == nil || accountID <= 0 {
+func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, adminID int64) error {
+	if s == nil || s.db == nil || accountID <= 0 || adminID <= 0 {
 		return errors.New("invalid Browser Agent revoke request")
 	}
 	s.mu.Lock()
@@ -300,10 +347,10 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64) error
 	if session != nil {
 		session.close()
 	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1", accountID); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1", accountID); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return err
 	}
 	return s.clearAccountUnavailable(ctx, accountID)

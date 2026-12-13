@@ -133,6 +133,9 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 			return nil, fmt.Errorf("resolve user config directory: %w", err)
 		}
 	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, fmt.Errorf("create browser agent config root: %w", err)
+	}
 	profileDir, err := ensureProfileDir(root, config.Browser, config.Profile)
 	if err != nil {
 		return nil, err
@@ -352,8 +355,9 @@ func devToolsWebSocketURL(port int) (string, error) {
 	client := &http.Client{
 		Timeout: 1500 * time.Millisecond,
 		Transport: &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{Timeout: time.Second}).DialContext,
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext:       (&net.Dialer{Timeout: time.Second}).DialContext,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

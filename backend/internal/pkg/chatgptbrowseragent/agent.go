@@ -90,6 +90,7 @@ type ResponseEvent struct {
 
 type wireRequest struct {
 	RequestID  string            `json:"request_id"`
+	OperationID OperationID      `json:"operation_id"`
 	Method     string            `json:"method"`
 	Path       string            `json:"path"`
 	Headers    map[string]string `json:"headers"`
@@ -613,6 +614,9 @@ func (a *Agent) dispatchEvents() {
 }
 
 func (a *Agent) Fetch(ctx context.Context, request Request, emit func(ResponseEvent) error) error {
+	if a == nil {
+		return errors.New("browser agent is nil")
+	}
 	var operation OperationID
 	switch {
 	case request.Method == http.MethodGet && request.Path == "/backend-api/models":
@@ -668,7 +672,7 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 		close(waiter.done)
 	}()
 
-	input := wireRequest{RequestID: requestID, Method: request.Method, Path: request.Path, Headers: request.Headers}
+	input := wireRequest{RequestID: requestID, OperationID: request.OperationID, Method: request.Method, Path: request.Path, Headers: request.Headers}
 	if len(request.Body) > 0 {
 		input.BodyBase64 = base64.StdEncoding.EncodeToString(request.Body)
 	}
@@ -774,9 +778,18 @@ try {
     if (value !== null) responseHeaders[name] = value;
   }
   emit("headers", {status: response.status, headers: responseHeaders});
-  if (response.body === null) {
-    const text = await response.text();
-    emitText(text);
+  if (input.operation_id === "identity.session.read" || input.operation_id === "identity.profile.read") {
+    const raw = await response.text();
+    let root;
+    try { root = JSON.parse(raw); } catch (_) { throw new Error("identity response is not valid JSON"); }
+    const user = root && (root.user || root.account || root.profile || root);
+    const id = user && (user.id || user.user_id || user.userId || user.account_id);
+    if (typeof id !== "string" || !id.trim() || id.length > 256) throw new Error("identity response has no stable user ID");
+    const email = user.email && typeof user.email === "string" && user.email.length <= 320 ? user.email : "";
+    const name = user.name && typeof user.name === "string" && user.name.length <= 128 ? user.name : "";
+    emitText(JSON.stringify({id: id.trim(), email, name}));
+  } else if (response.body === null) {
+    emitText(await response.text());
   } else {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

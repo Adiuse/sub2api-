@@ -29,6 +29,7 @@ const (
 	bindingName         = "__sub2apiAgentEmit"
 	maxRequestBodyBytes = 16 << 20
 	maxRequestHeader    = 64 << 10
+	maxConcurrentBrowserRequests = 4
 )
 
 var (
@@ -111,6 +112,8 @@ type Agent struct {
 	visibleSession string
 	hiddenSession  string
 	requestsMu     sync.RWMutex
+	originMu       sync.Mutex
+	requestSlots   chan struct{}
 	requests       map[string]*requestWaiter
 	closeOnce      sync.Once
 }
@@ -187,6 +190,7 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		processDone: make(chan error, 1),
 		done:        make(chan struct{}),
 		requests:    make(map[string]*requestWaiter),
+		requestSlots: make(chan struct{}, maxConcurrentBrowserRequests),
 	}
 	go func() {
 		a.processDone <- command.Wait()
@@ -496,6 +500,8 @@ func (a *Agent) waitForDocumentReady(ctx context.Context, session string) error 
 }
 
 func (a *Agent) ensureChatGPTOrigin(ctx context.Context) error {
+	a.originMu.Lock()
+	defer a.originMu.Unlock()
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
@@ -593,6 +599,14 @@ func (a *Agent) Fetch(ctx context.Context, request Request, emit func(ResponseEv
 	}
 	if a == nil || a.cdp == nil || a.hiddenSession == "" {
 		return errors.New("browser agent is not ready")
+	}
+	select {
+	case a.requestSlots <- struct{}{}:
+		defer func() { <-a.requestSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.done:
+		return errors.New("browser process exited")
 	}
 	if err := a.ensureChatGPTOrigin(ctx); err != nil {
 		return err
@@ -709,7 +723,7 @@ try {
   emit("headers", {status: response.status, headers: responseHeaders});
   if (response.body === null) {
     const text = await response.text();
-    for (let i = 0; i < text.length; i += 4096) emit("chunk", {data: text.slice(i, i + 4096)});
+    emitText(text);
   } else {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -717,10 +731,10 @@ try {
       const part = await reader.read();
       if (part.done) break;
       const text = decoder.decode(part.value, {stream: true});
-      for (let i = 0; i < text.length; i += 4096) emit("chunk", {data: text.slice(i, i + 4096)});
+      emitText(text);
     }
     const tail = decoder.decode();
-    if (tail) emit("chunk", {data: tail});
+    if (tail) emitText(tail);
   }
   emit("done");
 } catch (error) {
@@ -757,9 +771,12 @@ func validateRequest(request Request) (Request, error) {
 	if len(request.Body) > maxRequestBodyBytes {
 		return Request{}, errors.New("browser request body exceeds the 16 MiB limit")
 	}
+	if len(request.Path) > 4096 {
+		return Request{}, errors.New("browser request path exceeds the 4 KiB limit")
+	}
 	parsed, err := url.ParseRequestURI(request.Path)
 	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" ||
-		!strings.HasPrefix(parsed.Path, "/backend-api/") || strings.ContainsRune(request.Path, 92) {
+		!strings.HasPrefix(parsed.Path, "/backend-api/") || strings.ContainsRune(parsed.Path, 92) || containsForbiddenControl(parsed.Path) {
 		return Request{}, errors.New("browser request must target a ChatGPT backend-api path")
 	}
 	for _, segment := range strings.Split(parsed.Path, "/") {
@@ -804,15 +821,16 @@ func filterResponseHeaders(headers map[string]string) map[string]string {
 func sanitizeError(value string) string {
 	var builder strings.Builder
 	for _, character := range strings.TrimSpace(value) {
-		if character == 0 || character == 10 || character == 13 {
+		if character < 32 || character == 127 {
 			builder.WriteByte(' ')
 		} else {
 			builder.WriteRune(character)
 		}
 	}
 	value = strings.TrimSpace(builder.String())
-	if len(value) > 256 {
-		value = value[:256]
+	runes := []rune(value)
+	if len(runes) > 256 {
+		value = string(runes[:256])
 	}
 	if value == "" {
 		return "request failed"
@@ -822,7 +840,7 @@ func sanitizeError(value string) string {
 
 func containsForbiddenControl(value string) bool {
 	for _, character := range value {
-		if character == 0 || character == 10 || character == 13 {
+		if character < 32 || character == 127 {
 			return true
 		}
 	}

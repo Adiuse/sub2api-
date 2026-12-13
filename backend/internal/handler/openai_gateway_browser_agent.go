@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -151,7 +152,10 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
-	secure := c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+	secure := c.Request.TLS != nil
+	if !secure && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https") {
+		secure = browserAgentTrustedProxy(c.Request, h.cfg)
+	}
 	if !secure {
 		host := c.Request.Host
 		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
@@ -170,5 +174,40 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
-	_ = h.gatewayService.BrowserAgent().ServeConnection(ctx, conn)
+	if err := h.gatewayService.BrowserAgent().ServeConnection(ctx, conn); err != nil {
+		message := strings.TrimSpace(err.Error())
+		message = strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 { return ' ' }
+			return r
+		}, message)
+		if len(message) > 256 { message = message[:256] }
+		_ = conn.WriteJSON(gin.H{"type": "error", "error": message})
+	}
+}
+
+func browserAgentTrustedProxy(request *http.Request, cfg *config.Config) bool {
+	if request == nil || cfg == nil || len(cfg.Server.TrustedProxies) == 0 {
+		return false
+	}
+	host, _, err := net.SplitHostPort(request.RemoteAddr)
+	if err != nil {
+		host = strings.Trim(request.RemoteAddr, "[]")
+	}
+	remoteIP := net.ParseIP(host)
+	if remoteIP == nil {
+		return false
+	}
+	for _, entry := range cfg.Server.TrustedProxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" { continue }
+		if strings.Contains(entry, "/") {
+			_, network, parseErr := net.ParseCIDR(entry)
+			if parseErr == nil && network.Contains(remoteIP) { return true }
+			continue
+		}
+		if trustedIP := net.ParseIP(entry); trustedIP != nil && trustedIP.Equal(remoteIP) {
+			return true
+		}
+	}
+	return false
 }

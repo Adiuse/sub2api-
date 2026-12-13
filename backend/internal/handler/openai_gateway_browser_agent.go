@@ -1,13 +1,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -170,11 +170,5 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
-	if err := h.gatewayService.BrowserAgent().ServeConnection(ctx, conn); err != nil {
-		// Never log handshake frames, pairing codes, device tokens or browser
-		// response content. The service error contains only a bounded reason.
-		h.gatewayService.LogBrowserAgentDisconnect(err)
-	}
+	_ = h.gatewayService.BrowserAgent().ServeConnection(ctx, conn)
 }
-
-var _ = time.Second

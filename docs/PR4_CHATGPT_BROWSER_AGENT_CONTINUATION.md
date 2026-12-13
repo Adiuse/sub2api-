@@ -6,6 +6,7 @@
 **PR head at audit:** `aeae11f392e37c30e3696e6a05ff22962f998677`  
 **Companion prototype branch:** `feat/pr4-chatgpt-browser-agent`  
 **Audit date:** 2026-12-13  
+**Implementation status reviewed at:** `e8fbb0bb98301b1c7d9c1b6351ca10ce2dcac8bf`  
 **Document status:** Continuation specification and implementation plan; not a claim that end-to-end integration is complete.
 
 ---
@@ -26,11 +27,17 @@ The target user experience is:
 
 The initial vertical slice should support authenticated model discovery and text conversation streaming. File uploads and other Web capabilities must be added only after the text path is reliable and separately tested.
 
-## 2. Repository and PR state at the audit
+## 2. Repository and PR state
 
-PR #4 is open and remains a Draft. Its current head is `feat/v7-web-api-compatibility` at `aeae11f392e37c30e3696e6a05ff22962f998677`.
+PR #4 remains a draft on `feat/v7-web-api-compatibility`. The original audit reviewed `aeae11f392e37c30e3696e6a05ff22962f998677`. The local prototype from the companion branch `feat/pr4-chatgpt-browser-agent` has since been integrated into PR4. The reviewed implementation baseline is `e8fbb0bb98301b1c7d9c1b6351ca10ce2dcac8bf`.
 
-The local Browser Agent prototype exists on the separate branch `feat/pr4-chatgpt-browser-agent`. That branch was found in the repository, but it is not the head branch of PR #4 and no PR associated with that branch was found during this audit. The prototype must therefore be integrated into PR #4 deliberately; its presence on the companion branch must not be reported as code already included in PR #4.
+| Commit | Completed work |
+| --- | --- |
+| [`d49e5220`](https://github.com/Adiuse/sub2api-/commit/d49e5220b23b0cfaa13caaeeda93ed5a063b8181) | Integrated local Browser Agent package, CLI and prototype tests. |
+| [`3186ea17`](https://github.com/Adiuse/sub2api-/commit/3186ea1728f534e064003b13a6e907e44f0dec78) | Rejected URL fragments and unsafe profile lock files. |
+| [`e8fbb0bb`](https://github.com/Adiuse/sub2api-/commit/e8fbb0bb98301b1c7d9c1b6351ca10ce2dcac8bf) | Added multi-profile local process supervision and bounded shutdown. |
+
+These commits are in PR4's actual implementation branch. They do not yet constitute Gateway integration or live end-to-end acceptance.
 
 ### Important existing implementation boundary
 
@@ -45,6 +52,12 @@ The current PR4 Admin UI and native launcher prepare a local ChatGPT login and b
 ## 3. Primary architecture: Method 2 — HTTP in Browser Context
 
 Method 2 is the primary target architecture.
+
+| Method | Decision |
+| --- | --- |
+| DOM automation | Rejected: depends on selectors, UI changes and page extraction. |
+| HTTP in Browser Context | Selected: browser-native requests, local session, streaming, no DOM interaction. |
+| Independent HTTP client | Separate existing transport category; not the selected Browser Agent implementation. Session synchronization and renewal would require separate design. |
 
 The Agent uses the authenticated browser context to make HTTP requests directly to ChatGPT Web. It does not automate the ChatGPT interface.
 
@@ -63,11 +76,11 @@ The Agent uses the authenticated browser context to make HTTP requests directly 
 
 ### Precision about the current prototype
 
-The companion-branch prototype uses CDP as a local control channel and evaluates the browser's native page-side `fetch()` in the ChatGPT-origin page. It sets `credentials: include` and `mode: same-origin`, and reads the response body as a stream.
+The integrated prototype uses CDP as a local control channel and evaluates the browser's native page-side `fetch()` in the ChatGPT-origin page. It sets `credentials: include` and `mode: same-origin`, and reads the response body as a stream.
 
 It does **not** currently use Playwright's `BrowserContext.request` API. Both approaches can be considered browser-context HTTP approaches, but the existing implementation is CDP plus page-context `fetch()`; future work must not document it as Playwright unless the implementation is actually changed.
 
-The current request validator limits requests to `/backend-api/` paths, allows a bounded set of methods and headers, rejects caller-supplied Cookie and Authorization headers, and applies request-size limits. Response headers are filtered and `Set-Cookie` is not returned to the caller. These controls must be retained and reviewed before the Agent is exposed to a remote Gateway.
+The current local prototype request validator limits requests to `/backend-api/` paths, allows a bounded set of methods and headers, rejects caller-supplied Cookie and Authorization headers, and applies request-size limits. It is not the narrower gateway-facing typed operation registry required by section 7.6; that registry remains to be implemented. Response headers are filtered and `Set-Cookie` is not returned to the caller. These controls must be retained and reviewed before the Agent is exposed to a remote Gateway.
 
 ### Dependency and stability boundary
 
@@ -85,7 +98,16 @@ This method removes dependency on ChatGPT's DOM, HTML structure and CSS selector
 - Do not describe those settings as a complete or guaranteed fingerprint profile.
 - Keep the existing server-side TLS/uTLS fingerprint profiles separate from Browser Agent configuration.
 
-The companion prototype already follows this direction: Chromium performs the request, while the Agent can apply limited User-Agent, locale and timezone overrides through CDP. Full integration with the existing fingerprint settings UI is not implemented.
+The integrated prototype already follows this direction: Chromium performs the request, while `applyFingerprint` in `backend/internal/pkg/chatgptbrowseragent/agent.go` applies optional User-Agent, locale and timezone settings through CDP. The CLI exposes these as `--user-agent`, `--locale` and `--timezone`. These local configuration capabilities are implemented and must not be rebuilt. Integration with the existing management UI and independent configuration for each profile remain incomplete.
+
+### 4.1 Configuration and management boundary
+
+- `ChatGPTWebLoginAction.vue` already supports selecting an existing or dedicated profile and choosing Chrome, Chromium or Edge. Its profile settings currently do not configure the Browser Agent's User-Agent, locale or timezone.
+- `OpenAIDeviceRegistrationField.vue` is a Codex device registration configuration, not a Browser Agent configuration; existing server-side TLS fingerprint settings also belong to a different transport.
+- Keep Option A's native Chromium network and TLS unchanged. Map supported browser-context settings independently of Codex and server uTLS settings. Retain browser defaults when overrides are absent, validate values before starting the context, and show which settings are effective. Do not introduce unsupported device attributes or claim complete fingerprint equivalence.
+- Future profile management must support distinct validated settings for each local profile; the current multi-profile CLI copies its base configuration to each selected profile.
+
+Option B would use a separate local HTTP client with uTLS rather than native browser-context HTTP. It is not the target transport and is not to be implemented as a fallback.
 
 Option A is recorded here as the recommended implementation choice. The request to include this recommendation is not, by itself, treated as a separate explicit approval of every future fingerprint setting.
 
@@ -130,47 +152,56 @@ ChatGPT Web internal HTTP endpoints
 Agent -> Gateway -> Open WebUI
 ```
 
-The target is one local Agent service per user device, managing multiple isolated account profiles. The current prototype starts one browser/profile per Agent process. A profile manager and multi-profile lifecycle are therefore required before the target one-Agent-per-device design is complete.
+The target is one local Agent service per user device, managing multiple isolated account profiles. The integrated local supervisor already starts and supervises multiple explicitly selected isolated browser profiles from one CLI process. However, it copies the base configuration to each profile and reports only local process state. Dynamic profile activation, per-profile settings, service installation/management, verified account readiness and Gateway integration remain to be completed.
+
+### 5.1 Resource and lifecycle policy
+
+- Use one Agent service per device, with isolated persistent profiles. Keep only profiles needed for onboarding or active account routing running; close idle contexts after a configurable idle policy when no request or login flow is active. Preserve profile state locally, and report a stopped profile as unavailable until it is restarted and readiness is verified.
+- Closing the visible login window is distinct from stopping Chromium or the background context. The present implementation retains a minimized execution page; it is not page-free and does not guarantee zero rendering or zero Chromium resource use.
+- Avoid unnecessary tabs, page rendering and duplicate browser processes where compatible with profile isolation and the validated execution model. Never sacrifice account isolation or interrupt an active stream to save resources.
+- Benchmark Agent and Chromium RAM/CPU, startup latency, idle cost and streaming throughput with one and multiple profiles; record the OS, browser version, workload and active profile count. Do not give unmeasured numerical estimates.
 
 The Agent connection must be initiated outbound from the user's device. Do not require an inbound port on the user's machine. The CDP debugging endpoint must remain bound to loopback and must never be exposed to the LAN or the central server.
 
 ## 6. Implementation status
 
-Status below distinguishes code present on the companion prototype branch from code integrated into PR4 and from behavior that has not been verified in a live environment.
+Status below is tied to the reviewed PR4 implementation baseline in section 2 and separates implemented code, incomplete integration and live verification.
 
-### 6.1 Implemented in the companion prototype branch
+### 6.1 Implemented in PR4
 
 | Area | Evidence / current behavior | Status |
 | --- | --- | --- |
-| Agent package | `backend/internal/pkg/chatgptbrowseragent` | Implemented on companion branch |
-| Standalone CLI | `backend/cmd/chatgpt-browser-agent` | Implemented on companion branch |
-| Browser selection | Chrome, Chromium and Edge executable discovery on Linux | Implemented on companion branch |
-| Persistent profile | Dedicated profile directory per browser/profile name | Implemented on companion branch |
-| Profile isolation | Private directory permissions, path validation and symlink rejection | Implemented on companion branch |
-| Concurrent profile protection | Exclusive profile lock | Implemented on companion branch |
-| CDP control channel | Ephemeral debugging port, loopback-only endpoint validation | Implemented on companion branch |
-| Visible login page | Opens the genuine ChatGPT origin for user sign-in | Implemented on companion branch |
-| Background execution page | Creates a second page/window in the same profile and minimizes its window | Implemented on companion branch |
+| Agent package | `backend/internal/pkg/chatgptbrowseragent` | Implemented in PR4 |
+| Standalone CLI | `backend/cmd/chatgpt-browser-agent` | Implemented in PR4 |
+| Browser selection | Chrome, Chromium and Edge executable discovery on Linux | Implemented in PR4 |
+| Persistent profile | Dedicated profile directory per browser/profile name | Implemented in PR4 |
+| Profile isolation | Private directory permissions, path validation and symlink rejection | Implemented in PR4 |
+| Concurrent profile protection | Exclusive profile lock | Implemented in PR4 |
+| CDP control channel | Ephemeral debugging port, loopback-only endpoint validation | Implemented in PR4 |
+| Visible login page | Opens the genuine ChatGPT origin for user sign-in | Implemented in PR4 |
+| Background execution page | Creates a second page/window in the same profile and minimizes its window | Implemented in PR4 |
 | Login-window separation | Visible login window can be closed while the background execution context remains alive, provided the Agent and browser process remain running | Implemented in design/code; live behavior not yet verified here |
-| Browser-context HTTP | Page-side native `fetch()` with same-origin credentials | Implemented on companion branch |
-| DOM independence | No selector, click or page-text extraction in the fetch path | Implemented on companion branch |
-| Request controls | Method/path/header allowlists and bounded request body/header sizes | Implemented on companion branch |
-| Response controls | Response-header allowlist; cookies are not returned | Implemented on companion branch |
-| Streaming primitive | Response chunks are emitted through the Agent callback | Implemented on companion branch |
-| Cancellation | Browser-side AbortController and context cancellation path | Implemented on companion branch |
-| Per-profile request concurrency | Local limit of four in-flight browser requests per Agent instance | Implemented on companion branch |
-| Limited browser settings | User-Agent, locale and timezone overrides | Implemented on companion branch |
+| Browser-context HTTP | Page-side native `fetch()` with same-origin credentials | Implemented in PR4 |
+| DOM independence | No selector, click or page-text extraction in the fetch path | Implemented in PR4 |
+| Request controls | Method/path/header allowlists and bounded request body/header sizes | Implemented in PR4 |
+| Response controls | Response-header allowlist; cookies are not returned | Implemented in PR4 |
+| Streaming primitive | Response chunks are emitted through the Agent callback | Implemented in PR4 |
+| Cancellation | Browser-side AbortController and context cancellation path | Implemented in PR4 |
+| Per-profile request concurrency | Local limit of four in-flight browser requests per Agent instance | Implemented in PR4 |
+| Browser settings | User-Agent, locale and timezone overrides through CDP and CLI | Implemented in PR4 |
+| Local multi-profile supervision | `local_supervisor.go`, `RunLocalProfiles`; multiple selected profiles, independent process status, bounded shutdown | Implemented in PR4; not Gateway-managed |
+| Existing management UI | Current/dedicated profiles, browser selection and local login launcher | Implemented in PR4; not connected to Agent |
+| URL and lock hardening | URL fragment rejection and unsafe profile lock rejection | Implemented in PR4 |
 | Unit-test coverage | Tests exist for profile locking, configuration validation, profile isolation, loopback CDP arguments, request validation, fetch expression and response-header filtering | Tests present; execution result not established by this document |
 
-These are local Agent foundations only. They do not prove a successful ChatGPT login, an authenticated live request, Gateway connectivity or end-to-end Open WebUI streaming.
+These are local Agent foundations only. At the status review, the Security Scan workflow for `e8fbb0bb` completed successfully and CI was in progress; this is not a claim that all tests passed. The implementation does not yet prove a successful ChatGPT login, an authenticated live request, Gateway connectivity or end-to-end Open WebUI streaming.
 
 ### 6.2 Not yet implemented or not yet verified
 
 | Area | Remaining work | Status |
 | --- | --- | --- |
-| PR integration | Bring the reviewed Agent prototype into PR #4's actual head branch without overwriting unrelated PR4 work | Not integrated |
-| Agent service lifecycle | Run and supervise one local Agent service per device | Incomplete |
-| Multi-profile manager | Manage multiple isolated account profiles from one Agent service | Not implemented |
+| Agent service lifecycle | Install/manage the background device service, including restart and shutdown; local CLI supervision already exists | Incomplete |
+| Multi-profile lifecycle | Add dynamic activation, distinct settings per profile, account readiness and idle lifecycle to the existing local supervisor | Incomplete |
 | Secure pairing | One-time, expiring device pairing and explicit user consent | Not implemented |
 | Agent authentication | Device-scoped credentials, rotation, revocation and secure local storage | Not implemented |
 | Outbound connection | Authenticated WSS channel from Agent to Gateway | Not implemented |
@@ -185,8 +216,9 @@ These are local Agent foundations only. They do not prove a successful ChatGPT l
 | End-to-end SSE | Relay Agent chunks through Gateway with correct OpenAI-compatible event framing and terminal events | Not implemented |
 | Admin UI | Pair Agent, select profile, verify identity, show online/offline/expired state and safely unbind | Not implemented |
 | Existing login action | Replace or extend login-preparation-only behavior so it can start the actual Agent onboarding flow | Not integrated |
-| Fingerprint settings | Define a safe mapping for supported browser settings; do not reuse server uTLS profiles | Incomplete |
+| Browser settings UI | Connect the existing supported User-Agent, locale and timezone settings to profile management; keep Codex and server uTLS configuration separate | Not integrated |
 | Cross-platform support | Windows and macOS packaging, lifecycle and browser discovery | Not implemented; current prototype is Linux-only |
+| Exact operation registry and identity checks | Implement typed operation registry and sanitized identity projection per sections 7.5–7.7; verify endpoint contracts in live acceptance | Specification added, code not implemented |
 | Live browser acceptance | Real sign-in, model discovery and a real streamed request using an authorized test account | Not verified |
 | Operational benchmarks | Measure RAM, CPU, startup time and behavior with multiple profiles on supported hardware | Not measured |
 | Security and regression suite | Agent/Gateway threat review, integration tests, race tests, reconnect tests and regression suite | Not completed |
@@ -194,7 +226,7 @@ These are local Agent foundations only. They do not prove a successful ChatGPT l
 ### 6.3 Current PR4 behavior that must not be misreported
 
 - PR4's current ChatGPT Web service uses OAuth Bearer-token requests through the server-side HTTP upstream.
-- The separate Browser Agent prototype uses a local browser session and is not connected to that service.
+- The integrated Browser Agent uses a local browser session and is not connected to that service.
 - The current account UI supports login preparation/profile selection; it does not yet pair an Agent or prove account connectivity.
 - The current PR4 draft documentation identifies independent Web account authorization and end-to-end acceptance as gates. This continuation plan must be reconciled with those requirements rather than silently treating them as already satisfied.
 - No live ChatGPT account, model-list or generation test is claimed as passed in this document.
@@ -219,7 +251,7 @@ Define a versioned protocol over outbound WSS. At minimum it must include:
 - Agent and profile capability/status reporting;
 - account/profile binding identifiers that are not credentials;
 - request ID and account/profile routing;
-- request method, path, allowlisted headers and bounded body;
+- typed operation ID and bounded operation payload; the Agent determines the fixed method, path and allowlisted headers per sections 7.5–7.7;
 - response status, allowlisted headers, ordered body chunks and terminal event;
 - cancellation, timeout and structured error frames;
 - heartbeat, reconnect and lease expiry;
@@ -250,7 +282,6 @@ Open WebUI must continue to call the existing Sub2API-compatible endpoints. The 
 - existing account concurrency and scheduler semantics.
 
 The Agent is an internal execution transport, not a new public API for Open WebUI.
-
 
 ### 7.5 Account identity verification and binding protocol
 
@@ -388,13 +419,13 @@ Only `active` may be selected by Account Pool. A process-started or browser-open
 
 ## 8. Implementation sequence
 
-1. **Integrate and baseline the prototype.** Review the companion branch against PR4 head, bring the local Agent package and tests into PR4, resolve package/config conflicts, and record the exact integrated commit.
+1. **Integrate and baseline the prototype — code integrated.** The reviewed Agent package and tests are in PR4 (section 2). Retain the existing security controls and finish baseline verification.
 2. **Implement identity verification and the operation registry.** Add the exact `/api/auth/session` and `/backend-api/me` checks, nonce-bound Agent attestation, user confirmation, revalidation, and the typed operation allowlist in Sections 7.5–7.7. Confirm the internal endpoint schemas against an authorized live account before enabling routing.
-3. **Build the local Agent manager.** Support one device service managing multiple independent persistent profiles, graceful shutdown, profile locks and health reporting.
+3. **Complete the local Agent manager — partially implemented.** Retain existing multi-profile supervision, private profiles, profile locks and bounded shutdown. Complete background service lifecycle, per-profile settings, dynamic activation and idle policy, and distinguish process health from account readiness.
 4. **Implement secure pairing and WSS.** Add one-time pairing, device credentials, outbound authenticated connection, heartbeat, reconnect, leases and revocation.
 5. **Implement account/profile binding.** Add persistence, migrations, Admin UI, explicit consent and verified account identity. A successful browser launch alone must never create a connected account.
 6. **Add the Gateway transport adapter.** Preserve the existing Bearer transport as a distinct mode and route Browser-Agent accounts only through their paired Agent/profile.
-7. **Integrate models and text generation.** First make authenticated model discovery work; then implement a single text conversation end-to-end.
+7. **Integrate models and text generation.** First validate a single-account vertical slice: sign in, close only the foreground login window, verify the background context remains usable, perform an authenticated model-list request and stream one real text response through the Gateway. Expand to concurrent accounts only after this succeeds.
 8. **Complete SSE and failure semantics.** Verify chunk order, terminal events, cancellation, timeouts, backpressure, Agent disconnects, upstream errors and no cross-account retry after partial output.
 9. **Expand capabilities.** Add uploads and other request types only after the initial text path passes acceptance. Preserve strict path/header/body limits.
 10. **Run regression, security and resource tests.** Verify Linux first, then implement and validate Windows/macOS support if required.
@@ -417,6 +448,8 @@ The work is not complete until all of the following pass:
 12. Unit, integration, regression, race and security tests pass. Live acceptance uses an explicitly authorized test account.
 13. RAM/CPU and multi-profile behavior are measured on supported hardware; resource estimates are not presented as measured results before benchmarking.
 14. Open WebUI works through the existing Sub2API API contract without requiring Browser Agent-specific changes in Open WebUI.
+15. The management UI exposes the existing supported browser settings and correctly applies independently configured profile settings; omitted values preserve native browser defaults and server uTLS settings never affect the Browser Agent.
+16. Unneeded idle profiles can be stopped according to the configured lifecycle policy without losing persistent profile data, misreporting availability or interrupting active requests. A restarted profile must pass readiness checks before routing.
 
 ## 10. Security, reliability and operational requirements
 

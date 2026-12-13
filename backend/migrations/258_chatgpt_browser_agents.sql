@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS chatgpt_browser_agents (
     created_by_admin_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     status VARCHAR(32) NOT NULL DEFAULT 'pending_identity',
     chatgpt_user_id_hash BYTEA,
+    identity_confirmed_at TIMESTAMPTZ,
     chatgpt_email TEXT,
     chatgpt_name TEXT,
     last_seen_at TIMESTAMPTZ,

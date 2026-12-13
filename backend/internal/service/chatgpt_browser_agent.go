@@ -485,20 +485,17 @@ VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'pending_identity', NOW(), NOW())`,
 			return errors.New("Browser Agent reconnect requires its stored device credential")
 		}
 		var storedTokenHash, storedPublicKey []byte
+		var registeredDeviceID string
 		err = s.db.QueryRowContext(ctx, `
 SELECT account_id, profile_id, device_id, device_token_hash, device_public_key,
        created_by_admin_id, COALESCE(chatgpt_user_id_hash, ''::bytea)
 FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(
-			&accountID, &profileID, new(string), &storedTokenHash, &storedPublicKey,
+			&accountID, &profileID, &registeredDeviceID, &storedTokenHash, &storedPublicKey,
 			&adminID, &expectedIdentityHash,
 		)
 		if err != nil {
 			return errors.New("Browser Agent device credential is not registered")
 		}
-		// Read device_id separately so that it is compared without accepting a
-		// caller-controlled profile/device substitution.
-		var registeredDeviceID string
-		err = s.db.QueryRowContext(ctx, "SELECT device_id FROM chatgpt_browser_agents WHERE id=$1::uuid", agentID).Scan(&registeredDeviceID)
 		actualTokenHash := sha256.Sum256([]byte(rawToken))
 		if err != nil || profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||
 			subtle.ConstantTimeCompare(storedTokenHash, actualTokenHash[:]) != 1 ||

@@ -373,6 +373,10 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.PUT("/ollama-cloud-usage/settings", h.Admin.Account.UpdateOllamaCloudUsageSettings)
 		accounts.GET("/opencode-go-usage/settings", h.Admin.Account.GetOpenCodeGoUsageSettings)
 		accounts.PUT("/opencode-go-usage/settings", h.Admin.Account.UpdateOpenCodeGoUsageSettings)
+		accounts.POST("/:id/browser-agent/pairing", h.OpenAIGateway.CreateBrowserAgentPairing)
+		accounts.GET("/:id/browser-agent", h.OpenAIGateway.GetBrowserAgentStatus)
+		accounts.POST("/:id/browser-agent/confirm", h.OpenAIGateway.ConfirmBrowserAgentIdentity)
+		accounts.DELETE("/:id/browser-agent", h.OpenAIGateway.RevokeBrowserAgent)
 		accounts.GET("/:id", h.Admin.Account.GetByID)
 		accounts.GET("/:id/claude/reset-credits", h.Admin.Account.ClaudeResetCredits)
 		// Same protection as the Codex reset-quota route (admin auth, audit, compliance guard).

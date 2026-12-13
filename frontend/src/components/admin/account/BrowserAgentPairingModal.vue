@@ -126,6 +126,7 @@ const validProfile = computed(() => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(profileId.
 const statusLabel = computed(() => {
   if (!status.value) return t('admin.accounts.chatgptBrowserAgent.notPaired')
   const labels: Record<string, string> = {
+    pairing_pending: 'pairingPending',
     pending_identity: 'pendingIdentity',
     pending_confirmation: 'pendingConfirmation',
     active: 'active',

@@ -174,7 +174,7 @@ func TestOperationHeaderValidationRejectsCallerControlledHeaders(t *testing.T) {
 		{"x-oai-sentinel-token":"forbidden"},
 	} {
 		request := browserRequest{OperationID:OperationModelsList, Method:http.MethodGet, Path:"/backend-api/models", Headers:headers}
-		if _, err := validateRequest(request); err == nil {
+		if _, err := validateOperationRequest(request); err == nil {
 			t.Errorf("unsafe operation headers accepted: %#v", headers)
 		}
 	}

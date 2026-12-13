@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -137,14 +136,14 @@ func buildOperationRequest(id OperationID, body []byte, deviceID string) (browse
 		Headers:     headers,
 		Body:        append([]byte(nil), body...),
 	}
-	validated, err := validateRequest(request)
+	validated, err := validateOperationRequest(request)
 	if err != nil {
 		return browserRequest{}, operationSpec{}, err
 	}
 	return validated, spec, nil
 }
 
-func validateRequest(request browserRequest) (browserRequest, error) {
+func validateOperationRequest(request browserRequest) (browserRequest, error) {
 	spec, ok := operationSpecs[request.OperationID]
 	if !ok {
 		return browserRequest{}, fmt.Errorf("unsupported browser agent operation %q", request.OperationID)

@@ -802,6 +802,16 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 	}
 }
 
+func writeBrowserAgentFrame(conn *websocket.Conn, frame browserAgentFrame) error {
+	if conn == nil {
+		return errors.New("Browser Agent connection is nil")
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	return conn.WriteJSON(frame)
+}
+
 func readBrowserAgentFrame(conn *websocket.Conn) (browserAgentFrame, error) {
 	var frame browserAgentFrame
 	_, payload, err := conn.ReadMessage()

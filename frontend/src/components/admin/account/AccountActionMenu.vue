@@ -43,7 +43,7 @@
               {{ t('admin.accounts.createSparkShadow') }}
             </button>
             <button v-if="isOpenAIOAuthParent" @click="$emit('pair-browser-agent', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-sky-600 hover:bg-gray-100 dark:hover:bg-dark-700">
-              <Icon name="monitor" size="sm" />
+              <Icon name="link" size="sm" />
               {{ t('admin.accounts.chatgptBrowserAgent.manage') }}
             </button>
             <button v-if="supportsPrivacy" @click="$emit('set-privacy', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-emerald-600 hover:bg-gray-100 dark:hover:bg-dark-700">

@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"database/sql/driver"
 	"errors"
 	"regexp"
@@ -472,4 +473,58 @@ func (e *recordingSQLExecutor) ExecContext(ctx context.Context, query string, ar
 
 func (e *recordingSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	return nil, sql.ErrNoRows
+}
+
+
+func TestAccountRepository_BrowserAgentBlockRestoresPreviousTemporaryState(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	previousUntil := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Microsecond)
+	mock.ExpectQuery("SELECT temp_unschedulable_reason, temp_unschedulable_until").
+		WillReturnRows(sqlmock.NewRows([]string{"temp_unschedulable_reason", "temp_unschedulable_until"}).
+			AddRow("quota_cooldown", previousUntil))
+	mock.ExpectExec("UPDATE accounts").
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO scheduler_outbox").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	repo := newAccountRepositoryWithSQL(nil, captureQuerySQL{db: db}, nil)
+	err = repo.SetBrowserAgentUnavailable(context.Background(), 42, time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC), "browser_agent:agent_offline")
+	require.NoError(t, err)
+
+	state := browserAgentSchedulerBlockState{
+		State:          "agent_offline",
+		PreviousReason: "quota_cooldown",
+		PreviousUntil:  &previousUntil,
+	}
+	encoded, err := json.Marshal(state)
+	require.NoError(t, err)
+	storedReason := "browser_agent:" + string(encoded)
+
+	mock.ExpectQuery("SELECT temp_unschedulable_reason").
+		WillReturnRows(sqlmock.NewRows([]string{"temp_unschedulable_reason"}).AddRow(storedReason))
+	mock.ExpectExec("UPDATE accounts").
+		WithArgs(sqlmock.AnyArg(), "quota_cooldown", int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO scheduler_outbox").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = repo.ClearBrowserAgentUnavailable(context.Background(), 42)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountRepository_ClearTempUnschedulableDoesNotClearBrowserAgentLease(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+	err := repo.ClearTempUnschedulable(context.Background(), 42)
+
+	require.NoError(t, err)
+	require.Len(t, exec.execQueries, 1)
+	require.Contains(t, exec.execQueries[0], "temp_unschedulable_reason NOT LIKE 'browser_agent:%'")
+	require.NotContains(t, strings.Join(exec.execQueries, "\n"), "scheduler_outbox")
 }

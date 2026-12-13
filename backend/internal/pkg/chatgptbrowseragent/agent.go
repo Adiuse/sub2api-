@@ -41,7 +41,7 @@ var (
 	}
 	requestHeaderAllowlist = map[string]struct{}{
 		"accept": {}, "content-type": {}, "oai-language": {},
-		"oai-device-id": {}, "oai-session-id": {}, "x-oai-turn-trace-id": {},
+		"oai-device-id": {}, "oai-session-id": {}, "chatgpt-account-id": {}, "x-oai-turn-trace-id": {},
 		"x-conduit-token": {}, "openai-sentinel-chat-requirements-prepare-token": {},
 		"openai-sentinel-chat-requirements-token": {}, "openai-sentinel-proof-token": {},
 		"openai-sentinel-turnstile-token": {}, "x-oai-is-client-observation": {},
@@ -98,6 +98,8 @@ type Agent struct {
 	config         Config
 	profileDir     string
 	process        *exec.Cmd
+	profileLock    *os.File
+	lockOnce       sync.Once
 	processDone    chan error
 	done           chan struct{}
 	cdp            *cdpClient
@@ -130,9 +132,22 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	profileLock, err := acquireProfileLock(filepath.Join(profileDir, ".agent.lock"))
+	if err != nil {
+		return nil, err
+	}
+	keepProfileLock := false
+	defer func() {
+		if !keepProfileLock {
+			_ = releaseProfileLock(profileLock)
+		}
+	}()
 
 	marker := filepath.Join(profileDir, "DevToolsActivePort")
-	if _, err := os.Stat(marker); err == nil {
+	if info, statErr := os.Lstat(marker); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("browser debugging marker is not a regular file")
+		}
 		if port, readErr := readDevToolsPort(marker); readErr == nil {
 			if _, endpointErr := devToolsWebSocketURL(port); endpointErr == nil {
 				return nil, errors.New("this browser profile is already running with remote debugging; stop its existing agent before starting another")
@@ -157,6 +172,7 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 	a := &Agent{
 		config:      config,
 		profileDir:  profileDir,
+		profileLock: profileLock,
 		process:     command,
 		processDone: make(chan error, 1),
 		done:        make(chan struct{}),
@@ -166,6 +182,7 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		a.processDone <- command.Wait()
 		close(a.done)
 	}()
+	keepProfileLock = true
 
 	fail := func(startErr error) (*Agent, error) {
 		_ = a.Close()
@@ -282,6 +299,13 @@ func browserArgs(profileDir string) []string {
 }
 
 func readDevToolsPort(path string) (int, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("browser debugging marker is not a regular file")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
@@ -811,8 +835,10 @@ func (a *Agent) Wait(ctx context.Context) error {
 		if a.cdp != nil {
 			_ = a.cdp.Close()
 		}
+		a.releaseProfileLock()
 		return err
 	case <-a.cdp.done:
+		_ = a.Close()
 		return errors.New("browser debugging connection closed unexpectedly")
 	}
 }
@@ -837,6 +863,20 @@ func (a *Agent) Close() error {
 				closeErr = errors.New("browser agent could not stop the local browser process")
 			}
 		}
+		a.releaseProfileLock()
 	})
 	return closeErr
+}
+
+func (a *Agent) releaseProfileLock() {
+	if a == nil {
+		return
+	}
+	a.lockOnce.Do(func() {
+		if err := releaseProfileLock(a.profileLock); err != nil {
+			// The profile lock is best-effort on shutdown; the OS releases it
+			// automatically when the Agent process exits.
+		}
+		a.profileLock = nil
+	})
 }

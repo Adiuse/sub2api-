@@ -14,6 +14,7 @@ for actual generation.
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; gateway-local client function calling, JSON object/schema verification, stop sequences and visible-output token bounds; native hosted tools, audio/video and non-default sampling remain unsupported; no live-provider acceptance claimed |
+| Independent ChatGPT Web account onboarding | B01–B05 below; existing OAuth/credential/validation modules audited | Requested; blocked at authorized Web-session handoff. Ordinary ChatGPT browser sign-in alone does not authorize Sub2API. No Codex registration, browser-session extraction or simulated account connection is accepted |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); owned local portable item references can be snapshotted; opaque upstream/provider-bound references are not resolved |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
@@ -48,6 +49,60 @@ allowlist. Duplicate JSON header keys are rejected before map decoding. Web mode
 Origin and Referer are never sent to the broker. The broker itself is an
 operator-managed dependency and must be secured and monitored separately.
 No challenge solver or credential harvesting is included.
+
+
+### Independent ChatGPT Web account onboarding (B01–B05)
+
+Required user journey (distinct from the existing OpenAI/Codex account import):
+
+| ID | Required behavior | Acceptance evidence |
+| --- | --- | --- |
+| B01 | The operator selects **Add ChatGPT Account** in the Sub2API account management interface. | The account-add action identifies this as ChatGPT Web, not Codex, and starts an explicit onboarding attempt. |
+| B02 | The user's system browser opens https://chatgpt.com/. | Navigation to the genuine ChatGPT site; no embedded replica, intercepted login form or Codex authorization page. |
+| B03 | The user signs in to their own ChatGPT account on that site. | Authentication, MFA and any account/workspace selection occur on OpenAI's own site. Sub2API never asks for the ChatGPT password, OTP or browser session cookie. |
+| B04 | After authentication, the user reaches the actual ChatGPT chat interface. | Browser acceptance check with an authorized test account; merely opening the home page or receiving an OAuth identity token is not proof. |
+| B05 | The user explicitly authorizes linking the signed-in account to Sub2API for independent Web requests. | A supported authorization handoff, verified identity and Web-specific permission, server-side account persistence through existing account management, successful authenticated Web model discovery and a real Web generation request. A cancelled/expired/denied attempt creates no connected account. |
+
+#### Reuse audit and implementation gate
+
+- The existing admin account creation UI and account persistence are reusable.
+  `CreateAccountModal.vue`, `useOpenAIOAuth.ts`, `OpenAIOAuthService`,
+  the OAuth session store and PKCE/state helpers provide existing building blocks.
+  However, `internal/pkg/openai/oauth.go:OAuthClientConfigByPlatform`
+  currently selects the Codex client and enables its simplified flow.
+  The existing OpenAI account authorization flow therefore cannot be relabeled as B01–B05.
+- The previous UI session-token option is explicitly disabled in
+  `CreateAccountModal.vue` (`show-session-token-option=false` and
+  `handleValidateSessionToken` is a removed-validation stub). It is not a working
+  independent ChatGPT Web authorization or automatic browser handoff.
+- `internal/pkg/chatgptweb/client.go` and
+  `service/chatgpt_web_transport.go` can be reused for permitted Web model
+  discovery and generation, but assume a usable bearer credential already exists.
+  They do not establish a browser-to-Sub2API authorization grant. The requirements
+  broker is for request headers only; it is not a credential transfer service.
+- OpenAI's documented [Sign in with ChatGPT open-source flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+  provides independent client registration, PKCE, consent, a loopback callback,
+  and permission for eligible requests to the documented Responses API.
+  It is distinct from acquiring permission to use the browser's private ChatGPT
+  session or the Web transport. See [open-source overview](https://developers.openai.com/siwc/token-sharing-open-source)
+  and [plan usage](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites).
+  The documented plan usage is Work/Codex allowance or applicable credits;
+  it must not be advertised as private ChatGPT Web chat usage. A separate
+  Responses-only onboarding contract requires product approval and is outside
+  B01–B05 rather than an implicit fallback.
+
+**Verification gate:** ordinary login at chatgpt.com is not delegated
+authorization to a different origin. Until a supported Web-specific authorization
+grant and callback are established, B05 remains blocked and the journey is not
+implemented. Do not extract browser cookies, Web session tokens or credentials
+from the ChatGPT page, automate credential capture, substitute the Codex client,
+or mark an account connected merely because the user opened ChatGPT. No UI
+or code path should imply successful connection before verified authorization;
+cancellation, replay/CSRF, expired attempts and wrong-account handling must fail
+closed. Store only credentials explicitly granted for this integration through
+the existing account security and redaction mechanisms. Live acceptance requires
+a consenting test account and successful B01–B05 end-to-end, not only mock tests.
+
 
 ## Local storage
 

@@ -250,6 +250,14 @@ func randomHex(count int) (string, error) {
 	return fmt.Sprintf("%x", value), nil
 }
 
+func remoteHandshakeError(frame remoteFrame) error {
+	message := sanitizeRemoteError(frame.Error)
+	if frame.ErrorCode == "credential_rejected" || frame.ErrorCode == "" {
+		return fmt.Errorf("%w: %s", errRemoteCredentialRejected, message)
+	}
+	return fmt.Errorf("Browser Agent handshake is temporarily unavailable: %s", message)
+}
+
 func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {
 	pub, priv, err := decodeRemoteDeviceKeys(*credential)
 	if err != nil { return err }
@@ -274,11 +282,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	challenge, err := readRemoteFrame(conn)
 	if err != nil { return fmt.Errorf("read Browser Agent proof challenge: %w", err) }
 	if challenge.Type == "error" {
-		message := sanitizeRemoteError(challenge.Error)
-		if challenge.ErrorCode == "credential_rejected" || challenge.ErrorCode == "" {
-			return fmt.Errorf("%w: %s", errRemoteCredentialRejected, message)
-		}
-		return fmt.Errorf("Browser Agent handshake is temporarily unavailable: %s", message)
+		return remoteHandshakeError(challenge)
 	}
 	challengeType, proofType := "agent_challenge", "agent_proof"
 	if !hasCredential { challengeType, proofType = "pair_challenge", "pair_proof" }

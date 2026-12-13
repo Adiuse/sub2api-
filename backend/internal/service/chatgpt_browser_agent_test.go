@@ -215,3 +215,13 @@ func TestBrowserAgentResultErrorPreservesUpstreamStatus(t *testing.T) {
 		t.Fatalf("identity mismatch was not preserved: %v", err)
 	}
 }
+
+
+func TestBrowserAgentCredentialErrorClassification(t *testing.T) {
+	if !IsBrowserAgentCredentialError(browserAgentCredentialError("invalid device token")) {
+		t.Fatal("terminal credential error was not classified")
+	}
+	if IsBrowserAgentCredentialError(errors.New("temporary database error")) {
+		t.Fatal("transient errors must not be classified as credential rejection")
+	}
+}

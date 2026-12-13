@@ -2,6 +2,7 @@ package chatgptbrowseragent
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"crypto/rand"
 	"encoding/base64"
 	"os"
@@ -89,5 +90,23 @@ func TestGenericFetchIsDisabled(t *testing.T) {
 	err := agent.Fetch(nil, Request{Method: "GET", Path: "/backend-api/models"}, func(ResponseEvent) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "typed Execute") {
 		t.Fatalf("Fetch error = %v, want generic tunnel rejection", err)
+	}
+}
+
+
+func TestRemoteHandshakeErrorClassification(t *testing.T) {
+	terminal := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: "credential_rejected", Error: "device credential rejected"})
+	if !errors.Is(terminal, errRemoteCredentialRejected) {
+		t.Fatalf("credential rejection should be terminal: %v", terminal)
+	}
+
+	transient := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: "retryable", Error: "temporary database failure"})
+	if errors.Is(transient, errRemoteCredentialRejected) {
+		t.Fatalf("transient handshake failures must remain reconnectable: %v", transient)
+	}
+
+	legacy := remoteHandshakeError(remoteFrame{Type: "error", Error: "legacy server rejection"})
+	if !errors.Is(legacy, errRemoteCredentialRejected) {
+		t.Fatalf("legacy unclassified errors should preserve prior terminal behavior: %v", legacy)
 	}
 }

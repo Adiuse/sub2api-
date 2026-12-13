@@ -26,7 +26,7 @@ const (
 	browserAgentPairingTTL = 5 * time.Minute
 	browserAgentLeaseTTL   = 45 * time.Second
 	browserAgentPingEvery  = 20 * time.Second
-	browserAgentMaxFrame   = 20 << 20
+	browserAgentMaxFrame   = 24 << 20
 )
 
 type BrowserAgentPairing struct {
@@ -332,7 +332,7 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 	if s == nil || s.db == nil || conn == nil {
 		return errors.New("Browser Agent WebSocket service is not configured")
 	}
-	conn.SetReadLimit(1 << 20)
+	conn.SetReadLimit(browserAgentMaxFrame)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	_, payload, err := conn.ReadMessage()
 	if err != nil {

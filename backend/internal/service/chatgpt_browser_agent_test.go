@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"crypto/subtle"
 	"time"
 )
 
@@ -98,5 +99,21 @@ func TestBrowserAgentNonceBoundProofAndIdentitySignatures(t *testing.T) {
 	}
 	if ed25519.Verify(publicKey, browserAgentIdentityMessage("agent-1", 42, "work_1", nonce+"x", timestamp, identity), signature) {
 		t.Fatal("identity assertion signature was accepted for a different nonce")
+	}
+}
+
+func TestBrowserAgentIdentityIDIsKeyedAndNotStoredAsPlaintext(t *testing.T) {
+	keyA := []byte(strings.Repeat("a", 48))
+	keyB := []byte(strings.Repeat("b", 48))
+	serviceA := NewBrowserAgentService(nil, nil, keyA)
+	serviceB := NewBrowserAgentService(nil, nil, keyB)
+	hashA := serviceA.hashIdentityID("chatgpt-user-id")
+	hashB := serviceB.hashIdentityID("chatgpt-user-id")
+	if len(hashA) != 32 || subtle.ConstantTimeCompare(hashA, hashB) == 1 {
+		t.Fatal("identity ID hash must be keyed and stable only under the configured server secret")
+	}
+	fingerprint := browserAgentIdentityFingerprint(hashA)
+	if len(fingerprint) != 64 || strings.Contains(fingerprint, "chatgpt-user-id") {
+		t.Fatalf("unexpected identity fingerprint: %q", fingerprint)
 	}
 }

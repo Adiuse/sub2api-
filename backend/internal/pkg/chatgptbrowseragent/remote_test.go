@@ -2,9 +2,9 @@ package chatgptbrowseragent
 
 import (
 	"crypto/ed25519"
-	"errors"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"

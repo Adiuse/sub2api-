@@ -8,9 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 )
 
 func TestValidBrowserAgentProfile(t *testing.T) {
@@ -194,5 +199,19 @@ func TestBrowserAgentDoesNotBlockManuallyDisabledAccounts(t *testing.T) {
 	}
 	if repo.setCalls != 0 {
 		t.Fatal("Browser Agent must preserve manually unschedulable account state")
+	}
+}
+
+
+func TestBrowserAgentResultErrorPreservesUpstreamStatus(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway} {
+		err := browserAgentResultError(browserAgentFrame{Type: "result", Status: status, Error: "upstream rejected request"})
+		var upstreamErr *chatgptweb.UpstreamError
+		if !errors.As(err, &upstreamErr) || upstreamErr.StatusCode != status {
+			t.Fatalf("status %d was not preserved: %T %v", status, err, err)
+		}
+	}
+	if err := browserAgentResultError(browserAgentFrame{Type: "result", ErrorCode: "identity_mismatch", Error: "identity changed"}); !errors.Is(err, chatgptbrowseragent.ErrIdentityMismatch) {
+		t.Fatalf("identity mismatch was not preserved: %v", err)
 	}
 }

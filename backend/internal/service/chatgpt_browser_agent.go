@@ -1149,6 +1149,27 @@ func (s *BrowserAgentService) Stream(ctx context.Context, accountID int64, model
 	return <-parseDone
 }
 
+func browserAgentResultError(response browserAgentFrame) error {
+	if response.Error == "" {
+		return nil
+	}
+	if response.Status >= 400 {
+		return &chatgptweb.UpstreamError{StatusCode: response.Status, Message: response.Error}
+	}
+	switch response.ErrorCode {
+	case "reauth_required":
+		return &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized, Message: response.Error}
+	case "interaction_required":
+		return &chatgptweb.UpstreamError{StatusCode: http.StatusForbidden, Message: response.Error}
+	case "identity_mismatch":
+		return chatgptbrowseragent.ErrIdentityMismatch
+	case "identity_not_bound":
+		return chatgptbrowseragent.ErrIdentityNotBound
+	default:
+		return errors.New(response.Error)
+	}
+}
+
 func (session *browserAgentSession) write(frame browserAgentFrame) error {
 	session.writeMu.Lock()
 	defer session.writeMu.Unlock()
@@ -1255,19 +1276,8 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 					return err
 				}
 			case "result":
-				if response.Error != "" {
-					switch response.ErrorCode {
-					case "reauth_required":
-						return &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized, Message: response.Error}
-					case "interaction_required":
-						return &chatgptweb.UpstreamError{StatusCode: http.StatusForbidden, Message: response.Error}
-					case "identity_mismatch":
-						return chatgptbrowseragent.ErrIdentityMismatch
-					case "identity_not_bound":
-						return chatgptbrowseragent.ErrIdentityNotBound
-					default:
-						return errors.New(response.Error)
-					}
+				if err := browserAgentResultError(response); err != nil {
+					return err
 				}
 				return nil
 			}

@@ -418,6 +418,10 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				result := remoteFrame{Type:"result", RequestID:request.RequestID}
 				if err != nil {
 					result.Error = sanitizeRemoteError(err.Error())
+					var upstreamErr *UpstreamHTTPError
+					if errors.As(err, &upstreamErr) {
+						result.Status = upstreamErr.StatusCode
+					}
 					switch {
 					case errors.Is(err, ErrReauthenticationRequired):
 						result.ErrorCode = "reauth_required"

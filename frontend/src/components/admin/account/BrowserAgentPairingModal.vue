@@ -46,13 +46,13 @@
         <template v-if="status">
           <p v-if="status.email" class="mt-2">{{ t('admin.accounts.chatgptBrowserAgent.detectedEmail') }}: <strong>{{ status.email }}</strong></p>
           <p v-if="status.name" class="mt-1">{{ t('admin.accounts.chatgptBrowserAgent.detectedName') }}: <strong>{{ status.name }}</strong></p>
-          <p v-if="status.chatgpt_user_id" class="mt-1 break-all text-xs text-gray-500">{{ status.chatgpt_user_id }}</p>
+          <p v-if="status.identity_fingerprint" class="mt-1 break-all font-mono text-xs text-gray-500">{{ t('admin.accounts.chatgptBrowserAgent.identityFingerprint') }}: {{ status.identity_fingerprint }}</p>
           <p v-if="status.status === 'pending_confirmation'" class="mt-3 rounded-md bg-amber-50 p-3 text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
             {{ t('admin.accounts.chatgptBrowserAgent.confirmWarning') }}
           </p>
           <div class="mt-3 flex flex-wrap gap-2">
             <button
-              v-if="status.status === 'pending_confirmation' && status.chatgpt_user_id"
+              v-if="status.status === 'pending_confirmation' && status.identity_fingerprint"
               type="button"
               class="btn btn-primary"
               :disabled="confirming"
@@ -178,10 +178,10 @@ async function createPairing() {
 }
 
 async function confirmIdentity() {
-  if (!props.account || !status.value?.chatgpt_user_id) return
+  if (!props.account || !status.value?.identity_fingerprint) return
   confirming.value = true
   try {
-    await adminAPI.accounts.confirmBrowserAgentIdentity(props.account.id, status.value.chatgpt_user_id)
+    await adminAPI.accounts.confirmBrowserAgentIdentity(props.account.id, status.value.identity_fingerprint)
     appStore.showSuccess(t('admin.accounts.chatgptBrowserAgent.confirmed'))
     await refreshStatus()
     emit('updated')

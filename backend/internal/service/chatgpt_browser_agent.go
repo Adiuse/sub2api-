@@ -442,6 +442,7 @@ WHERE pairing_code_hash=$1 AND failed_attempts>=5`, pairingHash[:])
 		}
 		if delta := time.Now().Unix() - proof.Timestamp; delta < -60 || delta > 60 {
 			_, _ = s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agent_pairings SET failed_attempts=failed_attempts+1 WHERE pairing_code_hash=$1 AND failed_attempts<5", pairingHash[:])
+			_, _ = s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE pairing_code_hash=$1 AND failed_attempts>=5", pairingHash[:])
 			return errors.New("Browser Agent pairing proof timestamp is outside the allowed window")
 		}
 		rawToken, err = browserAgentRandomToken(32)
@@ -634,6 +635,7 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
 			if err := s.issueIdentityChallenge(session); err != nil { return err }
 		case "identity_unavailable":
+			session.ready.Store(false)
 			if frame.Nonce == "" || frame.Nonce != session.identityNonce || time.Now().After(session.identityNonceExpiry) {
 				return errors.New("Browser Agent identity-unavailable response has an invalid challenge nonce")
 			}

@@ -199,6 +199,8 @@ func validateRequest(request browserRequest) (browserRequest, error) {
 			if request.OperationID != OperationConversationCreate || !isCanonicalUUID(value) {
 				return browserRequest{}, errors.New("browser operation has an invalid request identifier header")
 			}
+		default:
+			return browserRequest{}, fmt.Errorf("browser operation header %q is not part of Contract v1", name)
 		}
 		total += len(name) + len(value)
 		filtered[name] = value

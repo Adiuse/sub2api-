@@ -94,6 +94,11 @@ type wireEvent struct {
 	Error     string            `json:"error,omitempty"`
 }
 
+type requestWaiter struct {
+	events chan wireEvent
+	done   chan struct{}
+}
+
 type Agent struct {
 	config         Config
 	profileDir     string
@@ -106,7 +111,7 @@ type Agent struct {
 	visibleSession string
 	hiddenSession  string
 	requestsMu     sync.RWMutex
-	requests       map[string]chan wireEvent
+	requests       map[string]*requestWaiter
 	closeOnce      sync.Once
 }
 
@@ -176,7 +181,7 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		process:     command,
 		processDone: make(chan error, 1),
 		done:        make(chan struct{}),
-		requests:    make(map[string]chan wireEvent),
+		requests:    make(map[string]*requestWaiter),
 	}
 	go func() {
 		a.processDone <- command.Wait()
@@ -550,8 +555,12 @@ func (a *Agent) dispatchEvents() {
 			continue
 		}
 		select {
-		case waiter <- event:
+		case waiter.events <- event:
+		case <-waiter.done:
+			continue
 		case <-a.done:
+			return
+		case <-a.cdp.done:
 			return
 		}
 	}
@@ -578,14 +587,15 @@ func (a *Agent) Fetch(ctx context.Context, request Request, emit func(ResponseEv
 	if err != nil {
 		return err
 	}
-	events := make(chan wireEvent, 32)
+	waiter := &requestWaiter{events: make(chan wireEvent, 32), done: make(chan struct{})}
 	a.requestsMu.Lock()
-	a.requests[requestID] = events
+	a.requests[requestID] = waiter
 	a.requestsMu.Unlock()
 	defer func() {
 		a.requestsMu.Lock()
 		delete(a.requests, requestID)
 		a.requestsMu.Unlock()
+		close(waiter.done)
 	}()
 
 	input := wireRequest{RequestID: requestID, Method: request.Method, Path: request.Path, Headers: request.Headers}
@@ -625,7 +635,7 @@ func (a *Agent) Fetch(ctx context.Context, request Request, emit func(ResponseEv
 			return evalErr
 		}
 		select {
-		case event := <-events:
+		case event := <-waiter.events:
 			switch event.Type {
 			case "headers":
 				if err := emit(ResponseEvent{Type: event.Type, Status: event.Status, Headers: filterResponseHeaders(event.Headers)}); err != nil {

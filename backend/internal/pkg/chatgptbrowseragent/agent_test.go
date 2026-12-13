@@ -26,7 +26,7 @@ func TestNormalizeConfig(t *testing.T) {
 	if _, err := normalizeConfig(Config{ConfigRoot: "relative"}); err == nil {
 		t.Fatal("relative config root accepted")
 	}
-	if _, err := normalizeConfig(Config{Locale: "en-US\r\nX-Injected: yes"}); err == nil {
+	if _, err := normalizeConfig(Config{Locale: "en-US" + string([]byte{13, 10}) + "X-Injected: yes"}); err == nil {
 		t.Fatal("invalid locale accepted")
 	}
 	if _, err := normalizeConfig(Config{Timezone: "Not/A_Timezone"}); err == nil {
@@ -100,7 +100,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 			"Content-Type": "application/json",
 			"OAI-Device-Id": "device-1",
 		},
-		Body: []byte(`{"hello":"world"}`),
+		Body: []byte(\`{"hello":"world"}\`),
 	}
 	got, err := validateRequest(valid)
 	if err != nil {
@@ -109,6 +109,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 	if got.Method != "POST" || got.Headers["content-type"] != "application/json" {
 		t.Fatalf("request was not normalized: %#v", got)
 	}
+	newline := string([]byte{13, 10})
 	for _, request := range []Request{
 		{Method: "GET", Path: "https://evil.example/backend-api/me"},
 		{Method: "GET", Path: "//evil.example/backend-api/me"},
@@ -119,8 +120,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Cookie": "session=secret"}},
 		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Authorization": "Bearer secret"}},
 		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"X-Test": "value"}},
-		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Accept": "ok
-Injected: yes"}},
+		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Accept": "ok" + newline + "Injected: yes"}},
 	} {
 		if _, err := validateRequest(request); err == nil {
 			t.Errorf("unsafe request accepted: %#v", request)
@@ -140,7 +140,7 @@ func TestValidateRequestEnforcesBodyAndHeaderLimits(t *testing.T) {
 		Method: "GET",
 		Path:   "/backend-api/me",
 		Headers: map[string]string{
-			"Accept": strings.Repeat("x", 16<<10+1),
+			"Accept": strings.Repeat("x", (16<<10)+1),
 		},
 	}); err == nil {
 		t.Fatal("oversized request header accepted")
@@ -149,23 +149,20 @@ func TestValidateRequestEnforcesBodyAndHeaderLimits(t *testing.T) {
 
 func TestReadDevToolsPort(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "DevToolsActivePort")
-	if err := os.WriteFile(path, []byte("43127
-/devtools/browser/abc
-"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("43127"+string(byte(10))+"/devtools/browser/abc"+string(byte(10))), 0600); err != nil {
 		t.Fatal(err)
 	}
 	port, err := readDevToolsPort(path)
 	if err != nil || port != 43127 {
 		t.Fatalf("port = %d, err = %v", port, err)
 	}
-	for _, value := range []string{"", "0
-/path
-", "70000
-/path
-", "not-a-port
-/path
-", "43127
-"} {
+	for _, value := range []string{
+		"",
+		"0" + string(byte(10)) + "/path" + string(byte(10)),
+		"70000" + string(byte(10)) + "/path" + string(byte(10)),
+		"not-a-port" + string(byte(10)) + "/path" + string(byte(10)),
+		"43127" + string(byte(10)),
+	} {
 		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -176,11 +173,11 @@ func TestReadDevToolsPort(t *testing.T) {
 }
 
 func TestFetchExpressionUsesBrowserFetchWithoutDOMAutomation(t *testing.T) {
-	expression := fetchExpression(`{"request_id":"r1","method":"GET","path":"/backend-api/models","headers":{}}`)
+	expression := fetchExpression(\`{"request_id":"r1","method":"GET","path":"/backend-api/models","headers":{}}\`)
 	for _, required := range []string{
 		"fetch(input.path",
-		`credentials: "include"`,
-		`mode: "same-origin"`,
+		\`credentials: "include"\`,
+		\`mode: "same-origin"\`,
 		"getReader()",
 		"__sub2apiAgentEmit",
 	} {
@@ -196,12 +193,12 @@ func TestFetchExpressionUsesBrowserFetchWithoutDOMAutomation(t *testing.T) {
 }
 
 func TestFilterResponseHeadersDropsCookiesAndUnsafeValues(t *testing.T) {
+	newline := string([]byte{13, 10})
 	got := filterResponseHeaders(map[string]string{
 		"content-type": "text/event-stream",
 		"set-cookie": "session=secret",
 		"x-request-id": "req-1",
-		"retry-after": "5
-Injected: yes",
+		"retry-after": "5" + newline + "Injected: yes",
 	})
 	if len(got) != 2 || got["content-type"] != "text/event-stream" || got["x-request-id"] != "req-1" {
 		t.Fatalf("unexpected filtered response headers: %#v", got)

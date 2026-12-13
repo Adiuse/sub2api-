@@ -417,6 +417,24 @@ Failure/revocation states:
 
 Only `active` may be selected by Account Pool. A process-started or browser-open state must never be treated as active. Every operation must include the bound Account ID and Profile ID; the Agent rejects any mismatch before touching the browser context.
 
+## 7.8 Implementation update — typed local Agent contract
+
+The following local Agent hardening was added after the original audit. It is intentionally not described as Gateway integration:
+
+- Added `operations.go` with typed Contract v1 operation IDs for session identity, profile identity, model listing and text conversation streaming.
+- Added exact method/path matching. The old generic `/backend-api/*` HTTP tunnel and arbitrary GET/POST/PUT/PATCH/DELETE method surface are no longer used by the public `Agent.Fetch` entry point.
+- Added operation-specific request headers. Caller-supplied headers are ignored by the compatibility entry point; the typed path rejects headers outside the per-operation contract, including Authorization, Cookie, Origin, Referer, and Sentinel/challenge headers.
+- Added strict JSON validation for the plain-text conversation payload: unknown fields and duplicate JSON keys are rejected; unsupported tools, attachments and non-text message parts are not part of V1.
+- Added local identity reads for `/api/auth/session` and `/backend-api/me`. The page-context JavaScript emits only a sanitized `id/email/name` projection for these two operations; raw identity response bodies do not cross the CDP boundary.
+- Added same-ID comparison, explicit local confirmation against an expected stable user ID, Account ID/Profile ID binding in Agent memory, session identity revalidation before each routed operation, profile cross-check at five-minute intervals, and fail-closed invalidation on identity mismatch, HTTP 401 or HTTP 403.
+- Added typed upstream status errors for reauthentication and user-interaction-required states.
+
+**Remaining integration gaps:** this is a local in-process Agent API only. No WSS pairing server/client, durable device credentials, Gateway-side binding persistence, admin confirmation UI, Account Pool routing, Browser Agent transport adapter, model catalog integration, or Gateway-to-Open-WebUI SSE relay has been implemented by this update. The identity binding is currently in memory and is lost when the Agent restarts. The identity projection parser must be validated against current authorized ChatGPT session/profile response shapes before production use.
+
+The new code and tests have been committed to `feat/v7-web-api-compatibility`; they have not been built or executed in this environment. The available Go toolchain here is older than the repository's declared Go 1.27.5 requirement, and the GitHub remote could not be cloned in this environment. Do not mark the acceptance criteria as passed until CI and live authorized-account acceptance succeed.
+
+---
+
 ## 8. Implementation sequence
 
 1. **Integrate and baseline the prototype — code integrated.** The reviewed Agent package and tests are in PR4 (section 2). Retain the existing security controls and finish baseline verification.

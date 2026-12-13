@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -437,6 +436,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 }
 
 func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey ed25519.PrivateKey, challenge remoteFrame, send func(remoteFrame) error) {
+	reportedUnavailable := false
 	for time.Now().Unix() < challenge.ExpiresAt {
 		identity, err := agent.VerifyIdentity(ctx)
 		if err == nil {
@@ -450,7 +450,10 @@ func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey
 			})
 			return
 		}
-		_ = send(remoteFrame{Type:"identity_unavailable", Nonce:challenge.Nonce, Error:sanitizeRemoteError(err.Error())})
+		if !reportedUnavailable {
+			_ = send(remoteFrame{Type:"identity_unavailable", Nonce:challenge.Nonce, Error:sanitizeRemoteError(err.Error())})
+			reportedUnavailable = true
+		}
 		if sleepContext(ctx, 5*time.Second) != nil { return }
 	}
 	_ = send(remoteFrame{Type:"identity_required", Error:"identity challenge expired"})

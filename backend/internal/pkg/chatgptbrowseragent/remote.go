@@ -484,7 +484,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				request.cancel()
 			}
 		case "error":
-			return fmt.Errorf("Browser Agent Gateway error: %s", sanitizeRemoteError(frame.Error))
+			return fmt.Errorf("%w: %s", errRemoteCredentialRejected, sanitizeRemoteError(frame.Error))
 		default:
 			return fmt.Errorf("unsupported Gateway Browser Agent frame %q", frame.Type)
 		}

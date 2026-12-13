@@ -116,6 +116,15 @@ func (s *OpenAIGatewayService) FetchChatGPTWebModels(ctx context.Context, accoun
 	if err != nil {
 		return nil, err
 	}
+	if s.browserAgentService != nil {
+		bound, bindingErr := s.browserAgentService.HasBinding(ctx, credentialAccount.ID)
+		if bindingErr != nil {
+			return nil, fmt.Errorf("check ChatGPT Browser Agent binding: %w", bindingErr)
+		}
+		if bound {
+			return s.browserAgentService.Models(ctx, credentialAccount.ID)
+		}
+	}
 	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
 	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
 	if err != nil {
@@ -150,6 +159,15 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 	credentialAccount, err := s.chatGPTWebCredentialAccount(ctx, account)
 	if err != nil {
 		return err
+	}
+	if s.browserAgentService != nil {
+		bound, bindingErr := s.browserAgentService.HasBinding(ctx, credentialAccount.ID)
+		if bindingErr != nil {
+			return fmt.Errorf("check ChatGPT Browser Agent binding: %w", bindingErr)
+		}
+		if bound {
+			return s.browserAgentService.Stream(ctx, credentialAccount.ID, model, messages, emit)
+		}
 	}
 	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
 	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)

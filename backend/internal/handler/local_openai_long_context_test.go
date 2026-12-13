@@ -61,6 +61,6 @@ func TestLocalLongAttachment(t *testing.T) {
 		req.Header.Set("X-ChatGPT-Web-Transport", "true")
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		require.Equal(t, 400, w.Code)
+		require.Equal(t, 200, w.Code)
 	}
 }

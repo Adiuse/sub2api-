@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 )
 
@@ -114,7 +115,7 @@ func (s *OpenAIGatewayService) FetchChatGPTWebModels(ctx context.Context, accoun
 	if err != nil {
 		return nil, err
 	}
-	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
+	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
 	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
 	if err != nil {
 		return nil, err
@@ -149,7 +150,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 	if err != nil {
 		return err
 	}
-	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
+	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
 	client, rejectedToken, err := s.newChatGPTWebClientForAccount(ctx, credentialAccount)
 	if err != nil {
 		return err
@@ -221,12 +222,12 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		return nil, err
 	}
 	request.Model = strings.TrimSpace(request.Model)
-	if request.Model == "" || len(request.Messages) == 0 {
+	if request.Model == "" || len(request.Messages) == 0 || len(request.Messages) > 1000 {
 		writeChatGPTWebClientError(c, http.StatusBadRequest, "model and messages are required")
 		return nil, errors.New("ChatGPT Web request requires model and messages")
 	}
-	if len(request.Tools) > 0 || len(request.Functions) > 0 || len(request.ToolChoice) > 0 ||
-		len(request.ResponseFormat) > 0 || request.Logprobs ||
+	if len(request.Tools) > 0 || len(request.Functions) > 0 || !webDefaultChoice(request.ToolChoice) ||
+		!webTextFormat(request.ResponseFormat) || request.Logprobs ||
 		(request.N != nil && *request.N != 1) ||
 		(request.Temperature != nil && *request.Temperature != 1) ||
 		(request.TopP != nil && *request.TopP != 1) ||
@@ -234,10 +235,12 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		(request.FrequencyPenalty != nil && *request.FrequencyPenalty != 0) ||
 		request.MaxTokens != nil || request.MaxCompletionTokens != nil ||
 		(len(request.Stop) > 0 && string(request.Stop) != "null") {
-		writeChatGPTWebClientError(c, http.StatusBadRequest, "ChatGPT Web transport supports text-only chat without tools, JSON mode, sampling controls, or output-token limits")
+		writeChatGPTWebClientError(c, http.StatusBadRequest, "ChatGPT Web transport does not support tools, JSON mode, non-default sampling controls, or output-token limits")
 		return nil, errors.New("unsupported ChatGPT Web chat-completions parameter")
 	}
 
+	ctx, release := httputil.WithRequestBodyMemoryScope(ctx)
+	defer release()
 	messages := make([]chatgptweb.Message, 0, len(request.Messages))
 	for index, message := range request.Messages {
 		role := strings.TrimSpace(message.Role)
@@ -247,17 +250,21 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 			writeChatGPTWebClientError(c, http.StatusBadRequest, fmt.Sprintf("messages[%d].role is not supported by ChatGPT Web transport", index))
 			return nil, fmt.Errorf("unsupported ChatGPT Web message role %q", role)
 		}
-		content, err := chatGPTWebMessageContent(message.Content)
+		parsed, err := parseWebMessage(ctx, role, message.Content)
 		if err != nil {
-			writeChatGPTWebClientError(c, http.StatusBadRequest, fmt.Sprintf("messages[%d].content must contain text only", index))
+			writeChatGPTWebClientError(c, http.StatusBadRequest, fmt.Sprintf("messages[%d].content is invalid or unsupported", index))
 			return nil, err
 		}
-		messages = append(messages, chatgptweb.Message{Role: role, Content: content})
+		messages = append(messages, parsed)
 	}
 
+	if err := chatgptweb.ValidateMessages(ctx, messages); err != nil {
+		writeChatGPTWebClientError(c, 400, err.Error())
+		return nil, err
+	}
 	billingModel := resolveOpenAIForwardModel(account, request.Model, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
+	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
 	started := time.Now()
 	created := started.Unix()
 	completionID := "chatcmpl_" + newChatGPTWebID()
@@ -279,7 +286,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	if request.Stream {
 		roleSent := false
 		writeChunk := func(delta map[string]any, finishReason any, usage *OpenAIUsage) error {
-			return writeChatGPTWebSSEChunk(c, completionID, request.Model, created, delta, finishReason, usage)
+			return writeChatGPTWebSSEChunk(c, completionID, request.Model, created, delta, finishReason, request.StreamOptions.IncludeUsage, usage)
 		}
 		err := s.streamChatGPTWebWithAuthRetry(ctx, account, upstreamModel, messages, func(event chatgptweb.Event) error {
 			if event.ConversationID != "" {
@@ -341,9 +348,15 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		if request.StreamOptions.IncludeUsage {
 			usage = &result.Usage
 		}
-		if err := writeChunk(map[string]any{}, "stop", usage); err != nil {
+		if err := writeChunk(map[string]any{}, "stop", nil); err != nil {
 			result.ClientDisconnect = true
 			return result, err
+		}
+		if usage != nil {
+			if err := writeChunk(map[string]any{}, nil, usage); err != nil {
+				result.ClientDisconnect = true
+				return result, err
+			}
 		}
 		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
 			result.ClientDisconnect = true
@@ -399,40 +412,14 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 			},
 			"finish_reason": "stop",
 		}},
-		"usage": gin.H{
+		"usage": nil,
+		"sub2api_usage_estimate": gin.H{
 			"prompt_tokens":     result.Usage.InputTokens,
 			"completion_tokens": result.Usage.OutputTokens,
 			"total_tokens":      result.Usage.InputTokens + result.Usage.OutputTokens,
 		},
 	})
 	return result, nil
-}
-
-func chatGPTWebMessageContent(raw json.RawMessage) (string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return "", errors.New("message content is empty")
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return text, nil
-	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &parts); err != nil || len(parts) == 0 {
-		return "", errors.New("message content must be a string or text parts")
-	}
-	var builder strings.Builder
-	for _, part := range parts {
-		switch part.Type {
-		case "text", "input_text", "output_text":
-			_, _ = builder.WriteString(part.Text)
-		default:
-			return "", fmt.Errorf("unsupported ChatGPT Web content part type %q", part.Type)
-		}
-	}
-	return builder.String(), nil
 }
 
 func estimateChatGPTWebUsage(model string, messages []chatgptweb.Message, output string) OpenAIUsage {
@@ -453,6 +440,18 @@ func estimateChatGPTWebUsage(model string, messages []chatgptweb.Message, output
 			}
 		}
 		input += count + 4
+		for _, a := range message.Attachments {
+			if a.Width == 0 {
+				value := string(a.Data)
+				n := fallback(value)
+				if err == nil {
+					if measured, countErr := codec.Count(value); countErr == nil {
+						n = measured
+					}
+				}
+				input += n
+			}
+		}
 	}
 	outputTokens := fallback(output)
 	if err == nil {
@@ -463,7 +462,7 @@ func estimateChatGPTWebUsage(model string, messages []chatgptweb.Message, output
 	return OpenAIUsage{InputTokens: input, OutputTokens: outputTokens}
 }
 
-func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, delta map[string]any, finishReason any, usage *OpenAIUsage) error {
+func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, delta map[string]any, finishReason any, includeUsage bool, usage *OpenAIUsage) error {
 	choice := gin.H{"index": 0, "delta": delta, "finish_reason": finishReason}
 	chunk := gin.H{
 		"id":      id,
@@ -472,8 +471,13 @@ func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, de
 		"model":   model,
 		"choices": []gin.H{choice},
 	}
+	if includeUsage {
+		chunk["usage"] = nil
+	}
 	if usage != nil {
-		chunk["usage"] = gin.H{
+		chunk["choices"] = []gin.H{}
+		chunk["usage"] = nil
+		chunk["sub2api_usage_estimate"] = gin.H{
 			"prompt_tokens":     usage.InputTokens,
 			"completion_tokens": usage.OutputTokens,
 			"total_tokens":      usage.InputTokens + usage.OutputTokens,
@@ -497,6 +501,10 @@ func writeChatGPTWebClientError(c *gin.Context, status int, message string) {
 func chatGPTWebFailoverError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+	var attachmentErr *chatgptweb.AttachmentTurnError
+	if errors.As(err, &attachmentErr) {
+		return err
 	}
 	var brokerErr *chatgptweb.RequirementsBrokerError
 	if errors.As(err, &brokerErr) {

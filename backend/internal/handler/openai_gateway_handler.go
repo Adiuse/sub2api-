@@ -416,6 +416,10 @@ func NewOpenAIGatewayHandler(
 // Responses handles OpenAI Responses API endpoint
 // POST /openai/v1/responses
 func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+	if c.GetString(localNativeAttachmentPlatformKey) != "" {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Native attachments require their original provider path")
+		return
+	}
 	// 局部兜底：确保该 handler 内部任何 panic 都不会击穿到进程级。
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
@@ -508,7 +512,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "ChatGPT Web transport is only available for OpenAI groups")
 			return
 		}
-		if err := service.ValidateChatGPTWebResponses(body); err != nil {
+		if err := service.ValidateChatGPTWebResponsesContext(c.Request.Context(), body); err != nil {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
@@ -742,6 +746,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 	if useChatGPTWeb {
 		requiredCapability = service.OpenAIEndpointCapabilityChatGPTWeb
+	} else if c.GetBool(localAdvancedItemsKey) && !c.GetBool(localFileInputContextKey) {
+		requiredCapability = service.OpenAIEndpointCapabilityLocalConversationItems
+		if c.GetBool(localAdvancedReasoningOnlyKey) {
+			requiredCapability = service.OpenAIEndpointCapabilityLocalConversationReasoning
+		}
 	} else if c.GetBool(localFileInputContextKey) {
 		requiredCapability = service.OpenAIEndpointCapabilityLocalFileInput
 	}
@@ -911,6 +920,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.String("account_type", account.Type),
 			)
 			continue
+		}
+		if c.GetBool(localAdvancedItemsKey) {
+			pin := c.GetInt64(localAdvancedAccountKey)
+			capability := service.OpenAIEndpointCapabilityLocalConversationItems
+			if c.GetBool(localAdvancedReasoningOnlyKey) {
+				capability = service.OpenAIEndpointCapabilityLocalConversationReasoning
+			}
+			if (pin > 0 && pin != account.ID) || !account.SupportsOpenAIEndpointCapability(capability) {
+				failedAccountIDs[account.ID] = struct{}{}
+				releaseCompositePoolSelection(selection)
+				continue
+			}
 		}
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return

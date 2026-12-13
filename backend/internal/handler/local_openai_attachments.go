@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
@@ -61,6 +62,7 @@ func localOpenAIImageMediaType(ctx context.Context, data []byte) (string, error)
 // This flag is set only by successful local attachment rewriting, never
 // directly by a caller header. The account scheduler filters native capability.
 const localFileInputContextKey = "sub2api.local_openai.file_input"
+const localNativeAttachmentPlatformKey = "sub2api.local_openai.native_attachment_platform"
 
 // ResolveFileReferences expands only locally issued file IDs in supported
 // OpenAI message content. The existing gateway still selects the provider and
@@ -74,7 +76,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			return
 		}
 		key, ok := middleware2.GetAPIKeyFromContext(c)
-		if !ok || key == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI {
+		if !ok || key == nil || key.Group == nil {
 			if strings.TrimSpace(c.GetHeader(localLongContextHeader)) != "" {
 				localError(c, localopenai.ErrInvalid)
 				return
@@ -87,6 +89,17 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
+		platform := key.Group.Platform
+		native := platform == service.PlatformAnthropic || platform == service.PlatformGemini
+		eligible := native || platform == service.PlatformOpenAI
+		if !eligible && c.GetHeader(localLongContextHeader) != "" {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
+		if native && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
 		rewritten, err := localLongAttachment(c, body, maxBodySize)
 		if err != nil {
 			localError(c, err)
@@ -94,6 +107,9 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 		}
 		if !bytes.Equal(body, rewritten) {
 			c.Set(localFileInputContextKey, true)
+			if native {
+				c.Set(localNativeAttachmentPlatformKey, platform)
+			}
 		}
 		body = rewritten
 		replaceLocalBody(c, body)
@@ -162,9 +178,19 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				if !strings.HasPrefix(id, "file_local_") {
 					continue
 				}
-				if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+				if !eligible {
 					localError(c, localopenai.ErrInvalid)
 					return
+				}
+				if native {
+					var role string
+					_ = json.Unmarshal(item["role"], &role)
+					// The native adapters preserve user content, not arbitrary
+					// tool-output attachments. Never let conversion drop one.
+					if role != "user" || contentField != "content" || i != len(items)-1 {
+						localError(c, localopenai.ErrInvalid)
+						return
+					}
 				}
 				if len(file["file_data"]) != 0 || len(file["file_url"]) != 0 || (typ == "input_image" && len(file["image_url"]) != 0) {
 					localError(c, localopenai.ErrInvalid)
@@ -202,6 +228,20 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 					}
 				} else {
 					mediaType, _, _ = strings.Cut(http.DetectContentType(o.Content), ";")
+				}
+				if native {
+					if typ == "input_image" {
+						c.Set(localNativeAttachmentPlatformKey, platform)
+					} else {
+						// Only formats covered by the local moderation extractor.
+						// PDF/other binary formats are not enabled by this path.
+						if !utf8.Valid(o.Content) || bytes.ContainsRune(o.Content, 0) {
+							localError(c, localopenai.ErrInvalid)
+							return
+						}
+						mediaType = "text/plain"
+						c.Set(localNativeAttachmentPlatformKey, platform)
+					}
 				}
 				data := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(o.Content)
 				if typ == "input_image" {

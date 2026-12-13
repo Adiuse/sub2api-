@@ -10,12 +10,12 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 )
 
-// The adapter is deliberately limited to the text protocol implemented by the
-// independent Web transport. Reject unsupported fields rather than silently
-// ignoring them or translating tools into text.
+// The adapter supports the independent Web text-output and bounded attachment
+// protocol. Reject unsupported fields rather than silently ignoring them.
 type chatGPTWebResponsesInput struct {
 	model    string
 	stream   bool
@@ -23,6 +23,10 @@ type chatGPTWebResponsesInput struct {
 }
 
 func parseChatGPTWebResponses(body []byte) (chatGPTWebResponsesInput, error) {
+	return parseChatGPTWebResponsesContext(context.Background(), body)
+}
+
+func parseChatGPTWebResponsesContext(ctx context.Context, body []byte) (chatGPTWebResponsesInput, error) {
 	var input chatGPTWebResponsesInput
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
@@ -31,6 +35,34 @@ func parseChatGPTWebResponses(body []byte) (chatGPTWebResponsesInput, error) {
 	for key, value := range fields {
 		switch key {
 		case "model", "input", "instructions", "stream", "store":
+		case "tools":
+			var tools []json.RawMessage
+			if json.Unmarshal(value, &tools) != nil || len(tools) != 0 {
+				return input, errors.New("ChatGPT Web does not support custom tools")
+			}
+		case "tool_choice":
+			if !webDefaultChoice(value) {
+				return input, errors.New("ChatGPT Web does not support tool choice")
+			}
+		case "temperature", "top_p":
+			var n *float64
+			if json.Unmarshal(value, &n) != nil || (n != nil && *n != 1) {
+				return input, fmt.Errorf("ChatGPT Web does not support non-default %s", key)
+			}
+		case "text":
+			if string(value) != "null" {
+				var format struct {
+					Format json.RawMessage `json:"format"`
+				}
+				if decodeWebPart(value, &format) != nil || !webTextFormat(format.Format) {
+					return input, errors.New("ChatGPT Web does not support structured output")
+				}
+			}
+		case "parallel_tool_calls":
+			var flag *bool
+			if json.Unmarshal(value, &flag) != nil {
+				return input, errors.New("invalid parallel_tool_calls")
+			}
 		default:
 			if string(value) != "null" {
 				return input, fmt.Errorf("ChatGPT Web Responses does not support %s", key)
@@ -66,8 +98,8 @@ func parseChatGPTWebResponses(body []byte) (chatGPTWebResponsesInput, error) {
 		return input, nil
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(fields["input"], &items) != nil || len(items) == 0 {
-		return input, errors.New("input must contain text messages")
+	if json.Unmarshal(fields["input"], &items) != nil || len(items) == 0 || len(items) > 1000 {
+		return input, errors.New("input must contain messages (maximum 1000)")
 	}
 	for i, raw := range items {
 		var itemFields map[string]json.RawMessage
@@ -90,24 +122,34 @@ func parseChatGPTWebResponses(body []byte) (chatGPTWebResponsesInput, error) {
 			return input, fmt.Errorf("input[%d] is invalid", i)
 		}
 		if item.Type != "" && item.Type != "message" {
-			return input, fmt.Errorf("input[%d] is not a text message", i)
+			return input, fmt.Errorf("input[%d] is not a supported message", i)
 		}
 		switch item.Role {
 		case "user", "assistant", "developer", "system":
 		default:
 			return input, fmt.Errorf("input[%d] has an unsupported role", i)
 		}
-		content, err := chatGPTWebMessageContent(item.Content)
-		if err != nil || content == "" {
-			return input, fmt.Errorf("input[%d] must contain text only", i)
+		message, err := parseWebMessage(ctx, item.Role, item.Content)
+		if err != nil || (message.Content == "" && len(message.Attachments) == 0) {
+			return input, fmt.Errorf("input[%d] has invalid or unsupported content", i)
 		}
-		input.messages = append(input.messages, chatgptweb.Message{Role: item.Role, Content: content})
+		input.messages = append(input.messages, message)
+	}
+	if err := chatgptweb.ValidateMessages(ctx, input.messages); err != nil {
+		return input, err
 	}
 	return input, nil
 }
 
 func ValidateChatGPTWebResponses(body []byte) error {
 	_, err := parseChatGPTWebResponses(body)
+	return err
+}
+
+func ValidateChatGPTWebResponsesContext(ctx context.Context, body []byte) error {
+	ctx, release := httputil.WithRequestBodyMemoryScope(ctx)
+	defer release()
+	_, err := parseChatGPTWebResponsesContext(ctx, body)
 	return err
 }
 
@@ -127,8 +169,7 @@ func (o *chatGPTWebResponseOutput) message(status string, parts []gin.H) gin.H {
 func (o *chatGPTWebResponseOutput) response(status string, items []gin.H, usage *OpenAIUsage) gin.H {
 	result := gin.H{"id": o.id, "object": "response", "created_at": o.created, "status": status, "model": o.model, "output": items, "error": nil, "incomplete_details": nil, "usage": nil}
 	if usage != nil {
-		result["usage"] = gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens, "total_tokens": usage.InputTokens + usage.OutputTokens,
-			"input_tokens_details": gin.H{"cached_tokens": 0}, "output_tokens_details": gin.H{"reasoning_tokens": 0}}
+		result["sub2api_usage_estimate"] = gin.H{"input_tokens": usage.InputTokens, "output_tokens": usage.OutputTokens, "total_tokens": usage.InputTokens + usage.OutputTokens}
 	}
 	return result
 }
@@ -180,7 +221,9 @@ func (o *chatGPTWebResponseOutput) finish(text string, usage OpenAIUsage) error 
 // ForwardChatGPTWebResponses uses the same OAuth-only upstream and retry path
 // as Chat Completions. Scheduling, moderation and billing remain in Responses.
 func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c *gin.Context, account *Account, body []byte, clientModel string) (*OpenAIForwardResult, error) {
-	input, err := parseChatGPTWebResponses(body)
+	ctx, release := httputil.WithRequestBodyMemoryScope(ctx)
+	defer release()
+	input, err := parseChatGPTWebResponsesContext(ctx, body)
 	if err != nil {
 		writeChatGPTWebClientError(c, http.StatusBadRequest, err.Error())
 		return nil, err

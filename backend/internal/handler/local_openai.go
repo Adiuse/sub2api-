@@ -675,6 +675,12 @@ func prepareLocalItems(items []json.RawMessage) ([]json.RawMessage, error) {
 		} else {
 			prefix = "item_local_"
 		}
+		if localAdvancedType(item) != "" && localString(m["id"]) {
+			// Original ID is needed for a native, account-bound replay.
+			if len(m[localUpstreamItemID]) == 0 {
+				m[localUpstreamItemID] = m["id"]
+			}
+		}
 		id, err := localopenai.ID(prefix)
 		if err != nil {
 			return nil, err
@@ -703,6 +709,10 @@ func (h *LocalOpenAIHandler) createConversation(c *gin.Context) {
 	}
 	if localDecode(c, &req) != nil || !validConversationMetadata(req.Metadata) || len(req.Items) > 20 {
 		localError(c, localopenai.ErrInvalid)
+		return
+	}
+	if err := localCallerItems(req.Items); err != nil {
+		localError(c, err)
 		return
 	}
 	items, err := prepareLocalItems(req.Items)
@@ -803,6 +813,10 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 		localError(c, err)
 		return
 	}
+	if err := localCallerItems(req.Items); err != nil {
+		localError(c, err)
+		return
+	}
 	items, err := prepareLocalItems(req.Items)
 	if err != nil {
 		localError(c, err)
@@ -841,7 +855,7 @@ func localItemIncludes(c *gin.Context) (map[string]bool, error) {
 	includes := make(map[string]bool)
 	for _, value := range append(c.QueryArray("include"), c.QueryArray("include[]")...) {
 		switch value {
-		case "message.input_image.image_url", "message.output_text.logprobs":
+		case "message.input_image.image_url", "message.output_text.logprobs", "file_search_call.results", "web_search_call.results", "web_search_call.action.sources", "computer_call_output.output.image_url", "code_interpreter_call.outputs", "reasoning.encrypted_content":
 			includes[value] = true
 		default:
 			return nil, localopenai.ErrInvalid
@@ -855,9 +869,33 @@ func localProjectItem(raw json.RawMessage, includes map[string]bool) (json.RawMe
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return nil, err
 	}
+	delete(item, localUpstreamItemID)
+	delete(item, localUpstreamItemAccount)
+	var typ string
+	_ = json.Unmarshal(item["type"], &typ)
+	for _, field := range []string{"results", "outputs", "encrypted_content"} {
+		if (typ == "file_search_call" && field == "results") || (typ == "web_search_call" && field == "results") || (typ == "code_interpreter_call" && field == "outputs") || (typ == "reasoning" && field == "encrypted_content") {
+			if !includes[typ+"."+field] {
+				delete(item, field)
+			}
+		}
+	}
+	for _, selector := range []struct{ typ, field, key string }{{"web_search_call", "action", "sources"}, {"computer_call_output", "output", "image_url"}} {
+		if typ == selector.typ && !includes[typ+"."+selector.field+"."+selector.key] {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(item[selector.field], &nested) == nil && nested != nil {
+				delete(nested, selector.key)
+				value, err := json.Marshal(nested)
+				if err != nil {
+					return nil, err
+				}
+				item[selector.field] = value
+			}
+		}
+	}
 	var parts []map[string]json.RawMessage
-	if json.Unmarshal(item["content"], &parts) != nil || len(parts) == 0 {
-		return raw, nil
+	if typ != "message" || json.Unmarshal(item["content"], &parts) != nil || len(parts) == 0 {
+		return json.Marshal(item)
 	}
 	for _, part := range parts {
 		var typ string

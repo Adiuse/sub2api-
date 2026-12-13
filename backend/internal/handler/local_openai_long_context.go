@@ -8,6 +8,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -22,7 +24,7 @@ func localLongAttachment(c *gin.Context, body []byte, maxBodySize int64) ([]byte
 	if mode == "" {
 		return body, nil
 	}
-	if mode != "attachment" || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+	if mode != "attachment" {
 		return nil, localopenai.ErrInvalid
 	}
 	var req map[string]json.RawMessage
@@ -86,7 +88,14 @@ func localLongAttachment(c *gin.Context, body []byte, maxBodySize int64) ([]byte
 		}
 		return []json.RawMessage{note, part}, true, nil
 	}
+	finalOnly := strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true")
+	if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil && key.Group != nil {
+		finalOnly = finalOnly || key.Group.Platform == service.PlatformAnthropic || key.Group.Platform == service.PlatformGemini
+	}
 	for i, raw := range items {
+		if finalOnly && i != len(items)-1 {
+			continue
+		}
 		var item map[string]json.RawMessage
 		if json.Unmarshal(raw, &item) != nil || item == nil {
 			continue

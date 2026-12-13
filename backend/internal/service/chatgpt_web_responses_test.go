@@ -20,8 +20,9 @@ func TestChatGPTWebResponsesTextContract(t *testing.T) {
 	parsed, err := parseChatGPTWebResponses([]byte(`{"model":"gpt-test","instructions":"rule","input":[{"role":"user","content":[{"type":"input_text","text":"question"}]},{"role":"assistant","content":"history"}],"store":false,"stream":true}`))
 	require.NoError(t, err)
 	require.True(t, parsed.stream)
+	require.NoError(t, ValidateChatGPTWebResponses([]byte(`{"model":"gpt-test","input":"q","tools":[],"tool_choice":"none","temperature":1,"top_p":1,"text":{"format":{"type":"text"}}}`)))
 	require.Equal(t, []chatgptweb.Message{{Role: "developer", Content: "rule"}, {Role: "user", Content: "question"}, {Role: "assistant", Content: "history"}}, parsed.messages)
-	for _, suffix := range []string{`"tools":[]`, `"temperature":0.2`, `"previous_response_id":"resp_1"`, `"background":true`, `"text":{"format":{"type":"json_object"}}`, `"stream":"true"`} {
+	for _, suffix := range []string{`"tools":[{"type":"function","name":"lookup"}]`, `"temperature":0.2`, `"previous_response_id":"resp_1"`, `"background":true`, `"text":{"format":{"type":"json_object"}}`, `"stream":"true"`} {
 		require.Error(t, ValidateChatGPTWebResponses([]byte(`{"model":"gpt-test","input":"q",`+suffix+`}`)), suffix)
 	}
 	for _, input := range []string{`[{"type":"function_call_output","call_id":"c","output":"x"}]`, `[{"role":"assistant","content":"text","tool_calls":[]}]`, `[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/img.png"}]}]`, `null`} {
@@ -65,6 +66,8 @@ func TestChatGPTWebResponsesUnaryAndStreaming(t *testing.T) {
 			}
 			require.Equal(t, result.ResponseID, response["id"])
 			require.Equal(t, "completed", response["status"])
+			require.Nil(t, response["usage"])
+			require.NotEmpty(t, response["sub2api_usage_estimate"])
 			require.Equal(t, "response", response["object"])
 			require.Equal(t, "client-model", response["model"])
 			item := response["output"].([]any)[0].(map[string]any)
@@ -89,4 +92,20 @@ func TestChatGPTWebResponsesPartialDoesNotReplayOrComplete(t *testing.T) {
 	require.Contains(t, w.Body.String(), "response.output_text.delta")
 	require.NotContains(t, w.Body.String(), "response.completed")
 	require.Equal(t, 1, upstream.calls)
+}
+
+func TestChatGPTWebResponsesAttachmentContract(t *testing.T) {
+	valid := []byte(`{"model":"model","input":[{"role":"user","content":[{"type":"input_text","text":"read"},{"type":"input_file","filename":"note.txt","file_data":"data:text/plain;base64,aGVsbG8="}]}]}`)
+	parsed, err := parseChatGPTWebResponses(valid)
+	require.NoError(t, err)
+	require.Len(t, parsed.messages, 1)
+	require.Len(t, parsed.messages[0].Attachments, 1)
+	require.Equal(t, "hello", string(parsed.messages[0].Attachments[0].Data))
+	for _, invalid := range []string{
+		`{"model":"model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_external"}]}]}`,
+		`{"model":"model","input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,aGVsbG8="}]},{"role":"user","content":"next"}]}`,
+		`{"model":"model","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"aA==","format":"wav"}}]}]}`,
+	} {
+		require.Error(t, ValidateChatGPTWebResponses([]byte(invalid)), invalid)
+	}
 }

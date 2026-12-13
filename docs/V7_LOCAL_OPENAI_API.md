@@ -13,20 +13,20 @@ for actual generation.
 
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
-| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text-only; no tools, multimodal input, or live-provider acceptance claimed |
+| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; custom tools, audio/video and non-default sampling/structured output remain unsupported; no live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
-| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; two message include selectors supported; other item types remain unsupported |
+| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); opaque item references are not resolved |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go; pkg/localopenai/blob.go; migration 256 | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; uploads up to 8 GiB with bounded 1 MiB SQL chunks and 64 MiB parts; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
-| Very long text via attachments and chunk aggregation | handler/local_openai_attachments.go; local_openai_long_context.go; pkg/localopenai/long_context.go; migration 257 | Explicit local file_id becomes inline file_data; opt-in long user text becomes an inline UTF-8 text file. Scoped long-context Batch splits a text file, executes each chunk, then runs a final synthesis over complete text results. Attachment routing requires positively configured native Responses capability. No claim of exceeding a model's context window |
+| Very long text via attachments and chunk aggregation | handler/local_openai_attachments.go; local_openai_long_context.go; pkg/localopenai/long_context.go; migration 257 | Explicit local file_id becomes inline file_data; opt-in long user text becomes an inline UTF-8 text file. Scoped long-context Batch splits a text file, executes each chunk, then runs a final synthesis over complete text results. Native OpenAI file routing requires positively configured Responses/file capability; dedicated Anthropic/Gemini groups support final-user UTF-8 text and raster-image adapters, and explicit Web routing supports its bounded upload contract. No claim of exceeding a model's context window |
 | Text Batch | handler/local_openai_batch.go; pkg/localopenai/batch.go; migration 255 | Scoped create/list/get/cancel, immutable JSONL input, 24-hour window, cross-replica claims/leases, ordinary gateway dispatch, terminal output/error Files, bounded local quota and no automatic redispatch after an ambiguous interruption. Unit and integration fixtures; no live acceptance claimed |
 | Image variations | handler/local_openai_variations.go and server/routes/gateway.go | POST /v1/images/variations (also root alias); one fully decoded PNG/JPEG/WebP, explicit model (required for group allowlist enforcement), n=1–10 (subject to the existing native image capability/scheduler), b64_json, optional supported size; rewrites through the existing image edits route after group/model policy. This is an edit-based approximation, not a native upstream variation API |
 
 ## ChatGPT Web requirements and authentication
 
 The Web transport is isolated from Codex and is selected only when the caller
-explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream and store; unsupported parameters are rejected. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks estimated usage on both Chat Completions and Responses, in unary and streaming modes. Unknown Web Chat fields are rejected rather than silently ignored. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
+explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream, store and supported inline user attachments. Unsupported effective tool, sampling and structured-output controls are rejected; neutral defaults are accepted. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks estimated usage on both Chat Completions and Responses, in unary and streaming modes. The official `usage` field is null when upstream counts are unavailable; the separate `sub2api_usage_estimate` extension contains local text-token estimates (including UTF-8 document text, excluding unknown image and upstream internal tokens). Existing internal billing uses these estimates, not measured Web usage. For Chat SSE, the estimate is emitted in a separate final usage-only chunk when `stream_options.include_usage` is true. Unknown Web Chat fields are rejected rather than silently ignored. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The retry
 compares against the exact bearer token used by the rejected request, not an
 older scheduler snapshot or a mutable Account pointer. The request
@@ -110,18 +110,24 @@ send `X-Sub2API-Long-Context: attachment` to convert user text parts of at
 least 64 KiB into inline UTF-8 text attachments, preserving original bytes,
 short task instructions and other roles. The gateway still enforces its body
 budget and the 25 MiB local attachment cap. This is an explicit representation
-change, not transparent model context expansion. It is rejected for the private
-text-only Web transport and local conversation replay, rather than changing
-previously stored history silently.
+change, not transparent model context expansion. It is rejected for local conversation replay rather than changing previously stored history silently. Web and dedicated Anthropic/Gemini groups accept the final user attachment subject to their limits.
 
 Local file-data rewriting, including explicit local file IDs, marks the
 request for scheduling to a native OpenAI API-key account with positive
 Responses endpoint support and operator-confirmed account extra
 `openai_local_file_input_confirmed: true`. This flag is an operator assertion
 based on testing the account's models, not an automatic provider discovery
-claim. Unknown, Web/OAuth, non-OpenAI and incompatible conversion paths are
-not eligible; local image references retain the pre-existing image path.
-The flag is preserved in the scheduling projection.
+claim. Unknown OpenAI API-key accounts and incompatible conversion paths are
+not eligible for this native OpenAI file capability. The flag is preserved
+in the scheduling projection. Explicit Web routing instead uses the separate
+Web OAuth capability and uploads local bytes via its attachment protocol.
+Dedicated Anthropic and Gemini groups convert the final user UTF-8 file to
+the existing native document/text representation, or a Responses raster image
+to the native image representation. A selected account with a different
+platform, adaptive or credential-shadow routing is rejected before dispatch.
+Gemini represents plain text documents as text parts; this is not a claim of
+a provider file-storage service or increased context capacity. Other groups
+and binary document formats are not enabled by this local attachment path.
 
 For text requiring multiple model calls, POST `/v1/sub2api/long-context/batches`
 with `input_file_id` (local UTF-8 file, purpose user_data or assistants),
@@ -189,10 +195,20 @@ and non-OpenAI groups retain their pre-existing generation behavior.
 
 Release blockers and limitations must not be represented as implemented:
 
-- The independent Web transport includes a local text-only Responses adapter;
-  no tool/function calls, multimodal transport, JSON mode, or unsupported sampling
-  controls. Its usage counters are estimates. A live authorized OAuth account
-  and the actual upstream protocol/model catalog must be tested separately.
+- W11–W14: Web returns text and supports real attachment upload for UTF-8 text,
+  JSON/XML and PNG/JPEG/GIF/WebP images, up to 10 files and 25 MiB total in the
+  final user message only. Inline base64 input (including owner-checked local
+  file references) is validated before upload. Remote URLs, opaque upstream file IDs,
+  audio/video, unsupported binary documents and historical Web attachments are
+  rejected. Upload creation, signed HTTPS Azure Blob PUT, completion and bounded
+  processing polling precede the conversation; OAuth headers are never forwarded
+  to the blob host; automatic retry/failover is stopped once upload can have begun.
+  Private Web protocol reference: [gptweb2api direct transport](https://github.com/5yu4n/gptweb2api/blob/985f4f45a49fbfdb2f8524686ab25759fd5195bb/docs/DIRECT_TRANSPORT.md)
+  and [compatibility notes](https://github.com/5yu4n/gptweb2api/blob/985f4f45a49fbfdb2f8524686ab25759fd5195bb/docs/API_COMPATIBILITY.md).
+  Neither reference establishes native arbitrary custom tools/function calls, JSON
+  mode, effective sampling/output-token controls, or exact token usage. These are
+  not emulated or presented as implemented. Live OAuth upload/model/usage acceptance
+  remains pending.
 - Local response persistence follows the Responses API default store=true
   behavior for unary and streaming responses, with a 30-day
   local retention period. For streaming requests, nonterminal events are
@@ -205,18 +221,36 @@ Release blockers and limitations must not be represented as implemented:
   request bodies (the existing gateway body limit still applies). Conversation streaming uses the same replay and append logic as unary; the
   terminal event is withheld until the response and conversation transaction
   succeeds, including when `store:false` only appends the conversation.
-- Conversation replay supports messages (including refusals), function and custom
-  tool calls, and string or typed text/image/file tool outputs. The supported `include` selectors are
-  `message.input_image.image_url` and `message.output_text.logprobs`;
-  unsupported selectors/item types are rejected rather than fabricated. Item creation, listing and retrieval consistently project the supported selectors without removing stored replay content.
+- C13: In addition to messages, refusals, function/custom tool calls and their
+  outputs, the local storage/replay path recognizes reasoning, compaction,
+  computer call/output, file and Web search calls, code interpreter and image
+  generation calls, local shell/shell call-output, apply patch call-output, MCP
+  list/call/approval request-response, tool search call/output and additional tools. Advanced input items
+  require a native OpenAI API-key account with positively confirmed Responses
+  support; provider-generated advanced items retain their origin account and
+  original upstream IDs internally. Reasoning-only replay may use the original
+  regular Codex OAuth account (its existing stateless encrypted-reasoning adapter
+  strips upstream-only IDs). Account-bound caller items without owned
+  provenance and opaque `item_reference` items fail closed; advanced Web/legacy
+  compatibility replay is not supported. No tool is executed by the local store.
+  Item creation/list/retrieve consistently project `message.input_image.image_url`,
+  `message.output_text.logprobs`, `file_search_call.results`, `web_search_call.results`,
+  `web_search_call.action.sources`, `computer_call_output.output.image_url`,
+  `code_interpreter_call.outputs` and `reasoning.encrypted_content` without deleting
+  any stored replay fields. Upstream optional content is retained only when
+  supplied by the provider. New/unknown item types and full live model-specific
+  compatibility remain outside the verified contract.
 - The Uploads size contract now permits 8 GiB with chunked SQL storage.
   Direct Files Create, attachment inlining and Batch input retain their 25 MiB
   bound. The new per-key reservation, configurable gateway limit, PostgreSQL
   disk capacity and 1000-part limit remain operational constraints; an actual
   8 GiB end-to-end upload has not been accepted in a running deployment.
 - Long-context automation must not promise to exceed a model's own context
-  window. Local attachment resolution does not make Web or other providers
-  support files. Inline UTF-8 plain-text and image attachments are included in the existing current-user moderation extraction; format-specific binary document extraction and live policy acceptance are not established. Automatic prompt-to-file conversion and chunk aggregation
+  window. A07 expands local owner-checked attachment routing to the bounded Web
+  upload and dedicated Anthropic/Gemini conversion paths above, not all models
+  or providers. Inline UTF-8 plain-text and image attachments are included in the
+  existing current-user moderation extraction; format-specific binary document
+  extraction and live policy acceptance are not established. Automatic prompt-to-file conversion and chunk aggregation
   are implemented as explicit opt-in local extensions above; no live provider
   compatibility or arbitrary-context accuracy is asserted.
 - Text Batch is implemented for self-contained, non-streaming text requests

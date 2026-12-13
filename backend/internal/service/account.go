@@ -98,10 +98,12 @@ const (
 	OpenAIEndpointCapabilityChatGPTWeb      OpenAIEndpointCapability = "chatgpt_web"
 	// Local file inlining is intentionally fail-closed: only operator-observed
 	// native OpenAI Responses accounts are eligible.
-	OpenAIEndpointCapabilityLocalFileInput OpenAIEndpointCapability = "local_file_input"
-	OpenAIEndpointCapabilityEmbeddings     OpenAIEndpointCapability = "embeddings"
-	OpenAIEndpointCapabilityAlphaSearch    OpenAIEndpointCapability = "alpha_search"
-	OpenAIEndpointCapabilityLive           OpenAIEndpointCapability = "live"
+	OpenAIEndpointCapabilityLocalFileInput             OpenAIEndpointCapability = "local_file_input"
+	OpenAIEndpointCapabilityLocalConversationItems     OpenAIEndpointCapability = "local_conversation_items"
+	OpenAIEndpointCapabilityLocalConversationReasoning OpenAIEndpointCapability = "local_conversation_reasoning"
+	OpenAIEndpointCapabilityEmbeddings                 OpenAIEndpointCapability = "embeddings"
+	OpenAIEndpointCapabilityAlphaSearch                OpenAIEndpointCapability = "alpha_search"
+	OpenAIEndpointCapabilityLive                       OpenAIEndpointCapability = "live"
 	// OpenAIEndpointCapabilityGrokMediaGeneration keeps image/video generation
 	// away from Grok accounts that are explicitly disabled or whose billing
 	// entitlement probe was forbidden. Video status lookups intentionally do not
@@ -2067,6 +2069,18 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	if capability == OpenAIEndpointCapabilityChatGPTWeb {
 		return a.Platform == PlatformOpenAI && a.IsOpenAIOAuth() &&
 			!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() && !a.IsCredentialShadow()
+	}
+	if capability == OpenAIEndpointCapabilityLocalConversationReasoning {
+		return a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityLocalConversationItems) ||
+			(a.IsOpenAIOAuth() && a.UsesOpenAICodexProtocol() && !a.IsOpenAIPersonalAccessToken() &&
+				!a.IsOpenAIAgentIdentity() && !a.IsCredentialShadow() &&
+				a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses))
+	}
+	if capability == OpenAIEndpointCapabilityLocalConversationItems {
+		return a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
+			!a.IsCredentialShadow() && !a.routesByModel() && !a.IsAdaptiveAPIProtocol() && !a.IsAnthropicProtocol() &&
+			openai_compat.ResolveResponsesSupport(a.Extra) == openai_compat.ResponsesSupportYes &&
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
 	}
 	if capability == OpenAIEndpointCapabilityLocalFileInput {
 		confirmed, _ := a.Extra[AccountExtraOpenAILocalFileInput].(bool)

@@ -307,6 +307,13 @@ func localInput(raw json.RawMessage) ([]json.RawMessage, error) {
 // not upstream item IDs; call_id must stay unchanged to pair tool output.
 func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 	out := make([]json.RawMessage, 0, len(items))
+	originalIDs := map[string]json.RawMessage{}
+	for _, raw := range items {
+		var v map[string]json.RawMessage
+		if json.Unmarshal(raw, &v) == nil && localString(v[localUpstreamItemID]) {
+			originalIDs[itemID(raw)] = v[localUpstreamItemID]
+		}
+	}
 	for _, raw := range items {
 		var item map[string]json.RawMessage
 		if json.Unmarshal(raw, &item) != nil || item == nil {
@@ -343,7 +350,31 @@ func localMessageHistory(items []json.RawMessage) ([]json.RawMessage, error) {
 			}
 			item = map[string]json.RawMessage{"type": item["type"], "call_id": item["call_id"], "output": item["output"]}
 		default:
-			return nil, localopenai.ErrInvalid
+			if localUpstream := item[localUpstreamItemID]; localString(localUpstream) {
+				item["id"] = localUpstream
+			} else {
+				var id string
+				_ = json.Unmarshal(item["id"], &id)
+				if strings.HasPrefix(id, "item_local_") {
+					delete(item, "id")
+				}
+			}
+			if typ == "mcp_approval_response" || typ == "local_shell_call_output" {
+				field := "approval_request_id"
+				if typ == "local_shell_call_output" {
+					field = "id"
+				}
+				var id string
+				_ = json.Unmarshal(item[field], &id)
+				if original, ok := originalIDs[id]; ok {
+					item[field] = original
+				}
+			}
+			delete(item, localUpstreamItemID)
+			delete(item, localUpstreamItemAccount)
+			if err := localValidateAdvancedItem(item, typ); err != nil {
+				return nil, err
+			}
 		}
 		msg, err := json.Marshal(item)
 		if err != nil {
@@ -491,17 +522,26 @@ func (h *LocalOpenAIHandler) persistLocalResponse(c *gin.Context, owner localope
 			return err
 		}
 		visible := make([]json.RawMessage, 0, len(result.Output))
-		for _, item := range result.Output {
-			var typ struct {
-				Type string `json:"type"`
+		for _, raw := range result.Output {
+			var item map[string]json.RawMessage
+			if err = json.Unmarshal(raw, &item); err != nil || item == nil {
+				return localopenai.ErrInvalid
 			}
-			if err = json.Unmarshal(item, &typ); err != nil {
+			delete(item, localUpstreamItemID)
+			delete(item, localUpstreamItemAccount)
+			if localAdvancedType(raw) != "" {
+				if account := c.GetInt64(opsAccountIDKey); account > 0 {
+					item[localUpstreamItemAccount], err = json.Marshal(account)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			raw, err = json.Marshal(item)
+			if err != nil {
 				return err
 			}
-			if typ.Type == "reasoning" {
-				continue
-			}
-			visible = append(visible, item)
+			visible = append(visible, raw)
 		}
 		if len(visible) == 0 {
 			return localopenai.ErrInvalid
@@ -670,7 +710,25 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 				localError(c, err)
 				return
 			}
+			if err = localCallerItems(added); err != nil {
+				localError(c, err)
+				return
+			}
 			all := append(append([]json.RawMessage{}, rec.Items...), added...)
+			account, advanced, err := localAdvancedHistory(all)
+			if err != nil {
+				localError(c, err)
+				return
+			}
+			if advanced {
+				if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+					localError(c, localopenai.ErrInvalid)
+					return
+				}
+				c.Set(localAdvancedItemsKey, true)
+				c.Set(localAdvancedReasoningOnlyKey, account > 0 && localOnlyAdvancedReasoning(all))
+				c.Set(localAdvancedAccountKey, account)
+			}
 			history, err := localMessageHistory(all)
 			if err != nil {
 				localError(c, err)

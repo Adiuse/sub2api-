@@ -602,3 +602,47 @@ func TestLocalFilesCreateExpiryContract(t *testing.T) {
 		})
 	}
 }
+
+// Local file IDs are scoped to the grouped key before any provider receives
+// bytes; actual native conversion and Web upload are tested independently.
+func TestLocalNativeAndWebAttachmentReference(t *testing.T) {
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformGemini, service.PlatformOpenAI, service.PlatformGrok} {
+		t.Run(platform, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			h := NewLocalOpenAIHandler(localopenai.New(db))
+			r := gin.New()
+			r.Use(func(c *gin.Context) {
+				group := int64(10)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 7, GroupID: &group, Group: &service.Group{Platform: platform}})
+				c.Next()
+			})
+			r.POST("/v1/responses", h.ResolveFileReferences(1<<20, func(c *gin.Context) {
+				body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				require.NoError(t, err)
+				require.Contains(t, string(body), "data:text/plain;base64,aGVsbG8=")
+				require.NotContains(t, string(body), "file_local_example")
+				if platform == service.PlatformAnthropic || platform == service.PlatformGemini {
+					require.Equal(t, platform, c.GetString(localNativeAttachmentPlatformKey))
+				}
+				c.Status(200)
+			}))
+			if platform != service.PlatformGrok {
+				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example").WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow("file_local_example", "file", []byte(`{"filename":"input.txt"}`), []byte("hello"), time.Now(), nil))
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_example"}]}]}`))
+			if platform == service.PlatformOpenAI {
+				req.Header.Set("X-ChatGPT-Web-Transport", "true")
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if platform == service.PlatformGrok {
+				require.Equal(t, 400, w.Code)
+			} else {
+				require.Equal(t, 200, w.Code, w.Body.String())
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

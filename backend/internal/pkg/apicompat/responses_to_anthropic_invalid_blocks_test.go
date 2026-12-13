@@ -221,3 +221,11 @@ func TestAnthropicContentIsOnlyBlankText(t *testing.T) {
 		require.Equal(t, tc.want, anthropicContentIsOnlyBlankText(json.RawMessage(tc.raw)), "raw=%q", tc.raw)
 	}
 }
+
+func TestResponsesToAnthropic_LocalPlainTextDocument(t *testing.T) {
+	messages := responsesToAnthropicMessages(t, `[{"type":"message","role":"user","content":[{"type":"input_file","filename":"note.txt","file_data":"data:text/plain;base64,aGVsbG8="}]}]`)
+	require.Len(t, messages, 1)
+	require.Contains(t, string(messages[0].Content), `"type":"document"`)
+	require.Contains(t, string(messages[0].Content), `"type":"text"`)
+	require.Contains(t, string(messages[0].Content), `"data":"hello"`)
+}

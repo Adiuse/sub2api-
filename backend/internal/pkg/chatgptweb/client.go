@@ -56,8 +56,17 @@ type Model struct {
 }
 
 type Message struct {
-	Role    string
-	Content string
+	Role        string
+	Content     string
+	Attachments []Attachment
+	// Parts is populated for mixed image/text input to preserve its order.
+	Parts []MessagePart
+}
+
+type MessagePart struct {
+	Text string
+	// ImageIndex points into Attachments; -1 denotes a text part.
+	ImageIndex int
 }
 
 type Event struct {
@@ -153,7 +162,7 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	return models, nil
 }
 
-func (c *Client) Stream(ctx context.Context, model string, messages []Message, emit func(Event) error) error {
+func (c *Client) Stream(ctx context.Context, model string, messages []Message, emit func(Event) error) (retErr error) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return errors.New("ChatGPT Web model is required")
@@ -164,9 +173,22 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, e
 	if emit == nil {
 		return errors.New("ChatGPT Web stream callback is nil")
 	}
-	payload, err := json.Marshal(buildConversationPayloadWithTimezone(model, messages, c.timezone, c.timezoneOffsetMin))
-	if err != nil {
-		return fmt.Errorf("encode ChatGPT Web conversation request: %w", err)
+	if err := ValidateMessages(ctx, messages); err != nil {
+		return err
+	}
+	wire := buildConversationPayloadWithTimezone(model, messages, c.timezone, c.timezoneOffsetMin)
+	for _, message := range messages {
+		if len(message.Attachments) > 0 {
+			defer func() {
+				if retErr != nil {
+					retErr = &AttachmentTurnError{Err: retErr}
+				}
+			}()
+			if err := c.uploadAttachments(ctx, messages, wire); err != nil {
+				return err
+			}
+			break
+		}
 	}
 	sessionID := newUUID()
 	turnTraceID := newUUID()
@@ -184,6 +206,10 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, e
 	})
 	if err != nil {
 		return &RequirementsBrokerError{Err: err}
+	}
+	payload, err := json.Marshal(wire)
+	if err != nil {
+		return fmt.Errorf("encode ChatGPT Web conversation request: %w", err)
 	}
 	req, err := c.newRequest(ctx, http.MethodPost, c.baseURL+"/backend-api/f/conversation", bytes.NewReader(payload), "text/event-stream")
 	if err != nil {

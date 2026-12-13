@@ -206,7 +206,7 @@ func TestChatGPTWebStrictFieldsAndEstimatedUsage(t *testing.T) {
 		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"seed":42}`, false},
 		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"modalities":["audio"]}`, false},
 		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}]}`, true},
-		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"stream":true}`, true},
+		{`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":true}}`, true},
 	} {
 		before := upstream.calls
 		w := httptest.NewRecorder()
@@ -216,6 +216,8 @@ func TestChatGPTWebStrictFieldsAndEstimatedUsage(t *testing.T) {
 		if tc.success {
 			require.NoError(t, err)
 			require.Equal(t, "true", w.Header().Get("X-Sub2API-Usage-Estimated"))
+			require.Contains(t, w.Body.String(), `"usage":null`)
+			require.Contains(t, w.Body.String(), `"sub2api_usage_estimate"`)
 			require.Equal(t, before+1, upstream.calls)
 		} else {
 			require.Error(t, err)

@@ -2,6 +2,7 @@ package chatgptbrowseragent
 
 import (
 	"os"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -139,60 +140,42 @@ func TestBrowserArgsUseLoopbackDevToolsAndPersistentProfile(t *testing.T) {
 	}
 }
 
-func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
-	valid := Request{
-		Method: "post",
-		Path:   "/backend-api/f/conversation?foo=bar",
-		Headers: map[string]string{
-			"Content-Type":       "application/json",
-			"OAI-Device-Id":      "device-1",
-			"ChatGPT-Account-ID": "account-1",
-		},
-		Body: []byte(`{"hello":"world"}`),
-	}
-	got, err := validateRequest(valid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Method != "POST" || got.Headers["content-type"] != "application/json" || got.Headers["chatgpt-account-id"] != "account-1" {
-		t.Fatalf("request was not normalized: %#v", got)
-	}
-	newline := string([]byte{13, 10})
+func TestBuildOperationRequestAllowsOnlyTypedContractV1(t *testing.T) {
+	body := []byte(`{"action":"next","messages":[]}`)
 	for _, request := range []Request{
-		{Method: "GET", Path: "https://evil.example/backend-api/me"},
-		{Method: "GET", Path: "//evil.example/backend-api/me"},
-		{Method: "GET", Path: "/api/me"},
-		{Method: "GET", Path: "/backend-api/../admin"},
-		{Method: "GET", Path: "/backend-api/me#fragment"},
-		{Method: "GET", Path: "/backend-api/me?query=value#fragment"},
-		{Method: "TRACE", Path: "/backend-api/me"},
-		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Cookie": "session=secret"}},
-		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Authorization": "Bearer secret"}},
-		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"X-Test": "value"}},
-		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Accept": "ok" + newline + "Injected: yes"}},
+		{Method:"GET", Path:"/backend-api/me"},
+		{Method:"GET", Path:"/backend-api/files"},
+		{Method:"DELETE", Path:"/backend-api/me"},
+		{Method:"POST", Path:"/backend-api/f/conversation", Headers:map[string]string{"Authorization":"Bearer secret"}},
 	} {
-		if _, err := validateRequest(request); err == nil {
-			t.Errorf("unsafe request accepted: %#v", request)
+		var op OperationID
+		if request.Method == "GET" && request.Path == "/backend-api/models" { op = OperationModelsList }
+		if request.Method == "POST" && request.Path == "/backend-api/f/conversation" { op = OperationConversationCreate }
+		if op == "" {
+			if _, _, err := buildOperationRequest(op, request.Body, "device"); err == nil {
+				t.Errorf("unregistered operation accepted: %#v", request)
+			}
 		}
+	}
+	if _, _, err := buildOperationRequest(OperationModelsList, []byte(`{}`), "device"); err == nil {
+		t.Fatal("GET operation accepted a request body")
+	}
+	if _, _, err := buildOperationRequest(OperationConversationCreate, body, "device"); err == nil {
+		t.Fatal("malformed conversation payload accepted")
 	}
 }
 
-func TestValidateRequestEnforcesBodyAndHeaderLimits(t *testing.T) {
-	if _, err := validateRequest(Request{
-		Method: "POST",
-		Path:   "/backend-api/f/conversation",
-		Body:   make([]byte, maxRequestBodyBytes+1),
-	}); err == nil {
-		t.Fatal("oversized request body accepted")
-	}
-	if _, err := validateRequest(Request{
-		Method: "GET",
-		Path:   "/backend-api/me",
-		Headers: map[string]string{
-			"Accept": strings.Repeat("x", (16<<10)+1),
-		},
-	}); err == nil {
-		t.Fatal("oversized request header accepted")
+func TestOperationHeaderValidationRejectsCallerControlledHeaders(t *testing.T) {
+	for _, headers := range []map[string]string{
+		{"authorization":"Bearer secret"},
+		{"cookie":"session=secret"},
+		{"origin":"https://evil.example"},
+		{"accept":"text/html"},
+	} {
+		request := browserRequest{OperationID:OperationModelsList, Method:http.MethodGet, Path:"/backend-api/models", Headers:headers}
+		if _, err := validateRequest(request); err == nil {
+			t.Errorf("unsafe operation headers accepted: %#v", headers)
+		}
 	}
 }
 

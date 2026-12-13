@@ -1,6 +1,7 @@
 package chatgptbrowseragent
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -87,7 +88,7 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 
 func TestGenericFetchIsDisabled(t *testing.T) {
 	agent := &Agent{}
-	err := agent.Fetch(nil, Request{Method: "GET", Path: "/backend-api/models"}, func(ResponseEvent) error { return nil })
+	err := agent.Fetch(context.Background(), Request{Method: "GET", Path: "/backend-api/models"}, func(ResponseEvent) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "typed Execute") {
 		t.Fatalf("Fetch error = %v, want generic tunnel rejection", err)
 	}

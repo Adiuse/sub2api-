@@ -17,11 +17,11 @@ import (
 type OperationID string
 
 const (
-	OperationIdentitySessionRead  OperationID = "identity.session.read"
-	OperationIdentityProfileRead  OperationID = "identity.profile.read"
-	OperationModelsList           OperationID = "models.list"
-	OperationConversationCreate   OperationID = "conversation.create_stream"
-	identityProfileRefreshInterval            = 5 * time.Minute
+	OperationIdentitySessionRead OperationID = "identity.session.read"
+	OperationIdentityProfileRead OperationID = "identity.profile.read"
+	OperationModelsList          OperationID = "models.list"
+	OperationConversationCreate  OperationID = "conversation.create_stream"
+	identityProfileRefreshInterval           = 5 * time.Minute
 )
 
 var (
@@ -462,7 +462,9 @@ func isCanonicalUUID(value string) bool {
 				return false
 			}
 		default:
-			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			isDecimalDigit := r >= '0' && r <= '9'
+			isLowerHexDigit := r >= 'a' && r <= 'f'
+			if !isDecimalDigit && !isLowerHexDigit {
 				return false
 			}
 		}

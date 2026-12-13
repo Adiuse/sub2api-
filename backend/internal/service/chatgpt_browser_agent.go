@@ -375,11 +375,23 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	defer func() { _ = tx.Rollback() }()
 	var existingOwner int64
 	ownerErr := tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agents WHERE account_id=$1", accountID).Scan(&existingOwner)
-	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) { return nil, ownerErr }
-	if ownerErr == nil && existingOwner != adminID { return nil, errors.New("this Browser Agent binding belongs to another administrator") }
+	if ownerErr != nil {
+		if !errors.Is(ownerErr, sql.ErrNoRows) {
+			return nil, ownerErr
+		}
+	}
+	if ownerErr == nil && existingOwner != adminID {
+		return nil, errors.New("this Browser Agent binding belongs to another administrator")
+	}
 	ownerErr = tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agent_pairings WHERE account_id=$1", accountID).Scan(&existingOwner)
-	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) { return nil, ownerErr }
-	if ownerErr == nil && existingOwner != adminID { return nil, errors.New("this Browser Agent pairing belongs to another administrator") }
+	if ownerErr != nil {
+		if !errors.Is(ownerErr, sql.ErrNoRows) {
+			return nil, ownerErr
+		}
+	}
+	if ownerErr == nil && existingOwner != adminID {
+		return nil, errors.New("this Browser Agent pairing belongs to another administrator")
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id = $1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return nil, fmt.Errorf("invalidate previous Browser Agent binding: %w", err)
 	}

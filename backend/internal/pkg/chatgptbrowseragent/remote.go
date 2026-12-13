@@ -25,7 +25,7 @@ const maxRemoteFrameBytes = 24 << 20
 
 var (
 	errRemoteBrowserExited = errors.New("local ChatGPT browser process exited")
-	errRemoteCredentialRejected = errors.New("Browser Agent device credential or pairing was rejected")
+	errRemoteCredentialRejected = errors.New("browser agent device credential or pairing was rejected")
 )
 
 type RemoteConfig struct {
@@ -79,11 +79,11 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 	if err != nil { return err }
 	remote.GatewayURL = gatewayURL
 	remote.PairingCode = strings.TrimSpace(remote.PairingCode)
-	if len(remote.PairingCode) > 256 { return errors.New("Browser Agent pairing code is invalid") }
+	if len(remote.PairingCode) > 256 { return errors.New("browser agent pairing code is invalid") }
 	if remote.ReconnectMin <= 0 { remote.ReconnectMin = time.Second }
 	if remote.ReconnectMax <= 0 { remote.ReconnectMax = 30*time.Second }
 	if remote.ReconnectMax < remote.ReconnectMin || remote.ReconnectMax > 2*time.Minute {
-		return errors.New("Browser Agent reconnect interval is invalid")
+		return errors.New("browser agent reconnect interval is invalid")
 	}
 	for {
 		agent, err := Start(ctx, config)
@@ -131,7 +131,7 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		if ctx.Err() != nil { return nil }
 		select { case <-agent.done: return errRemoteBrowserExited; default: }
 		if !hasCredential && remote.PairingCode != "" {
-			return fmt.Errorf("Browser Agent pairing failed before a durable device credential was issued: %w", err)
+			return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", err)
 		}
 		if errors.Is(err, errRemoteCredentialRejected) { return err }
 		if err == nil { backoff = remote.ReconnectMin }
@@ -255,7 +255,7 @@ func remoteHandshakeError(frame remoteFrame) error {
 	if frame.ErrorCode == "credential_rejected" || frame.ErrorCode == "" {
 		return fmt.Errorf("%w: %s", errRemoteCredentialRejected, message)
 	}
-	return fmt.Errorf("Browser Agent handshake is temporarily unavailable: %s", message)
+	return fmt.Errorf("browser agent handshake is temporarily unavailable: %s", message)
 }
 
 func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {

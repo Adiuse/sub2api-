@@ -89,12 +89,12 @@ type ResponseEvent struct {
 }
 
 type wireRequest struct {
-	RequestID  string            `json:"request_id"`
-	OperationID OperationID      `json:"operation_id"`
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Headers    map[string]string `json:"headers"`
-	BodyBase64 string            `json:"body_base64,omitempty"`
+	RequestID   string            `json:"request_id"`
+	OperationID OperationID       `json:"operation_id"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	Headers     map[string]string `json:"headers"`
+	BodyBase64  string            `json:"body_base64,omitempty"`
 }
 
 type wireEvent struct {

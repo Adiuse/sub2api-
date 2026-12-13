@@ -273,7 +273,13 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	_ = conn.SetReadDeadline(time.Now().Add(15*time.Second))
 	challenge, err := readRemoteFrame(conn)
 	if err != nil { return fmt.Errorf("read Browser Agent proof challenge: %w", err) }
-	if challenge.Type == "error" { return fmt.Errorf("%w: %s", errRemoteCredentialRejected, sanitizeRemoteError(challenge.Error)) }
+	if challenge.Type == "error" {
+		message := sanitizeRemoteError(challenge.Error)
+		if challenge.ErrorCode == "credential_rejected" || challenge.ErrorCode == "" {
+			return fmt.Errorf("%w: %s", errRemoteCredentialRejected, message)
+		}
+		return fmt.Errorf("Browser Agent handshake is temporarily unavailable: %s", message)
+	}
 	challengeType, proofType := "agent_challenge", "agent_proof"
 	if !hasCredential { challengeType, proofType = "pair_challenge", "pair_proof" }
 	if challenge.Type != challengeType || challenge.AgentID == "" || challenge.AccountID <= 0 ||

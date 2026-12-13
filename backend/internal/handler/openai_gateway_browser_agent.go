@@ -210,7 +210,11 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 			return r
 		}, message)
 		if len(message) > 256 { message = message[:256] }
-		_ = conn.WriteJSON(gin.H{"type": "error", "error": message})
+		errorCode := "retryable"
+		if service.IsBrowserAgentCredentialError(err) {
+			errorCode = "credential_rejected"
+		}
+		_ = conn.WriteJSON(gin.H{"type": "error", "error_code": errorCode, "error": message})
 	}
 }
 

@@ -161,6 +161,8 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("remove stale browser debugging marker: %w", err)
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect browser debugging marker: %w", statErr)
 	}
 
 	executable, err := findBrowser(config.Browser)
@@ -490,16 +492,24 @@ func (a *Agent) waitForDocumentReady(ctx context.Context, session string) error 
 }
 
 func (a *Agent) ensureChatGPTOrigin(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
 	var result struct {
 		Result struct {
 			Value string `json:"value"`
 		} `json:"result"`
 	}
 	if err := a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
-		"expression": "location.origin",
+		"expression": "location.origin + '|' + document.readyState",
 		"returnByValue": true,
-	}, &result); err == nil && result.Result.Value == chatGPTOrigin {
-		return nil
+	}, &result); err == nil {
+		parts := strings.SplitN(result.Result.Value, "|", 2)
+		if len(parts) == 2 && parts[0] == chatGPTOrigin && (parts[1] == "interactive" || parts[1] == "complete") {
+			return nil
+		}
 	}
 	if err := a.cdp.command(ctx, a.hiddenSession, "Page.navigate", map[string]any{"url": chatGPTURL}, nil); err != nil {
 		return fmt.Errorf("navigate background browser context to ChatGPT: %w", err)

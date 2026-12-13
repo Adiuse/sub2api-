@@ -18,7 +18,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var errRemoteBrowserExited = errors.New("local ChatGPT browser process exited")
+var (
+	errRemoteBrowserExited = errors.New("local ChatGPT browser process exited")
+	errRemoteCredentialRejected = errors.New("Browser Agent device credential or pairing was rejected")
+)
 
 const maxRemoteFrameBytes = 20 << 20
 
@@ -101,6 +104,9 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			agent.deviceID = credential.DeviceID
 		}
 		runErr := runRemoteReconnectLoop(ctx, agent, remote, &credential, credentialErr == nil)
+		if credential.AgentID != "" && credential.AgentToken != "" {
+			remote.PairingCode = ""
+		}
 		_ = agent.Close()
 		if ctx.Err() != nil {
 			return nil
@@ -133,12 +139,15 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 			return errRemoteBrowserExited
 		default:
 		}
-		if !hasCredential && remote.PairingCode != "" {
-			return fmt.Errorf("Browser Agent pairing failed before a durable device credential was issued: %w", err)
-		}
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
 			remote.PairingCode = ""
+		}
+		if !hasCredential && remote.PairingCode != "" {
+			return fmt.Errorf("Browser Agent pairing failed before a durable device credential was issued: %w", err)
+		}
+		if errors.Is(err, errRemoteCredentialRejected) {
+			return err
 		}
 		if err == nil {
 			backoff = remote.ReconnectMin
@@ -158,7 +167,8 @@ func browserAgentWebSocketURL(raw string) (string, error) {
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", errors.New("Browser Agent gateway URL is invalid")
 	}
-	switch strings.ToLower(parsed.Scheme) {
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	switch parsed.Scheme {
 	case "https":
 		parsed.Scheme = "wss"
 	case "http":
@@ -300,7 +310,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		return errors.New("Gateway returned an invalid Browser Agent welcome frame")
 	}
 	if welcome.Type == "error" {
-		return fmt.Errorf("Browser Agent Gateway rejected connection: %s", sanitizeRemoteError(welcome.Error))
+		return fmt.Errorf("%w: %s", errRemoteCredentialRejected, sanitizeRemoteError(welcome.Error))
 	}
 	if welcome.Type != "paired" && welcome.Type != "welcome" {
 		return errors.New("Gateway returned an unexpected Browser Agent welcome frame")

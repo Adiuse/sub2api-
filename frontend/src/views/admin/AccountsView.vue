@@ -159,6 +159,12 @@
                 </Teleport>
               </div>
             </template>
+            <template #afterCreate>
+              <ChatGPTWebLoginAction
+                :show-profile-settings="showChatGPTBrowserProfile"
+                @update:show-profile-settings="showChatGPTBrowserProfile = $event"
+              />
+            </template>
           </AccountTableActions>
         </div>
         <div
@@ -523,6 +529,7 @@ import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
+import ChatGPTWebLoginAction from '@/components/admin/account/ChatGPTWebLoginAction.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
@@ -607,6 +614,7 @@ const selTypes = computed<AccountType[]>(() => {
   return [...types]
 })
 const showCreate = ref(false)
+const showChatGPTBrowserProfile = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
 const showImportData = ref(false)
@@ -1456,7 +1464,8 @@ const isAnyModalOpen = computed(() => {
     showStats.value ||
     showSchedulePanel.value ||
     showErrorPassthrough.value ||
-    showTLSFingerprintProfiles.value
+    showTLSFingerprintProfiles.value ||
+    showChatGPTBrowserProfile.value
   )
 })
 

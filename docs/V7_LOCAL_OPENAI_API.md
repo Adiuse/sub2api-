@@ -14,7 +14,7 @@ for actual generation.
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; gateway-local client function calling, JSON object/schema verification, stop sequences and visible-output token bounds; native hosted tools, audio/video and non-default sampling remain unsupported; no live-provider acceptance claimed |
-| Independent ChatGPT Web account onboarding | B01–B08 below; existing OAuth/credential/validation and fingerprint modules audited | Local-device browser and genuine profile selection required; account linking and Web inference remain blocked at the supported authorization handoff. No Codex registration, browser-session extraction, fingerprint impersonation or simulated account connection is accepted |
+| Independent ChatGPT Web account onboarding | B01–B08 below; existing OAuth/credential/validation and fingerprint modules audited | Local-device login preparation and native profile guidance implemented; in-panel genuine profile selection, account linking and Web inference remain open. No Codex registration, browser-session extraction, fingerprint impersonation or simulated account connection is accepted |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); owned local portable item references can be snapshotted; opaque upstream/provider-bound references are not resolved |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
@@ -106,6 +106,16 @@ Required user journey (distinct from the existing OpenAI/Codex account import):
   it must not be advertised as private ChatGPT Web chat usage. A separate
   Responses-only onboarding contract requires product approval and is outside
   B01–B05 rather than an implicit fallback.
+
+**Implemented preparation only:** `AccountsView.vue` reuses the existing account
+table action slot and `ChatGPTWebLoginAction.vue` reuses `BaseDialog`. The
+user-initiated login link opens the fixed genuine ChatGPT origin on the local
+device in the current browser profile without an opener or referrer. The
+adjacent profile control explains native profile selection and explicitly states
+that signing in does not connect an account. It does not select an arbitrary
+profile from the remote UI, install a local companion, verify login, create an
+account or schedule Web inference. `ChatGPTWebLoginAction.spec.ts` covers the
+link and profile dialog; real login and authorization acceptance remain open.
 
 **Verification gate:** ordinary login at chatgpt.com is not delegated
 authorization to a different origin. Until a supported Web-specific authorization

@@ -267,7 +267,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID)
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
-	status.Online = status.Online && session != nil && session.ready.Load()
+	status.Online = status.Online && session != nil && session.adminID == adminID && session.ready.Load()
 	if !status.Online && status.Status == "active" {
 		status.Status = "offline"
 	}
@@ -328,7 +328,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
-	if session != nil && session.identityID != "" {
+	if session != nil && session.adminID == adminID && session.identityID != "" {
 		if err := session.write(browserAgentFrame{Type: "bind", AccountID: accountID, ProfileID: session.profileID, ExpectedUserID: session.identityID}); err != nil {
 			return fmt.Errorf("identity was persisted but the connected Agent did not receive the binding; it will receive it on reconnect: %w", err)
 		}

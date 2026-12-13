@@ -14,7 +14,7 @@ for actual generation.
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
 | Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; gateway-local client function calling, JSON object/schema verification, stop sequences and visible-output token bounds; native hosted tools, audio/video and non-default sampling remain unsupported; no live-provider acceptance claimed |
-| Independent ChatGPT Web account onboarding | B01–B05 below; existing OAuth/credential/validation modules audited | Requested; blocked at authorized Web-session handoff. Ordinary ChatGPT browser sign-in alone does not authorize Sub2API. No Codex registration, browser-session extraction or simulated account connection is accepted |
+| Independent ChatGPT Web account onboarding | B01–B08 below; existing OAuth/credential/validation and fingerprint modules audited | Local-device browser and genuine profile selection required; account linking and Web inference remain blocked at the supported authorization handoff. No Codex registration, browser-session extraction, fingerprint impersonation or simulated account connection is accepted |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
 | Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); owned local portable item references can be snapshotted; opaque upstream/provider-bound references are not resolved |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
@@ -51,19 +51,35 @@ operator-managed dependency and must be secured and monitored separately.
 No challenge solver or credential harvesting is included.
 
 
-### Independent ChatGPT Web account onboarding (B01–B05)
+### Independent ChatGPT Web account onboarding (B01–B08)
 
 Required user journey (distinct from the existing OpenAI/Codex account import):
 
 | ID | Required behavior | Acceptance evidence |
 | --- | --- | --- |
 | B01 | The operator selects **Add ChatGPT Account** in the Sub2API account management interface. | The account-add action identifies this as ChatGPT Web, not Codex, and starts an explicit onboarding attempt. |
-| B02 | The user's system browser opens https://chatgpt.com/. | Navigation to the genuine ChatGPT site; no embedded replica, intercepted login form or Codex authorization page. |
+| B02 | A real browser running on the operator's own device opens https://chatgpt.com/ using the selected local browser profile. | No server-side, remote or embedded browser; navigation to the genuine ChatGPT site, without intercepted login forms or a Codex authorization page. |
 | B03 | The user signs in to their own ChatGPT account on that site. | Authentication, MFA and any account/workspace selection occur on OpenAI's own site. Sub2API never asks for the ChatGPT password, OTP or browser session cookie. |
 | B04 | After authentication, the user reaches the actual ChatGPT chat interface. | Browser acceptance check with an authorized test account; merely opening the home page or receiving an OAuth identity token is not proof. |
 | B05 | The user explicitly authorizes linking the signed-in account to Sub2API for independent Web requests. | A supported authorization handoff, verified identity and Web-specific permission, server-side account persistence through existing account management, successful authenticated Web model discovery and a real Web generation request. A cancelled/expired/denied attempt creates no connected account. |
+| B06 | Before opening the login, the operator can select a genuine local browser profile using a settings control beside the account action. The default is the profile currently running the Sub2API interface. | The chosen actual browser/profile and its native configuration are used. No synthetic device identity, TLS impersonation or fabricated fingerprint is generated or supplied for ChatGPT authentication. |
+| B07 | Keep any browser profile, credentials and cookies on the operator's device. If direct native profile selection requires a local companion, it must run with the operator's explicit consent and limited privileges. | No server-side browser, exported browser state, cookie copying, credential scraping or exposed browser debugging interface. Browser opening alone never reports that an account is connected. |
+| B08 | Preserve the selected real profile's ownership for authorized requests, independent of Codex. | Verify identity, profile association and Web-specific authorization before scheduling; require reauthorization on expiry/revocation and stop on access restrictions rather than retrying through a different identity. End-to-end acceptance with a consenting account includes actual generation, not just login. |
 
 #### Reuse audit and implementation gate
+
+- The existing `TLSFingerprintProfilesModal.vue` and
+  `internal/model/tls_fingerprint_profile.go` manage server-side TLS
+  ClientHello templates, not browser profiles. The existing
+  `openai_codex_fingerprint.go` is scoped to Codex request metadata. Neither
+  module selects or manages an installed browser on the operator's device;
+  neither should be applied to the independent Web onboarding flow.
+- The browser currently displaying the admin UI can open ChatGPT directly with
+  a normal user-initiated link. Selecting another genuine native profile must
+  be done through the browser's profile UI or an explicitly installed local
+  companion using ordinary OS facilities. The server cannot select a local
+  browser profile merely by adding a frontend button. A browser-open action
+  must be presented as login preparation, not successful account creation.
 
 - The existing admin account creation UI and account persistence are reusable.
   `CreateAccountModal.vue`, `useOpenAIOAuth.ts`, `OpenAIOAuthService`,
@@ -93,7 +109,7 @@ Required user journey (distinct from the existing OpenAI/Codex account import):
 
 **Verification gate:** ordinary login at chatgpt.com is not delegated
 authorization to a different origin. Until a supported Web-specific authorization
-grant and callback are established, B05 remains blocked and the journey is not
+grant and callback are established, B05/B08 remain blocked; the complete journey must not be reported as
 implemented. Do not extract browser cookies, Web session tokens or credentials
 from the ChatGPT page, automate credential capture, substitute the Codex client,
 or mark an account connected merely because the user opened ChatGPT. No UI
@@ -101,7 +117,7 @@ or code path should imply successful connection before verified authorization;
 cancellation, replay/CSRF, expired attempts and wrong-account handling must fail
 closed. Store only credentials explicitly granted for this integration through
 the existing account security and redaction mechanisms. Live acceptance requires
-a consenting test account and successful B01–B05 end-to-end, not only mock tests.
+a consenting test account and successful B01–B08 end-to-end, not only mock tests.
 
 
 ## Local storage

@@ -26,6 +26,7 @@ export default {
         statusTitle: 'Connection status',
         notPaired: 'No Browser Agent is paired with this account.',
         refresh: 'Refresh status',
+        pairingPending: 'Pairing code created; waiting for the local Agent to connect.',
         pendingIdentity: 'Waiting for ChatGPT sign-in in the local browser profile.',
         pendingConfirmation: 'A ChatGPT identity was detected. Confirm that it is the intended account.',
         active: 'Identity confirmed. Browser Agent is connected and ready.',

@@ -507,9 +507,10 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 				return err
 			}
 		case "identity_required":
+			session.ready.Store(false)
 			_, _ = s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
-SET status=CASE WHEN chatgpt_user_id IS NULL THEN 'pending_identity' ELSE status END,
+SET status='pending_identity',
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
@@ -627,6 +628,9 @@ func browserAgentRandomUUID() (string, error) {
 }
 
 func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s == nil || accountID <= 0 || emit == nil {
 		return errors.New("invalid Browser Agent execution request")
 	}

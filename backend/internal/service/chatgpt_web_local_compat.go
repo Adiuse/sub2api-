@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -57,7 +58,8 @@ func (p *webLocalCompatibility) toolMode() bool {
 }
 
 // Decode exactly one bounded JSON value and reject duplicate object keys and
-// excessive nesting. UseNumber keeps schema integer checks lossless.
+// excessive nesting. Convert numbers to the validator's supported numeric
+// types without silently rounding JSON values.
 func webLocalJSON(raw []byte) (any, error) {
 	if len(raw) == 0 || len(raw) > webLocalMaxOutputBytes {
 		return nil, errors.New("invalid or oversized local Web JSON")
@@ -121,6 +123,26 @@ func webLocalJSON(raw []byte) (any, error) {
 						return nil, errors.New("Web JSON exponent out of range")
 					}
 				}
+				// jsonschema-go classifies json.Number as a string. Its native
+				// Go int/uint/float validation path is correct. Preserve integer
+				// precision and only allow floats that round-trip to the same
+				// JSON decimal number; never validate a silently rounded value.
+				if v, err := n.Int64(); err == nil {
+					return v, nil
+				}
+				if v, err := strconv.ParseUint(value, 10, 64); err == nil {
+					return v, nil
+				}
+				v, err := n.Float64()
+				if err != nil {
+					return nil, errors.New("Web JSON number out of range")
+				}
+				exact, ok := new(big.Rat).SetString(value)
+				roundTrip, roundedOK := new(big.Rat).SetString(strconv.FormatFloat(v, 'g', -1, 64))
+				if !ok || !roundedOK || exact.Cmp(roundTrip) != 0 {
+					return nil, errors.New("Web JSON number cannot be validated without precision loss")
+				}
+				return v, nil
 			}
 			return t, nil
 		}

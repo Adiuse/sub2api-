@@ -41,6 +41,7 @@ func TestChatGPTWebLocalCompatibilityContracts(t *testing.T) {
 		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":2,"count":3}}]}`,
 		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":2,"extra":true}}]}`,
 		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":1e10000000}}]}`,
+		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":2.000000000000000001}}]}`,
 	} {
 		_, err := p.parse("gpt-5.6", bad)
 		require.Error(t, err, bad)

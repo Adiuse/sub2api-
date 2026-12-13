@@ -40,6 +40,7 @@ export default {
           identityMismatch: '身份不匹配，已阻止路由。'
         },
         detectedEmail: '检测到的邮箱',
+        identityFingerprint: '身份指纹',
         detectedName: '检测到的名称',
         confirmWarning: '仅当检测到的 ChatGPT 账号确实是您希望用于此 Sub2API 账号的账号时才确认。',
         confirm: '确认此 ChatGPT 账号',

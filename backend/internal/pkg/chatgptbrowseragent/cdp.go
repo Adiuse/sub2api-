@@ -59,7 +59,7 @@ func dialCDP(ctx context.Context, endpoint string) (*cdpClient, error) {
 	client := &cdpClient{
 		conn:    conn,
 		pending: make(map[uint64]chan cdpResult),
-		events:  make(chan cdpMessage, 256),
+		events:  make(chan cdpMessage, 2048),
 		done:    make(chan struct{}),
 	}
 	go client.readLoop()

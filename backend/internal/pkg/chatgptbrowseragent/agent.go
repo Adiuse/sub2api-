@@ -24,11 +24,11 @@ import (
 )
 
 const (
-	chatGPTOrigin       = "https://chatgpt.com"
-	chatGPTURL          = chatGPTOrigin + "/"
-	bindingName         = "__sub2apiAgentEmit"
-	maxRequestBodyBytes = 16 << 20
-	maxRequestHeader    = 64 << 10
+	chatGPTOrigin                = "https://chatgpt.com"
+	chatGPTURL                   = chatGPTOrigin + "/"
+	bindingName                  = "__sub2apiAgentEmit"
+	maxRequestBodyBytes          = 16 << 20
+	maxRequestHeader             = 64 << 10
 	maxConcurrentBrowserRequests = 4
 )
 
@@ -794,7 +794,7 @@ func validateRequest(request Request) (Request, error) {
 		return Request{}, errors.New("browser request path exceeds the 4 KiB limit")
 	}
 	parsed, err := url.ParseRequestURI(request.Path)
-	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" ||
+	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" || strings.Contains(request.Path, "#") ||
 		!strings.HasPrefix(parsed.Path, "/backend-api/") || strings.ContainsRune(parsed.Path, 92) || containsForbiddenControl(parsed.Path) {
 		return Request{}, errors.New("browser request must target a ChatGPT backend-api path")
 	}

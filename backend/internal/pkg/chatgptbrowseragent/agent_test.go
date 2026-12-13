@@ -30,6 +30,32 @@ func TestProfileLockIsExclusiveAndReleased(t *testing.T) {
 	}
 }
 
+func TestProfileLockRejectsSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.WriteFile(target, []byte("untouched"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".agent.lock")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := acquireProfileLock(path); err == nil {
+		_ = releaseProfileLock(f)
+		t.Fatal("symlink lock accepted")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0644 {
+		t.Fatal("symlink target permissions changed")
+	}
+}
+
 func TestNormalizeConfig(t *testing.T) {
 	got, err := normalizeConfig(Config{})
 	if err != nil {
@@ -138,6 +164,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 		{Method: "GET", Path: "/api/me"},
 		{Method: "GET", Path: "/backend-api/../admin"},
 		{Method: "GET", Path: "/backend-api/me#fragment"},
+		{Method: "GET", Path: "/backend-api/me?query=value#fragment"},
 		{Method: "TRACE", Path: "/backend-api/me"},
 		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Cookie": "session=secret"}},
 		{Method: "GET", Path: "/backend-api/me", Headers: map[string]string{"Authorization": "Bearer secret"}},
@@ -218,9 +245,9 @@ func TestFilterResponseHeadersDropsCookiesAndUnsafeValues(t *testing.T) {
 	newline := string([]byte{13, 10})
 	got := filterResponseHeaders(map[string]string{
 		"content-type": "text/event-stream",
-		"set-cookie": "session=secret",
+		"set-cookie":   "session=secret",
 		"x-request-id": "req-1",
-		"retry-after": "5" + newline + "Injected: yes",
+		"retry-after":  "5" + newline + "Injected: yes",
 	})
 	if len(got) != 2 || got["content-type"] != "text/event-stream" || got["x-request-id"] != "req-1" {
 		t.Fatalf("unexpected filtered response headers: %#v", got)

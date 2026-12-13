@@ -3,15 +3,21 @@
 package chatgptbrowseragent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
 
 func acquireProfileLock(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("open browser profile lock: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, errors.New("browser profile lock must be a regular file")
 	}
 	if err := file.Chmod(0600); err != nil {
 		_ = file.Close()

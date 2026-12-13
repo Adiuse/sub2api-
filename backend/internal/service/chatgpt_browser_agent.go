@@ -243,6 +243,9 @@ WHERE account_id=$1 AND expires_at>NOW()`, accountID).Scan(&profileID, &expiresA
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
 	status.Online = status.Online && session != nil && session.ready.Load()
+	if !status.Online && status.Status == "active" {
+		status.Status = "offline"
+	}
 	return &status, nil
 }
 
@@ -522,6 +525,7 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_, _ = s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+			_ = s.clearAccountUnavailable(ctx, accountID)
 		case "response", "result":
 			session.deliver(frame)
 		case "pong":
@@ -544,7 +548,11 @@ func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accoun
 	if account.TempUnschedulableReason != "" && !strings.HasPrefix(account.TempUnschedulableReason, "browser_agent_") {
 		return nil
 	}
-	return s.accountRepo.SetTempUnschedulable(ctx, accountID, time.Now().Add(5*time.Minute), reason)
+	ttl := 5 * time.Minute
+	if reason != "browser_agent_pairing" {
+		ttl = 24 * time.Hour
+	}
+	return s.accountRepo.SetTempUnschedulable(ctx, accountID, time.Now().Add(ttl), reason)
 }
 
 func (s *BrowserAgentService) clearAccountUnavailable(ctx context.Context, accountID int64) error {
@@ -595,7 +603,7 @@ WHERE id=$1::uuid AND chatgpt_user_id IS NULL`,
 UPDATE chatgpt_browser_agents
 SET chatgpt_email=$2, chatgpt_name=$3, status='active', last_seen_at=NOW(),
     lease_expires_at=NOW()+($4 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid AND status IN ('active', 'offline')`,
+WHERE id=$1::uuid AND status IN ('active', 'offline', 'identity_mismatch')`,
 		session.agentID, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()))
 	if err != nil {
 		return err
@@ -626,6 +634,7 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
 	if session == nil || !session.ready.Load() || time.Since(time.Unix(0, session.lastBeat.Load())) > browserAgentLeaseTTL {
+		_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_offline")
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
 	return session.execute(ctx, operation, body, emit)
@@ -735,10 +744,12 @@ func (session *browserAgentSession) deliver(frame browserAgentFrame) {
 	if waiter == nil {
 		return
 	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	select {
 	case waiter <- frame:
 	case <-session.closed:
-	default:
+	case <-timer.C:
 		session.close()
 	}
 }
@@ -777,7 +788,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	if err != nil {
 		return err
 	}
-	waiter := make(chan browserAgentFrame, 32)
+	waiter := make(chan browserAgentFrame, 256)
 	session.pendingMu.Lock()
 	select {
 	case <-session.closed:

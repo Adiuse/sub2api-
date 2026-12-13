@@ -871,8 +871,12 @@ func ProvideAPIKeyService(
 
 // ProvideBrowserAgentService creates the durable pairing/session service using the
 // application SQL connection and the same account repository used by scheduling.
-func ProvideBrowserAgentService(db *sql.DB, accountRepo AccountRepository) *BrowserAgentService {
-	return NewBrowserAgentService(db, accountRepo)
+func ProvideBrowserAgentService(db *sql.DB, accountRepo AccountRepository, cfg *config.Config) *BrowserAgentService {
+	var identityHashKey []byte
+	if cfg != nil {
+		identityHashKey = []byte(cfg.JWT.Secret)
+	}
+	return NewBrowserAgentService(db, accountRepo, identityHashKey)
 }
 
 // ProvideOpenAIGatewayService keeps the existing constructor stable while

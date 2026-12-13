@@ -40,6 +40,7 @@ export default {
           identityMismatch: 'Identity mismatch; routing blocked.'
         },
         detectedEmail: 'Detected email',
+        identityFingerprint: 'Identity fingerprint',
         detectedName: 'Detected name',
         confirmWarning: 'Only confirm if the detected ChatGPT account is the account you intend to use for this Sub2API account.',
         confirm: 'Confirm this ChatGPT account',

@@ -1,0 +1,57 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const { get, post, del } = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  del: vi.fn()
+}))
+
+vi.mock('@/api/client', () => ({
+  apiClient: { get, post, delete: del }
+}))
+
+import {
+  confirmBrowserAgentIdentity,
+  createBrowserAgentPairing,
+  getBrowserAgentStatus,
+  revokeBrowserAgent
+} from '@/api/admin/accounts'
+
+describe('admin ChatGPT Browser Agent API', () => {
+  beforeEach(() => {
+    get.mockReset()
+    post.mockReset()
+    del.mockReset()
+  })
+
+  it('creates a single-use pairing for the selected local profile', async () => {
+    const pairing = {
+      pairing_code: 'one-time-code',
+      profile_id: 'work_1',
+      expires_at: '2026-12-13T12:00:00Z',
+      one_time: true
+    }
+    post.mockResolvedValueOnce({ data: pairing })
+
+    await expect(createBrowserAgentPairing(42, 'work_1')).resolves.toEqual(pairing)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/pairing', { profile_id: 'work_1' })
+  })
+
+  it('reads the persisted Browser Agent identity and connection state', async () => {
+    const status = { connected: true, agent: { account_id: 42, profile_id: 'work_1', status: 'active', online: true } }
+    get.mockResolvedValueOnce({ data: status })
+
+    await expect(getBrowserAgentStatus(42)).resolves.toEqual(status)
+    expect(get).toHaveBeenCalledWith('/admin/accounts/42/browser-agent')
+  })
+
+  it('requires an explicit user ID when confirming and supports revocation', async () => {
+    post.mockResolvedValueOnce({ data: { confirmed: true } })
+    del.mockResolvedValueOnce({ data: undefined })
+
+    await expect(confirmBrowserAgentIdentity(42, 'chatgpt-user-id')).resolves.toBeUndefined()
+    await expect(revokeBrowserAgent(42)).resolves.toBeUndefined()
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/confirm', { chatgpt_user_id: 'chatgpt-user-id' })
+    expect(del).toHaveBeenCalledWith('/admin/accounts/42/browser-agent')
+  })
+})

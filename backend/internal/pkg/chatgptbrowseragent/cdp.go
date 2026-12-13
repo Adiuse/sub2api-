@@ -93,10 +93,13 @@ func (c *cdpClient) readLoop() {
 			}
 			continue
 		}
-		if message.Method != "" {
+		if message.Method == "Runtime.bindingCalled" {
 			select {
 			case c.events <- message:
 			case <-c.done:
+				return
+			default:
+				c.finish(errors.New("browser event queue overflow"))
 				return
 			}
 		}

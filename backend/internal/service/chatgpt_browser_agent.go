@@ -154,8 +154,12 @@ func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accoun
 		reason = reason[:80]
 	}
 	scopedReason := browserAgentUnavailableReasonPrefix + reason
+	until := browserAgentUnavailableUntil
+	if reason == "pairing_pending" {
+		until = time.Now().Add(browserAgentPairingTTL)
+	}
 	if repo, ok := s.accountRepo.(browserAgentAvailabilityRepository); ok {
-		return repo.SetBrowserAgentUnavailable(ctx, accountID, browserAgentUnavailableUntil, scopedReason)
+		return repo.SetBrowserAgentUnavailable(ctx, accountID, until, scopedReason)
 	}
 
 	account, err := s.accountRepo.GetByID(ctx, accountID)
@@ -173,7 +177,7 @@ func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accoun
 		!strings.HasPrefix(account.TempUnschedulableReason, browserAgentUnavailableReasonPrefix) {
 		return nil
 	}
-	return s.accountRepo.SetTempUnschedulable(ctx, accountID, browserAgentUnavailableUntil, scopedReason)
+	return s.accountRepo.SetTempUnschedulable(ctx, accountID, until, scopedReason)
 }
 
 // clearAccountUnavailable removes only the scheduler block owned by this
@@ -371,8 +375,14 @@ func (s *BrowserAgentService) HasBinding(ctx context.Context, accountID int64) (
 	err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
     OR EXISTS(SELECT 1 FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND expires_at>NOW())`, accountID).Scan(&exists)
-	if err != nil || !exists {
-		return exists, err
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		if err := s.clearAccountUnavailable(ctx, accountID); err != nil {
+			return false, fmt.Errorf("restore account scheduling after an expired or revoked Browser Agent pairing: %w", err)
+		}
+		return false, nil
 	}
 	if !s.IsAvailable(accountID) {
 		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline_or_not_ready"); err != nil {
@@ -404,14 +414,16 @@ func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int
 	var storedHash []byte
 	err := s.db.QueryRowContext(ctx, `
 SELECT chatgpt_user_id_hash FROM chatgpt_browser_agents
-WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'`, accountID, adminID).Scan(&storedHash)
+WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'
+  AND lease_expires_at > NOW()`, accountID, adminID).Scan(&storedHash)
 	if err != nil || subtle.ConstantTimeCompare(storedHash, providedHash) != 1 {
 		return errors.New("the detected ChatGPT identity is not awaiting confirmation or the fingerprint does not match")
 	}
 	result, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET status='active', identity_confirmed_at=NOW(), updated_at=NOW()
-WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation' AND chatgpt_user_id_hash=$3`, accountID, adminID, storedHash)
+WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'
+  AND lease_expires_at > NOW() AND chatgpt_user_id_hash=$3`, accountID, adminID, storedHash)
 	if err != nil {
 		return err
 	}

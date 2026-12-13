@@ -118,8 +118,8 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 		Method: "post",
 		Path:   "/backend-api/f/conversation?foo=bar",
 		Headers: map[string]string{
-			"Content-Type": "application/json",
-			"OAI-Device-Id": "device-1",
+			"Content-Type":       "application/json",
+			"OAI-Device-Id":      "device-1",
 			"ChatGPT-Account-ID": "account-1",
 		},
 		Body: []byte(`{"hello":"world"}`),

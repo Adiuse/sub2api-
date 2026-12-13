@@ -1,0 +1,728 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/gorilla/websocket"
+)
+
+const (
+	browserAgentPairingTTL = 5 * time.Minute
+	browserAgentLeaseTTL   = 45 * time.Second
+	browserAgentPingEvery  = 20 * time.Second
+	browserAgentMaxFrame   = 20 << 20
+)
+
+type BrowserAgentPairing struct {
+	Code      string    `json:"code"`
+	ProfileID string    `json:"profile_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type BrowserAgentStatus struct {
+	AgentID       string     `json:"agent_id"`
+	AccountID     int64      `json:"account_id"`
+	ProfileID     string     `json:"profile_id"`
+	Status        string     `json:"status"`
+	ChatGPTUserID string     `json:"chatgpt_user_id,omitempty"`
+	Email         string     `json:"email,omitempty"`
+	Name          string     `json:"name,omitempty"`
+	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	LeaseExpires  *time.Time `json:"lease_expires_at,omitempty"`
+	Online        bool       `json:"online"`
+}
+
+type browserAgentPairingRecord struct {
+	accountID int64
+	profileID string
+	expiresAt time.Time
+}
+
+type browserAgentFrame struct {
+	Type           string            `json:"type"`
+	PairingCode    string            `json:"pairing_code,omitempty"`
+	AgentID        string            `json:"agent_id,omitempty"`
+	AgentToken     string            `json:"agent_token,omitempty"`
+	ProfileID      string            `json:"profile_id,omitempty"`
+	DeviceID       string            `json:"device_id,omitempty"`
+	AccountID      int64             `json:"account_id,omitempty"`
+	ExpectedUserID string            `json:"expected_user_id,omitempty"`
+	Identity       *browserAgentIdentity `json:"identity,omitempty"`
+	RequestID      string            `json:"request_id,omitempty"`
+	OperationID    string            `json:"operation_id,omitempty"`
+	BodyBase64     string            `json:"body_base64,omitempty"`
+	EventType      string            `json:"event_type,omitempty"`
+	Status         int               `json:"status,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Data           string            `json:"data,omitempty"`
+	Error          string            `json:"error,omitempty"`
+}
+
+type browserAgentIdentity struct {
+	ID    string `json:"id"`
+	Email string `json:"email,omitempty"`
+	Name  string `json:"name,omitempty"`
+}
+
+type browserAgentSession struct {
+	conn      *websocket.Conn
+	accountID int64
+	agentID   string
+	profileID string
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[string]chan browserAgentFrame
+	closed    chan struct{}
+	closeOnce sync.Once
+	ready     atomic.Bool
+	lastBeat  atomic.Int64
+}
+
+type BrowserAgentService struct {
+	db          *sql.DB
+	accountRepo AccountRepository
+	mu          sync.RWMutex
+	pairings    map[[32]byte]browserAgentPairingRecord
+	sessions    map[int64]*browserAgentSession
+}
+
+func NewBrowserAgentService(db *sql.DB, accountRepo AccountRepository) *BrowserAgentService {
+	return &BrowserAgentService{
+		db:          db,
+		accountRepo: accountRepo,
+		pairings:    make(map[[32]byte]browserAgentPairingRecord),
+		sessions:    make(map[int64]*browserAgentSession),
+	}
+}
+
+func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64, profileID string) (*BrowserAgentPairing, error) {
+	if s == nil || s.db == nil || s.accountRepo == nil {
+		return nil, errors.New("Browser Agent service is not configured")
+	}
+	if accountID <= 0 || !validBrowserAgentProfile(profileID) {
+		return nil, errors.New("a valid account ID and browser profile are required")
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if account == nil || !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+		return nil, errors.New("Browser Agent pairing requires a regular OpenAI OAuth account; PAT, shadow and non-OpenAI accounts are not supported")
+	}
+	code, err := browserAgentRandomToken(32)
+	if err != nil {
+		return nil, err
+	}
+	expiresAt := time.Now().Add(browserAgentPairingTTL)
+	hash := sha256.Sum256([]byte(code))
+
+	// A new pairing is an explicit re-pair action. It invalidates the previous
+	// device credential and closes the old connection before issuing a new code.
+	s.mu.Lock()
+	for key, existing := range s.pairings {
+		if time.Now().After(existing.expiresAt) {
+			delete(s.pairings, key)
+		}
+	}
+	s.pairings[hash] = browserAgentPairingRecord{accountID: accountID, profileID: profileID, expiresAt: expiresAt}
+	old := s.sessions[accountID]
+	delete(s.sessions, accountID)
+	s.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id = $1", accountID); err != nil {
+		s.mu.Lock()
+		delete(s.pairings, hash)
+		s.mu.Unlock()
+		return nil, fmt.Errorf("invalidate previous Browser Agent binding: %w", err)
+	}
+	return &BrowserAgentPairing{Code: code, ProfileID: profileID, ExpiresAt: expiresAt}, nil
+}
+
+func validBrowserAgentProfile(value string) bool {
+	if len(value) < 1 || len(value) > 32 {
+		return false
+	}
+	if !((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= '0' && value[0] <= '9')) {
+		return false
+	}
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func browserAgentRandomToken(bytesCount int) (string, error) {
+	value := make([]byte, bytesCount)
+	if _, err := rand.Read(value); err != nil {
+		return "", fmt.Errorf("generate Browser Agent credential: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(value), nil
+}
+
+func (s *BrowserAgentService) Status(ctx context.Context, accountID int64) (*BrowserAgentStatus, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("Browser Agent service is not configured")
+	}
+	if accountID <= 0 {
+		return nil, errors.New("invalid account ID")
+	}
+	var status BrowserAgentStatus
+	var lastSeen, lease sql.NullTime
+	err := s.db.QueryRowContext(ctx, `
+SELECT id::text, account_id, profile_id, status,
+       COALESCE(chatgpt_user_id, ''), COALESCE(chatgpt_email, ''), COALESCE(chatgpt_name, ''),
+       last_seen_at, lease_expires_at
+FROM chatgpt_browser_agents WHERE account_id = $1`, accountID).Scan(
+		&status.AgentID, &status.AccountID, &status.ProfileID, &status.Status,
+		&status.ChatGPTUserID, &status.Email, &status.Name, &lastSeen, &lease,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lastSeen.Valid {
+		value := lastSeen.Time
+		status.LastSeenAt = &value
+	}
+	if lease.Valid {
+		value := lease.Time
+		status.LeaseExpires = &value
+		status.Online = time.Now().Before(value)
+	}
+	s.mu.RLock()
+	session := s.sessions[accountID]
+	s.mu.RUnlock()
+	status.Online = status.Online && session != nil && session.ready.Load()
+	return &status, nil
+}
+
+func (s *BrowserAgentService) HasBinding(ctx context.Context, accountID int64) (bool, error) {
+	if s == nil || s.db == nil || accountID <= 0 {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)", accountID).Scan(&exists)
+	return exists, err
+}
+
+func (s *BrowserAgentService) IsAvailable(accountID int64) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	session := s.sessions[accountID]
+	s.mu.RUnlock()
+	return session != nil && session.ready.Load() && time.Since(time.Unix(0, session.lastBeat.Load())) <= browserAgentLeaseTTL
+}
+
+func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int64, expectedUserID string) error {
+	if s == nil || s.db == nil {
+		return errors.New("Browser Agent service is not configured")
+	}
+	expectedUserID = strings.TrimSpace(expectedUserID)
+	if accountID <= 0 || expectedUserID == "" || len(expectedUserID) > 256 || strings.ContainsAny(expectedUserID, "\r\n\x00") {
+		return errors.New("a valid ChatGPT user ID is required for explicit confirmation")
+	}
+	result, err := s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents
+SET status='active', updated_at=NOW()
+WHERE account_id=$1 AND status='pending_confirmation' AND chatgpt_user_id=$2`, accountID, expectedUserID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errors.New("the detected ChatGPT identity is not awaiting confirmation or does not match the requested user ID")
+	}
+	s.mu.RLock()
+	session := s.sessions[accountID]
+	s.mu.RUnlock()
+	if session != nil {
+		if err := session.write(browserAgentFrame{Type: "bind", AccountID: accountID, ProfileID: session.profileID, ExpectedUserID: expectedUserID}); err != nil {
+			return fmt.Errorf("identity was persisted but the connected Agent did not receive the binding; it will receive it on reconnect: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64) error {
+	if s == nil || s.db == nil || accountID <= 0 {
+		return errors.New("invalid Browser Agent revoke request")
+	}
+	s.mu.Lock()
+	session := s.sessions[accountID]
+	delete(s.sessions, accountID)
+	for hash, pairing := range s.pairings {
+		if pairing.accountID == accountID {
+			delete(s.pairings, hash)
+		}
+	}
+	s.mu.Unlock()
+	if session != nil {
+		session.close()
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1", accountID)
+	return err
+}
+
+func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) error {
+	if s == nil || s.db == nil || conn == nil {
+		return errors.New("Browser Agent WebSocket service is not configured")
+	}
+	conn.SetReadLimit(1 << 20)
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		return fmt.Errorf("read Browser Agent handshake: %w", err)
+	}
+	var hello browserAgentFrame
+	if err := json.Unmarshal(payload, &hello); err != nil || hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
+		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 || strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
+		return errors.New("invalid Browser Agent handshake")
+	}
+
+	var agentID string
+	var accountID int64
+	var profileID, expectedUserID string
+	var rawToken string
+	if strings.TrimSpace(hello.PairingCode) != "" {
+		hash := sha256.Sum256([]byte(hello.PairingCode))
+		s.mu.Lock()
+		pairing, ok := s.pairings[hash]
+		if ok {
+			delete(s.pairings, hash)
+		}
+		s.mu.Unlock()
+		if !ok || time.Now().After(pairing.expiresAt) || pairing.profileID != hello.ProfileID {
+			return errors.New("Browser Agent pairing code is invalid, expired or bound to a different profile")
+		}
+		rawToken, err = browserAgentRandomToken(32)
+		if err != nil {
+			return err
+		}
+		agentID, err = browserAgentRandomUUID()
+		if err != nil {
+			return err
+		}
+		accountID, profileID = pairing.accountID, pairing.profileID
+		tokenHash := sha256.Sum256([]byte(rawToken))
+		_, err = s.db.ExecContext(ctx, `
+INSERT INTO chatgpt_browser_agents
+(id, account_id, profile_id, device_id, device_token_hash, status, created_at, updated_at)
+VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, accountID, profileID, hello.DeviceID, tokenHash[:])
+		if err != nil {
+			return fmt.Errorf("persist Browser Agent pairing: %w", err)
+		}
+	} else {
+		agentID = strings.TrimSpace(hello.AgentID)
+		rawToken = strings.TrimSpace(hello.AgentToken)
+		if agentID == "" || rawToken == "" || len(rawToken) > 256 {
+			return errors.New("Browser Agent reconnect requires its stored device credential")
+		}
+		var tokenHash []byte
+		err = s.db.QueryRowContext(ctx, `
+SELECT account_id, profile_id, device_token_hash, COALESCE(chatgpt_user_id, '')
+FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profileID, &tokenHash, &expectedUserID)
+		if err != nil {
+			return errors.New("Browser Agent device credential is not registered")
+		}
+		actualHash := sha256.Sum256([]byte(rawToken))
+		if profileID != hello.ProfileID || subtle.ConstantTimeCompare(tokenHash, actualHash[:]) != 1 {
+			return errors.New("Browser Agent device credential is invalid")
+		}
+	}
+	session := &browserAgentSession{
+		conn: conn, accountID: accountID, agentID: agentID, profileID: profileID,
+		pending: make(map[string]chan browserAgentFrame), closed: make(chan struct{}),
+	}
+	session.lastBeat.Store(time.Now().UnixNano())
+	s.mu.Lock()
+	old := s.sessions[accountID]
+	s.sessions[accountID] = session
+	s.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	frameType := "welcome"
+	if rawToken != "" && strings.TrimSpace(hello.PairingCode) != "" {
+		frameType = "paired"
+	}
+	if err := session.write(browserAgentFrame{
+		Type: frameType, AgentID: agentID, AccountID: accountID, ProfileID: profileID,
+		AgentToken: func() string { if frameType == "paired" { return rawToken }; return "" }(),
+		ExpectedUserID: expectedUserID,
+	}); err != nil {
+		return err
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
+	conn.SetPongHandler(func(string) error {
+		session.lastBeat.Store(time.Now().UnixNano())
+		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
+		return nil
+	})
+	pingDone := make(chan struct{})
+	go session.pingLoop(pingDone)
+	defer close(pingDone)
+	defer func() {
+		session.close()
+		s.mu.Lock()
+		if s.sessions[accountID] == session {
+			delete(s.sessions, accountID)
+		}
+		s.mu.Unlock()
+		_, _ = s.db.ExecContext(context.Background(), `
+UPDATE chatgpt_browser_agents
+SET status=CASE WHEN status='active' THEN 'offline' ELSE status END,
+    lease_expires_at=NOW(), updated_at=NOW()
+WHERE id=$1::uuid`, agentID)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-session.closed:
+			return nil
+		default:
+		}
+		_, payload, readErr := conn.ReadMessage()
+		if readErr != nil {
+			return readErr
+		}
+		session.lastBeat.Store(time.Now().UnixNano())
+		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
+		var frame browserAgentFrame
+		if err := json.Unmarshal(payload, &frame); err != nil {
+			return errors.New("Browser Agent sent an invalid frame")
+		}
+		switch frame.Type {
+		case "heartbeat":
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+		case "identity":
+			if frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
+				return errors.New("Browser Agent sent an invalid identity projection")
+			}
+			if err := s.acceptIdentity(ctx, session, *frame.Identity); err != nil {
+				_ = session.write(browserAgentFrame{Type: "error", Error: err.Error()})
+				return err
+			}
+		case "identity_required":
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents
+SET status=CASE WHEN chatgpt_user_id IS NULL THEN 'pending_identity' ELSE status END,
+    last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+		case "ready":
+			var boundID, status string
+			if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(chatgpt_user_id,''), status FROM chatgpt_browser_agents WHERE id=$1::uuid", agentID).Scan(&boundID, &status); err != nil {
+				return err
+			}
+			if status != "active" || boundID == "" || boundID != frame.ExpectedUserID {
+				return errors.New("Browser Agent attempted to become ready without a confirmed identity binding")
+			}
+			session.ready.Store(true)
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+		case "response", "result":
+			session.deliver(frame)
+		case "pong":
+			// A JSON heartbeat acknowledgement is accepted for clients that do not
+			// expose WebSocket control-frame handlers.
+		default:
+			return fmt.Errorf("unsupported Browser Agent frame type %q", frame.Type)
+		}
+	}
+}
+
+func validBrowserAgentIdentity(identity browserAgentIdentity) bool {
+	return strings.TrimSpace(identity.ID) != "" && len(identity.ID) <= 256 &&
+		len(identity.Email) <= 320 && len(identity.Name) <= 128 &&
+		!strings.ContainsAny(identity.ID+identity.Email+identity.Name, "\r\n\x00")
+}
+
+func (s *BrowserAgentService) acceptIdentity(ctx context.Context, session *browserAgentSession, identity browserAgentIdentity) error {
+	var expected string
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(chatgpt_user_id,'') FROM chatgpt_browser_agents WHERE id=$1::uuid", session.agentID).Scan(&expected); err != nil {
+		return err
+	}
+	if expected != "" && expected != identity.ID {
+		_, _ = s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_mismatch', updated_at=NOW() WHERE id=$1::uuid", session.agentID)
+		session.ready.Store(false)
+		return errors.New("the signed-in ChatGPT user no longer matches the account's confirmed identity")
+	}
+	if expected == "" {
+		_, err := s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents
+SET chatgpt_user_id=$2, chatgpt_email=$3, chatgpt_name=$4, status='pending_confirmation',
+    last_seen_at=NOW(), lease_expires_at=NOW()+($5 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid AND chatgpt_user_id IS NULL`,
+			session.agentID, identity.ID, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()))
+		if err != nil {
+			return err
+		}
+		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents
+SET chatgpt_email=$2, chatgpt_name=$3, last_seen_at=NOW(),
+    lease_expires_at=NOW()+($4 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid AND status='active'`,
+		session.agentID, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()))
+	if err != nil {
+		return err
+	}
+	return session.write(browserAgentFrame{Type: "bind", AccountID: session.accountID, ProfileID: session.profileID, ExpectedUserID: expected})
+}
+
+func browserAgentRandomUUID() (string, error) {
+	token, err := browserAgentRandomToken(16)
+	if err != nil {
+		return "", err
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(raw) != 16 {
+		return "", errors.New("could not generate Browser Agent identifier")
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	encoded := fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+	return encoded, nil
+}
+
+func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+	if s == nil || accountID <= 0 || emit == nil {
+		return errors.New("invalid Browser Agent execution request")
+	}
+	s.mu.RLock()
+	session := s.sessions[accountID]
+	s.mu.RUnlock()
+	if session == nil || !session.ready.Load() || time.Since(time.Unix(0, session.lastBeat.Load())) > browserAgentLeaseTTL {
+		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
+	}
+	return session.execute(ctx, operation, body, emit)
+}
+
+func (s *BrowserAgentService) Models(ctx context.Context, accountID int64) ([]chatgptweb.Model, error) {
+	var body bytes.Buffer
+	status := 0
+	err := s.Execute(ctx, accountID, chatgptbrowseragent.OperationModelsList, nil, func(event chatgptbrowseragent.ResponseEvent) error {
+		if event.Type == "headers" {
+			status = event.Status
+		}
+		if event.Type == "chunk" {
+			if body.Len()+len(event.Data) > 4<<20 {
+				return errors.New("ChatGPT Web model catalog exceeds the size limit")
+			}
+			_, _ = body.WriteString(event.Data)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, &chatgptweb.UpstreamError{StatusCode: status}
+	}
+	models, err := chatgptweb.ParseModels(body.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, errors.New("ChatGPT Web model catalog contains no selectable models")
+	}
+	return models, nil
+}
+
+func (s *BrowserAgentService) Stream(ctx context.Context, accountID int64, model string, messages []chatgptweb.Message, emit func(chatgptweb.Event) error) error {
+	payload, err := chatgptweb.BuildConversationPayload(model, messages, "UTC", 0)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	reader, writer := io.Pipe()
+	parseDone := make(chan error, 1)
+	go func() {
+		parseDone <- chatgptweb.ParseStream(reader, emit)
+		_ = reader.Close()
+	}()
+	status := 0
+	var errorBody bytes.Buffer
+	err = s.Execute(ctx, accountID, chatgptbrowseragent.OperationConversationCreate, body, func(event chatgptbrowseragent.ResponseEvent) error {
+		switch event.Type {
+		case "headers":
+			status = event.Status
+		case "chunk":
+			if status >= 400 {
+				if errorBody.Len()+len(event.Data) > 64<<10 {
+					return errors.New("ChatGPT Web error response exceeds the size limit")
+				}
+				_, _ = errorBody.WriteString(event.Data)
+				return nil
+			}
+			_, writeErr := writer.Write([]byte(event.Data))
+			return writeErr
+		}
+		return nil
+	})
+	_ = writer.Close()
+	if err != nil {
+		_ = reader.CloseWithError(err)
+		<-parseDone
+		return err
+	}
+	if status < 200 || status >= 300 {
+		<-parseDone
+		return &chatgptweb.UpstreamError{StatusCode: status, Message: strings.TrimSpace(errorBody.String())}
+	}
+	return <-parseDone
+}
+
+func (session *browserAgentSession) write(frame browserAgentFrame) error {
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	_ = session.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return session.conn.WriteJSON(frame)
+}
+
+func (session *browserAgentSession) close() {
+	session.closeOnce.Do(func() {
+		close(session.closed)
+		_ = session.conn.Close()
+		session.pendingMu.Lock()
+		for id, waiter := range session.pending {
+			delete(session.pending, id)
+			close(waiter)
+		}
+		session.pendingMu.Unlock()
+	})
+}
+
+func (session *browserAgentSession) deliver(frame browserAgentFrame) {
+	session.pendingMu.Lock()
+	waiter := session.pending[frame.RequestID]
+	session.pendingMu.Unlock()
+	if waiter == nil {
+		return
+	}
+	select {
+	case waiter <- frame:
+	case <-session.closed:
+	default:
+		session.close()
+	}
+}
+
+func (session *browserAgentSession) pingLoop(done <-chan struct{}) {
+	ticker := time.NewTicker(browserAgentPingEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-session.closed:
+			return
+		case <-ticker.C:
+			if time.Since(time.Unix(0, session.lastBeat.Load())) > browserAgentLeaseTTL {
+				session.close()
+				return
+			}
+			session.writeMu.Lock()
+			_ = session.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := session.conn.WriteMessage(websocket.PingMessage, nil)
+			session.writeMu.Unlock()
+			if err != nil {
+				session.close()
+				return
+			}
+		}
+	}
+}
+
+func (session *browserAgentSession) execute(ctx context.Context, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	requestID, err := browserAgentRandomUUID()
+	if err != nil {
+		return err
+	}
+	waiter := make(chan browserAgentFrame, 32)
+	session.pendingMu.Lock()
+	select {
+	case <-session.closed:
+		session.pendingMu.Unlock()
+		return errors.New("Browser Agent connection is closed")
+	default:
+	}
+	session.pending[requestID] = waiter
+	session.pendingMu.Unlock()
+	defer func() {
+		session.pendingMu.Lock()
+		delete(session.pending, requestID)
+		session.pendingMu.Unlock()
+	}()
+	frame := browserAgentFrame{Type: "request", RequestID: requestID, OperationID: string(operation)}
+	if len(body) > 0 {
+		frame.BodyBase64 = base64.StdEncoding.EncodeToString(body)
+	}
+	if err := session.write(frame); err != nil {
+		return err
+	}
+	for {
+		select {
+		case response, ok := <-waiter:
+			if !ok {
+				return errors.New("Browser Agent connection closed during request")
+			}
+			switch response.Type {
+			case "response":
+				event := chatgptbrowseragent.ResponseEvent{Type: response.EventType, Status: response.Status, Headers: response.Headers, Data: response.Data}
+				if err := emit(event); err != nil {
+					_ = session.write(browserAgentFrame{Type: "cancel", RequestID: requestID})
+					return err
+				}
+			case "result":
+				if response.Error != "" {
+					return errors.New(response.Error)
+				}
+				return nil
+			}
+		case <-ctx.Done():
+			_ = session.write(browserAgentFrame{Type: "cancel", RequestID: requestID})
+			return ctx.Err()
+		case <-session.closed:
+			return errors.New("Browser Agent connection closed during request")
+		}
+	}
+}

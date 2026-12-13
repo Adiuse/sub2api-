@@ -40,7 +40,7 @@ Stop the Agent with Ctrl+C. Stopping the Agent closes the managed browser proces
 
 Profiles are stored below the operating system user config directory:
 
-    <user-config>/sub2api/chatgpt-browser-agent/profiles/<browser>/<profile>/
+    <user-config>/sub2api/chatgpt-browser/profiles/<browser>/<profile>/
 
 The Agent creates profile directories with owner-only permissions (0700) and rejects symlinked profile directories. Each browser/profile pair receives a separate user-data directory.
 

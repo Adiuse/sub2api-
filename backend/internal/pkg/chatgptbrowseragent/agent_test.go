@@ -100,7 +100,7 @@ func TestValidateRequestRestrictsOriginPathAndHeaders(t *testing.T) {
 			"Content-Type": "application/json",
 			"OAI-Device-Id": "device-1",
 		},
-		Body: []byte(\`{"hello":"world"}\`),
+		Body: []byte(`{"hello":"world"}`),
 	}
 	got, err := validateRequest(valid)
 	if err != nil {
@@ -173,11 +173,11 @@ func TestReadDevToolsPort(t *testing.T) {
 }
 
 func TestFetchExpressionUsesBrowserFetchWithoutDOMAutomation(t *testing.T) {
-	expression := fetchExpression(\`{"request_id":"r1","method":"GET","path":"/backend-api/models","headers":{}}\`)
+	expression := fetchExpression(`{"request_id":"r1","method":"GET","path":"/backend-api/models","headers":{}}`)
 	for _, required := range []string{
 		"fetch(input.path",
-		\`credentials: "include"\`,
-		\`mode: "same-origin"\`,
+		`credentials: "include"`,
+		`mode: "same-origin"`,
 		"getReader()",
 		"__sub2apiAgentEmit",
 	} {

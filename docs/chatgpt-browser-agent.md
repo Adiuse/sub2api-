@@ -1,42 +1,56 @@
-# ChatGPT Browser Agent (initial implementation)
+# ChatGPT Browser Agent — Gateway-integrated Contract v1
 
-This document describes the local Browser Agent added for PR 4. It is the first implementation step for a persistent, per-profile Chromium context. It is not yet wired to the Sub2API central Gateway or Account Pool.
+This document describes the local Browser Agent and its current integration with the Sub2API Gateway. The supported Gateway contract is text-only: model discovery and streamed text conversations. It does not claim support for uploads or multimodal requests.
 
-## Scope
+## Architecture
 
-The Agent:
+- The Admin UI creates a short-lived, single-use pairing intent for one Sub2API account and one local browser profile.
+- The standalone Linux Agent opens a dedicated persistent Chrome, Chromium or Edge profile and the genuine `https://chatgpt.com/` site. The user signs in directly at ChatGPT; no Codex OAuth flow is used.
+- The Agent initiates an outbound TLS-protected WSS connection to `/browser-agent/connect`. The Gateway does not connect to the user's machine.
+- The Agent proves possession of a device key, verifies the signed-in ChatGPT identity inside the browser profile and reports a sanitized identity projection.
+- An administrator explicitly confirms the detected identity before the account becomes routable.
+- The Gateway uses the Agent for model discovery and text conversation streaming only when the account has a confirmed Browser Agent binding. Unbound accounts retain the existing OAuth Bearer transport. A bound account never silently falls back to OAuth when its Agent is offline or identity verification fails.
 
-- starts Chrome, Chromium, or Edge with a dedicated, persistent Sub2API profile;
-- binds the Chrome DevTools Protocol endpoint to loopback only and uses an ephemeral port;
-- opens a visible ChatGPT window for the user to sign in at https://chatgpt.com/;
-- opens a second, minimized browser window using the same profile and cookie jar;
-- keeps that minimized context alive after the user closes the visible login window;
-- executes same-origin HTTP requests from the minimized ChatGPT page context, without DOM selectors or UI automation;
-- streams response headers and body chunks back to its caller;
-- limits requests to /backend-api/ paths and filters request/response headers;
-- keeps browser cookies inside Chromium. It does not expose a cookie-export method or write cookies into Sub2API storage.
-
-The Agent currently supports Linux only, matching the existing native ChatGPT browser launcher.
+The Agent is an internal execution transport. Open WebUI continues to use the existing Sub2API-compatible Gateway API.
 
 ## Build and run
 
 From the repository's backend directory:
 
-    go build -o ./bin/chatgpt-browser-agent ./cmd/chatgpt-browser-agent
+```bash
+go build -o ./bin/chatgpt-browser-agent ./cmd/chatgpt-browser-agent
+```
 
-Start a dedicated Chromium profile:
+For local profile inspection without Gateway pairing:
 
-    ./bin/chatgpt-browser-agent --browser chromium --profile personal
+```bash
+./bin/chatgpt-browser-agent --browser chromium --profile personal
+```
 
-The local supervisor accepts multiple explicitly selected profiles in a single process. A failed or stopped browser does not stop other active profiles. Local status reports process state only, never authenticated account readiness.
+For Gateway pairing, create a pairing intent in Admin UI, then run the command shown there. The command uses a hidden terminal prompt so the one-time pairing code is not placed in shell history or process arguments:
 
-    ./bin/chatgpt-browser-agent --browser chromium --profile personal --profile work
+```bash
+./bin/chatgpt-browser-agent \
+  --gateway-url "https://sub2api.example" \
+  --browser chromium \
+  --profile personal \
+  --pairing-code-prompt
+```
+
+The Agent prompts for the pairing code without echoing it. Use an interactive terminal. The CLI then opens the dedicated ChatGPT profile; sign in directly at `chatgpt.com`. Keep the Agent process and its background browser page running.
+
+Supported browser values are `chrome`, `chromium`, and `edge`. Profile names are limited to lowercase letters, digits, underscores, and hyphens. The current native launcher and Agent runtime support Linux only.
 
 Optional browser-context overrides:
 
-    ./bin/chatgpt-browser-agent --browser chromium --profile personal --user-agent "Mozilla/5.0 ..." --locale en-US --timezone Europe/Amsterdam
-
-Supported browser values are chrome, chromium, and edge. Profile names are limited to lowercase letters, digits, underscores, and hyphens.
+```bash
+./bin/chatgpt-browser-agent \
+  --browser chromium \
+  --profile personal \
+  --user-agent "Mozilla/5.0 ..." \
+  --locale en-US \
+  --timezone Europe/Amsterdam
+```
 
 Stop the Agent with Ctrl+C. Stopping the Agent closes the managed browser process. The profile remains on disk so the user's ChatGPT login can be reused on the next launch.
 
@@ -44,49 +58,70 @@ Stop the Agent with Ctrl+C. Stopping the Agent closes the managed browser proces
 
 Profiles are stored below the operating system user config directory:
 
-    <user-config>/sub2api/chatgpt-browser/profiles/<browser>/<profile>/
+```text
+<user-config>/sub2api/chatgpt-browser/profiles/<browser>/<profile>/
+```
 
-The Agent creates profile directories with owner-only permissions (0700) and rejects symlinked profile directories. Each browser/profile pair receives a separate user-data directory.
+The Agent creates profile directories with owner-only permissions (0700), rejects symlinked profile directories and takes an exclusive profile lock. Each browser/profile pair receives a separate user-data directory.
 
-Do not point the Agent at a browser's everyday personal profile. Use a dedicated Sub2API profile so that the browser process and debugging endpoint are isolated from the user's normal browsing session.
+Do not point the Agent at an everyday personal browser profile. Use a dedicated Sub2API profile so the browser process and debugging endpoint are isolated from normal browsing.
 
-## HTTP execution model
+The durable Agent device credential is stored in a private local file (0600) under the profile configuration. The server stores only a hash of the device token and the public device key. Revoking the binding invalidates the server-side credential; the local credential file must be removed before re-pairing if the revoked credential is rejected.
 
-The Agent uses Chrome DevTools Protocol only as a control channel. The actual HTTP request is performed by the page's native fetch() API in a ChatGPT-origin page with credentials: include and mode: same-origin. The Agent does not click buttons, inspect page text, query DOM nodes, or depend on ChatGPT's HTML structure.
+## Identity and authorization
 
-The current local execution API is the Go method:
+Identity is checked inside the selected persistent browser profile from a ChatGPT-origin page:
 
-    (*Agent).Fetch(ctx, Request, emit)
+- `GET https://chatgpt.com/api/auth/session`
+- `GET https://chatgpt.com/backend-api/me`
 
-It accepts only GET, POST, PUT, PATCH, and DELETE requests whose path starts with /backend-api/. It rejects caller-supplied Cookie, Authorization, Origin, Referer, Host, and other non-allowlisted headers. Response headers are filtered; Set-Cookie is never returned. Response bodies are emitted as stream chunks.
+The Agent requires a stable user identifier from both responses and requires them to match. It sends only a sanitized identity projection and a signed assertion to the Gateway. Credential-bearing session fields, cookies, passwords and browser tokens are not sent through WSS or stored by Sub2API.
 
-The page context must be signed in to ChatGPT. Before each request the Agent restores the background target to https://chatgpt.com/ if it has been redirected elsewhere. Authentication state remains in Chromium's own profile.
+The Gateway binds the detected identity to the selected Sub2API account only after explicit administrator confirmation. A changed identity, expired session, logout or failed identity check disables routing for that binding.
 
-## Browser lifetime
+These are ChatGPT Web internal endpoints, not stable public APIs. Their response schemas and authorization requirements must be verified with an explicitly authorized test account. Any schema change or endpoint failure must fail closed; the implementation must not downgrade to email-only matching.
 
-The Agent creates two windows in the same persistent profile:
+## Supported operation contract
 
-1. a visible ChatGPT window used by the user to sign in;
-2. a separate background execution window, immediately minimized, which holds the page context used for HTTP requests.
+Contract v1 registers only these typed operations:
 
-The user may close the visible login window while the minimized execution window remains alive. The Agent process and the minimized browser window must remain running for requests to work. Closing the minimized window, stopping the Agent, or terminating Chromium makes the account unavailable until the profile is reopened.
+| Operation | Purpose | Upstream path |
+| --- | --- | --- |
+| `identity.session.read` | Read sanitized ChatGPT session identity | `/api/auth/session` |
+| `identity.profile.read` | Cross-check stable account identity | `/backend-api/me` |
+| `models.list` | Retrieve the signed-in profile's model catalog | `/backend-api/models` |
+| `conversation.create_stream` | Create a text-only conversation and stream its response | `/backend-api/f/conversation` |
 
-This is intentionally not a headless restart: changing to headless mode after login could change browser characteristics and would require a separate validation effort.
+The Agent determines the fixed HTTP method, path and allowlisted headers for each operation. The Gateway cannot ask the Agent to fetch an arbitrary URL or perform an arbitrary HTTP request. Browser cookies remain inside Chromium. The Agent uses the page's native same-origin `fetch()` API and does not depend on DOM selectors, click automation or page-text extraction.
 
-## Security boundaries
+Conversation payloads containing attachments or non-text parts are rejected by Contract v1. File uploads, images, audio, video, tools/function calling and other multimodal operations are not supported by this Browser Agent transport.
 
-- CDP binds to 127.0.0.1 on an ephemeral port. The Agent does not expose the debugging port to the LAN.
-- The Agent does not enable wildcard remote origins or ignore TLS certificate errors.
-- The profile is local and owner-only; cookies and other browser credentials remain inside the browser profile.
-- Request paths and headers are allowlisted. Redirects are rejected by the page fetch.
-- The Agent does not log request bodies, response bodies, cookies, or authorization values.
-- The Agent is not yet paired with the central Gateway. A separately authenticated outbound Agent channel, account/profile binding, and Gateway streaming relay are follow-up work.
+## Gateway and Account Pool behavior
 
-## Current limitations
+- A pending pairing temporarily removes the target account from scheduling for the five-minute pairing lifetime.
+- A paired account remains unavailable while identity is pending, mismatched, offline or not ready.
+- After identity confirmation and Agent readiness, only the Browser Agent-owned scheduler block is removed. Any pre-existing temporary quota, rate-limit or operator block is restored if it is still active.
+- On Gateway startup, persisted Browser Agent bindings are marked unavailable until their Agent reconnects and reports ready. Stale Browser Agent-only scheduler blocks are reconciled.
+- Agent request IDs, bounded frames, per-request cancellation, heartbeat and lease expiry are handled by the WSS transport.
+- Reauthentication and interaction-required responses preserve typed 401/403 errors. Identity mismatch and missing binding are explicit errors.
 
-- Linux only.
-- The CLI supervises explicitly selected isolated browser profiles in one process; live account identity verification, health-based routing and Gateway pairing are not implemented.
-- The existing Admin UI custom-protocol launcher is not yet wired to this Agent.
-- Existing TLS/uTLS fingerprint settings are not applied to Chromium. Chromium uses its own native TLS implementation. The CLI currently supports optional User-Agent, locale, and timezone overrides; broader browser fingerprint settings require a separate mapping and validation against the existing fingerprint settings UI.
-- The central Gateway cannot call Fetch yet; the authenticated Agent-to-Gateway transport is not part of this first step.
-- The use of ChatGPT Web internal endpoints is not a stable public API. Deploy this path only where the applicable OpenAI authorization explicitly permits this execution model.
+## Current deployment constraints
+
+- **One Gateway process only.** WSS sessions are held in a process-local map. The scheduler block is persisted, but distributed WSS relay and cross-replica dispatch are not implemented. Do not deploy Browser-Agent-backed accounts behind multiple Gateway replicas.
+- **Linux only.** Windows/macOS launchers, browser discovery and service packaging have not been implemented.
+- **Text-only.** No upload or multimodal operation is registered.
+- **Live acceptance pending.** Repository code and CI do not prove that a real user can sign in, pair, list models and complete a streamed Open WebUI conversation. This must be tested with an explicitly authorized account before production use.
+- **Internal upstream API.** ChatGPT Web endpoints can change without notice. Changes must be validated and must fail closed if the contract no longer matches.
+
+## Acceptance checklist
+
+1. Create a pairing from Admin UI and run the CLI with `--pairing-code-prompt`.
+2. Sign in directly at `chatgpt.com` using the dedicated profile.
+3. Verify that Admin UI shows the expected sanitized identity and that the administrator must explicitly confirm it.
+4. Verify that the account becomes schedulable only after the Agent reports ready.
+5. Call `GET /v1/models` through the Browser Agent-backed account.
+6. Send a text-only streaming request through Open WebUI; verify ordered SSE events, terminal event, cancellation and usage/billing accounting.
+7. Terminate the Agent during an idle period and during an active stream; verify scheduler exclusion and reconnect.
+8. Test identity mismatch, expired pairing and revocation; each must fail closed without OAuth fallback.
+9. Verify restoration of a pre-existing temporary scheduler block.
+10. Keep the deployment single-instance until cross-replica dispatch is implemented and tested.

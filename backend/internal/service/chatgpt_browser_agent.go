@@ -313,7 +313,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation'
 	}
 	result, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
-SET status='active', updated_at=NOW()
+SET status='active', identity_confirmed_at=NOW(), updated_at=NOW()
 WHERE account_id=$1 AND created_by_admin_id=$2 AND status='pending_confirmation' AND chatgpt_user_id_hash=$3`, accountID, adminID, storedHash)
 	if err != nil {
 		return err
@@ -629,7 +629,7 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			session.ready.Store(false)
 			_, _ = s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
-SET status='pending_identity',
+SET status=CASE WHEN identity_confirmed_at IS NULL THEN 'pending_confirmation' ELSE 'pending_identity' END,
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
@@ -640,8 +640,9 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 				return errors.New("Browser Agent identity-unavailable response has an invalid challenge nonce")
 			}
 			_, _ = s.db.ExecContext(ctx, `
-UPDATE chatgpt_browser_agents SET status='pending_identity', last_seen_at=NOW(),
-    lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+UPDATE chatgpt_browser_agents
+SET status=CASE WHEN identity_confirmed_at IS NULL THEN 'pending_confirmation' ELSE 'pending_identity' END,
+    last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
 		case "ready":
@@ -755,9 +756,10 @@ func (s *BrowserAgentService) acceptIdentity(ctx context.Context, session *brows
 
 	var storedHash []byte
 	var status string
+	var identityConfirmedAt sql.NullTime
 	if err := s.db.QueryRowContext(ctx, `
-SELECT COALESCE(chatgpt_user_id_hash, ''::bytea), status
-FROM chatgpt_browser_agents WHERE id=$1::uuid`, session.agentID).Scan(&storedHash, &status); err != nil {
+SELECT COALESCE(chatgpt_user_id_hash, ''::bytea), status, identity_confirmed_at
+FROM chatgpt_browser_agents WHERE id=$1::uuid`, session.agentID).Scan(&storedHash, &status, &identityConfirmedAt); err != nil {
 		return err
 	}
 	if len(storedHash) == 0 {
@@ -781,16 +783,17 @@ WHERE id=$1::uuid AND chatgpt_user_id_hash IS NULL`,
 		return errors.New("the signed-in ChatGPT user no longer matches the account's confirmed identity")
 	}
 	session.identityID = identity.ID
-	if status == "pending_confirmation" {
+	if !identityConfirmedAt.Valid {
 		_, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
-SET chatgpt_email=$2, chatgpt_name=$3, last_seen_at=NOW(),
+SET chatgpt_email=$2, chatgpt_name=$3, status='pending_confirmation', last_seen_at=NOW(),
     lease_expires_at=NOW()+($4 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid AND status='pending_confirmation'`,
+WHERE id=$1::uuid AND identity_confirmed_at IS NULL`,
 			session.agentID, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()))
 		if err != nil {
 			return err
 		}
+		_ = s.markAccountUnavailable(ctx, session.accountID, "browser_agent_pending_confirmation")
 		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
 	}
 	_, err = s.db.ExecContext(ctx, `

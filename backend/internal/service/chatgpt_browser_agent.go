@@ -71,6 +71,8 @@ func browserAgentCredentialError(message string) error {
 	return &BrowserAgentCredentialError{message: message}
 }
 
+// IsBrowserAgentCredentialError reports whether a handshake failure requires
+// the user to create a new pairing or replace a revoked local device credential.
 func IsBrowserAgentCredentialError(err error) bool {
 	var credentialErr *BrowserAgentCredentialError
 	return errors.As(err, &credentialErr)

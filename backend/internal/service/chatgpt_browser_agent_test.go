@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -115,5 +116,83 @@ func TestBrowserAgentIdentityIDIsKeyedAndNotStoredAsPlaintext(t *testing.T) {
 	fingerprint := browserAgentIdentityFingerprint(hashA)
 	if len(fingerprint) != 64 || strings.Contains(fingerprint, "chatgpt-user-id") {
 		t.Fatalf("unexpected identity fingerprint: %q", fingerprint)
+	}
+}
+
+
+type browserAgentAvailabilityRepoStub struct {
+	account    *Account
+	setCalls   int
+	setReason  string
+	setUntil   time.Time
+	clearCalls int
+}
+
+func (r *browserAgentAvailabilityRepoStub) GetByID(context.Context, int64) (*Account, error) {
+	return r.account, nil
+}
+
+func (r *browserAgentAvailabilityRepoStub) SetTempUnschedulable(_ context.Context, _ int64, until time.Time, reason string) error {
+	r.setCalls++
+	r.setUntil = until
+	r.setReason = reason
+	return nil
+}
+
+func (r *browserAgentAvailabilityRepoStub) ClearTempUnschedulable(context.Context, int64) error {
+	r.clearCalls++
+	return nil
+}
+
+func TestBrowserAgentSchedulerBlockIsScopedAndFailClosed(t *testing.T) {
+	account := &Account{ID: 42, Status: StatusActive, Schedulable: true}
+	repo := &browserAgentAvailabilityRepoStub{account: account}
+	agent := NewBrowserAgentService(nil, repo, []byte(strings.Repeat("k", 32)))
+
+	if err := agent.markAccountUnavailable(context.Background(), 42, "agent_offline"); err != nil {
+		t.Fatal(err)
+	}
+	if repo.setCalls != 1 || repo.setReason != "browser_agent:agent_offline" {
+		t.Fatalf("unexpected scheduler block: calls=%d reason=%q", repo.setCalls, repo.setReason)
+	}
+	if !repo.setUntil.After(time.Now().AddDate(50, 0, 0)) {
+		t.Fatalf("Browser Agent block should remain until the binding is ready or revoked: %v", repo.setUntil)
+	}
+
+	account.TempUnschedulableUntil = &repo.setUntil
+	account.TempUnschedulableReason = "rate_limit"
+	if err := agent.markAccountUnavailable(context.Background(), 42, "agent_offline"); err != nil {
+		t.Fatal(err)
+	}
+	if repo.setCalls != 1 {
+		t.Fatal("Browser Agent must not overwrite an unrelated active scheduler block")
+	}
+
+	if err := agent.clearAccountUnavailable(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if repo.clearCalls != 0 {
+		t.Fatal("Browser Agent must not clear an unrelated scheduler block")
+	}
+
+	account.TempUnschedulableReason = browserAgentUnavailableReasonPrefix + "agent_offline"
+	if err := agent.clearAccountUnavailable(context.Background(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if repo.clearCalls != 1 {
+		t.Fatal("Browser Agent-owned scheduler block was not cleared")
+	}
+}
+
+func TestBrowserAgentDoesNotBlockManuallyDisabledAccounts(t *testing.T) {
+	account := &Account{ID: 42, Status: StatusActive, Schedulable: false}
+	repo := &browserAgentAvailabilityRepoStub{account: account}
+	agent := NewBrowserAgentService(nil, repo, []byte(strings.Repeat("k", 32)))
+
+	if err := agent.markAccountUnavailable(context.Background(), 42, "agent_offline"); err != nil {
+		t.Fatal(err)
+	}
+	if repo.setCalls != 0 {
+		t.Fatal("Browser Agent must preserve manually unschedulable account state")
 	}
 }

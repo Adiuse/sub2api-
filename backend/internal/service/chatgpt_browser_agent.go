@@ -75,6 +75,7 @@ type browserAgentFrame struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	Data           string            `json:"data,omitempty"`
 	Error          string            `json:"error,omitempty"`
+	ErrorCode      string            `json:"error_code,omitempty"`
 }
 
 type browserAgentIdentity struct {
@@ -102,20 +103,101 @@ type browserAgentSession struct {
 	lastBeat  atomic.Int64
 }
 
-type BrowserAgentService struct {
-	db          *sql.DB
-	accountRepo      AccountRepository
-	identityHashKey []byte
-	mu               sync.RWMutex
-	sessions    map[int64]*browserAgentSession
+type browserAgentAccountRepository interface {
+	GetByID(context.Context, int64) (*Account, error)
+	SetTempUnschedulable(context.Context, int64, time.Time, string) error
+	ClearTempUnschedulable(context.Context, int64) error
 }
 
-func NewBrowserAgentService(db *sql.DB, accountRepo AccountRepository, identityHashKey []byte) *BrowserAgentService {
+type browserAgentAvailabilityRepository interface {
+	SetBrowserAgentUnavailable(context.Context, int64, time.Time, string) error
+	ClearBrowserAgentUnavailable(context.Context, int64) error
+}
+
+const browserAgentUnavailableReasonPrefix = "browser_agent:"
+
+var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+
+type BrowserAgentService struct {
+	db              *sql.DB
+	accountRepo     browserAgentAccountRepository
+	identityHashKey []byte
+	mu              sync.RWMutex
+	sessions        map[int64]*browserAgentSession
+}
+
+func NewBrowserAgentService(db *sql.DB, accountRepo browserAgentAccountRepository, identityHashKey []byte) *BrowserAgentService {
 	key := append([]byte(nil), identityHashKey...)
 	return &BrowserAgentService{
 		db: db, accountRepo: accountRepo, identityHashKey: key,
 		sessions: make(map[int64]*browserAgentSession),
 	}
+}
+
+// markAccountUnavailable keeps a paired account out of the normal Account Pool
+// until its local browser session has passed identity verification and is ready.
+// The repository implementation uses a reason-scoped update so it cannot
+// overwrite another scheduler block (for example a rate-limit or quota block).
+func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accountID int64, reason string) error {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return errors.New("Browser Agent account availability repository is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "not_ready"
+	}
+	if len(reason) > 80 {
+		reason = reason[:80]
+	}
+	scopedReason := browserAgentUnavailableReasonPrefix + reason
+	if repo, ok := s.accountRepo.(browserAgentAvailabilityRepository); ok {
+		return repo.SetBrowserAgentUnavailable(ctx, accountID, browserAgentUnavailableUntil, scopedReason)
+	}
+
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return nil
+		}
+		return err
+	}
+	if account == nil || account.Status != StatusActive || !account.Schedulable {
+		return nil
+	}
+	if account.TempUnschedulableUntil != nil &&
+		account.TempUnschedulableUntil.After(time.Now()) &&
+		!strings.HasPrefix(account.TempUnschedulableReason, browserAgentUnavailableReasonPrefix) {
+		return nil
+	}
+	return s.accountRepo.SetTempUnschedulable(ctx, accountID, browserAgentUnavailableUntil, scopedReason)
+}
+
+// clearAccountUnavailable removes only the scheduler block owned by this
+// Browser Agent integration. It never clears unrelated temporary blocks.
+func (s *BrowserAgentService) clearAccountUnavailable(ctx context.Context, accountID int64) error {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return errors.New("Browser Agent account availability repository is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if repo, ok := s.accountRepo.(browserAgentAvailabilityRepository); ok {
+		return repo.ClearBrowserAgentUnavailable(ctx, accountID)
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return nil
+		}
+		return err
+	}
+	if account == nil || !strings.HasPrefix(account.TempUnschedulableReason, browserAgentUnavailableReasonPrefix) {
+		return nil
+	}
+	return s.accountRepo.ClearTempUnschedulable(ctx, accountID)
 }
 
 func (s *BrowserAgentService) hashIdentityID(userID string) []byte {
@@ -189,7 +271,13 @@ VALUES ($1, $2, $3, $4, $5)`, accountID, profileID, adminID, hash[:], expiresAt)
 	if old != nil {
 		old.close()
 	}
-	_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pairing")
+	if err := s.markAccountUnavailable(ctx, accountID, "pairing_pending"); err != nil {
+		_, _ = s.db.ExecContext(context.Background(), `
+DELETE FROM chatgpt_browser_agent_pairings
+WHERE account_id=$1 AND created_by_admin_id=$2
+`, accountID, adminID)
+		return nil, fmt.Errorf("exclude the unpaired account from scheduling: %w", err)
+	}
 	return &BrowserAgentPairing{Code: code, ProfileID: profileID, ExpiresAt: expiresAt}, nil
 }
 
@@ -282,7 +370,15 @@ func (s *BrowserAgentService) HasBinding(ctx context.Context, accountID int64) (
 	err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
     OR EXISTS(SELECT 1 FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND expires_at>NOW())`, accountID).Scan(&exists)
-	return exists, err
+	if err != nil || !exists {
+		return exists, err
+	}
+	if !s.IsAvailable(accountID) {
+		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline_or_not_ready"); err != nil {
+			return false, fmt.Errorf("exclude unavailable Browser Agent account from scheduling: %w", err)
+		}
+	}
+	return true, nil
 }
 
 func (s *BrowserAgentService) IsAvailable(accountID int64) bool {
@@ -493,7 +589,9 @@ VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'pending_identity', NOW(), NOW())`,
 		if txErr = tx.Commit(); txErr != nil {
 			return txErr
 		}
-		_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
+		if err := s.markAccountUnavailable(ctx, accountID, "pending_identity"); err != nil {
+			return fmt.Errorf("exclude unverified Browser Agent account from scheduling: %w", err)
+		}
 	} else {
 		agentID = strings.TrimSpace(hello.AgentID)
 		rawToken := strings.TrimSpace(hello.AgentToken)
@@ -614,9 +712,16 @@ WHERE id=$1::uuid`, agentID)
 		}
 		switch frame.Type {
 		case "heartbeat":
-			_, _ = s.db.ExecContext(ctx, `
+			if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+				return fmt.Errorf("refresh Browser Agent lease: %w", err)
+			}
+			if !session.ready.Load() {
+				if err := s.markAccountUnavailable(ctx, accountID, "agent_not_ready"); err != nil {
+					return fmt.Errorf("keep unverified Browser Agent account out of scheduling: %w", err)
+				}
+			}
 		case "identity":
 			if frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
 				return errors.New("Browser Agent sent an invalid identity projection")
@@ -632,19 +737,25 @@ UPDATE chatgpt_browser_agents
 SET status=CASE WHEN identity_confirmed_at IS NULL THEN 'pending_confirmation' ELSE 'pending_identity' END,
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
-			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
+			if err := s.markAccountUnavailable(ctx, accountID, "identity_revalidation_required"); err != nil {
+				return fmt.Errorf("exclude Browser Agent account pending identity revalidation: %w", err)
+			}
 			if err := s.issueIdentityChallenge(session); err != nil { return err }
 		case "identity_unavailable":
 			session.ready.Store(false)
 			if frame.Nonce == "" || frame.Nonce != session.identityNonce || time.Now().After(session.identityNonceExpiry) {
 				return errors.New("Browser Agent identity-unavailable response has an invalid challenge nonce")
 			}
-			_, _ = s.db.ExecContext(ctx, `
+			if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET status=CASE WHEN identity_confirmed_at IS NULL THEN 'pending_confirmation' ELSE 'pending_identity' END,
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
-			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+				return fmt.Errorf("persist Browser Agent identity-unavailable state: %w", err)
+			}
+			if err := s.markAccountUnavailable(ctx, accountID, "identity_unavailable"); err != nil {
+				return fmt.Errorf("exclude Browser Agent account with unavailable identity: %w", err)
+			}
 		case "ready":
 			var boundHash []byte
 			var status string
@@ -656,11 +767,15 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 				len(boundHash) != sha256.Size || subtle.ConstantTimeCompare(boundHash, expectedHash) != 1 {
 				return errors.New("Browser Agent attempted to become ready without a confirmed signed identity binding")
 			}
-			session.ready.Store(true)
-			_, _ = s.db.ExecContext(ctx, `
+			if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
-			_ = s.clearAccountUnavailable(ctx, accountID)
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+				return fmt.Errorf("refresh ready Browser Agent lease: %w", err)
+			}
+			if err := s.clearAccountUnavailable(ctx, accountID); err != nil {
+				return fmt.Errorf("restore Browser Agent account scheduling after readiness: %w", err)
+			}
+			session.ready.Store(true)
 		case "response", "result":
 			session.deliver(frame)
 		case "pong":
@@ -837,7 +952,9 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
 	if session == nil || !session.ready.Load() || time.Since(time.Unix(0, session.lastBeat.Load())) > browserAgentLeaseTTL {
-		_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_offline")
+		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline"); err != nil {
+			return fmt.Errorf("exclude offline Browser Agent account from scheduling: %w", err)
+		}
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
 	return session.execute(ctx, operation, body, emit)
@@ -1028,7 +1145,18 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				}
 			case "result":
 				if response.Error != "" {
-					return errors.New(response.Error)
+					switch response.ErrorCode {
+					case "reauth_required":
+						return &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized, Message: response.Error}
+					case "interaction_required":
+						return &chatgptweb.UpstreamError{StatusCode: http.StatusForbidden, Message: response.Error}
+					case "identity_mismatch":
+						return chatgptbrowseragent.ErrIdentityMismatch
+					case "identity_not_bound":
+						return chatgptbrowseragent.ErrIdentityNotBound
+					default:
+						return errors.New(response.Error)
+					}
 				}
 				return nil
 			}

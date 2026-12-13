@@ -2659,6 +2659,81 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	return nil
 }
 
+// SetBrowserAgentUnavailable applies a long-lived scheduler block only when
+// the account has no other active temporary block or is already blocked by
+// this Browser Agent integration. The conditional update prevents a reconnect
+// from overwriting unrelated quota, rate-limit, or operator scheduling state.
+func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id int64, until time.Time, reason string) error {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.SetBrowserAgentUnavailable(ctx, id, until, reason)
+	}
+	if !strings.HasPrefix(reason, "browser_agent:") {
+		return errors.New("invalid Browser Agent scheduler-block reason")
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = $1,
+			temp_unschedulable_reason = $2,
+			updated_at = NOW()
+		WHERE id = $3
+			AND deleted_at IS NULL
+			AND status = $4
+			AND schedulable IS TRUE
+			AND (
+				temp_unschedulable_until IS NULL
+				OR temp_unschedulable_until <= NOW()
+				OR temp_unschedulable_reason LIKE 'browser_agent:%'
+			)
+	`, until, reason, id, service.StatusActive)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue Browser Agent unavailable failed: account=%d err=%v", id, err)
+	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
+	return nil
+}
+
+// ClearBrowserAgentUnavailable removes only the temporary block owned by
+// Browser Agent; unrelated scheduler blocks are preserved.
+func (r *accountRepository) ClearBrowserAgentUnavailable(ctx context.Context, id int64) error {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearBrowserAgentUnavailable(ctx, id)
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = NULL,
+			temp_unschedulable_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1
+			AND deleted_at IS NULL
+			AND temp_unschedulable_reason LIKE 'browser_agent:%'
+	`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue Browser Agent availability restored failed: account=%d err=%v", id, err)
+	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
+	return nil
+}
+
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearRateLimit(ctx, id)

@@ -68,6 +68,7 @@ type remoteFrame struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	Data string `json:"data,omitempty"`
 	Error string `json:"error,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 type remoteRequestState struct { cancel context.CancelFunc }
@@ -417,9 +418,18 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				result := remoteFrame{Type:"result", RequestID:request.RequestID}
 				if err != nil {
 					result.Error = sanitizeRemoteError(err.Error())
-					if errors.Is(err, ErrReauthenticationRequired) || errors.Is(err, ErrUpstreamInteractionRequired) ||
-						errors.Is(err, ErrIdentityMismatch) || errors.Is(err, ErrIdentityNotBound) {
-						_ = send(remoteFrame{Type:"identity_required", Error:result.Error})
+					switch {
+					case errors.Is(err, ErrReauthenticationRequired):
+						result.ErrorCode = "reauth_required"
+					case errors.Is(err, ErrUpstreamInteractionRequired):
+						result.ErrorCode = "interaction_required"
+					case errors.Is(err, ErrIdentityMismatch):
+						result.ErrorCode = "identity_mismatch"
+					case errors.Is(err, ErrIdentityNotBound):
+						result.ErrorCode = "identity_not_bound"
+					}
+					if result.ErrorCode != "" {
+						_ = send(remoteFrame{Type:"identity_required", Error:result.Error, ErrorCode:result.ErrorCode})
 					}
 				}
 				_ = send(result)

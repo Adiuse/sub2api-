@@ -1,10 +1,14 @@
 package service
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidBrowserAgentProfile(t *testing.T) {
@@ -70,5 +74,29 @@ func TestBrowserAgentWireFrameDoesNotDefineCredentialResponseBody(t *testing.T) 
 	}
 	if _, exists := decoded["access_token"]; exists {
 		t.Fatal("pairing frame must not contain ChatGPT access tokens")
+	}
+}
+
+func TestBrowserAgentNonceBoundProofAndIdentitySignatures(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil { t.Fatal(err) }
+	nonce, err := browserAgentRandomToken(32)
+	if err != nil { t.Fatal(err) }
+	timestamp := time.Now().Unix()
+	proof := ed25519.Sign(privateKey, browserAgentProofMessage("agent-1", 42, "work_1", nonce, timestamp))
+	if !verifyBrowserAgentProof(publicKey, "agent-1", 42, "work_1", nonce, timestamp, base64.RawURLEncoding.EncodeToString(proof)) {
+		t.Fatal("valid nonce-bound device proof was rejected")
+	}
+	if verifyBrowserAgentProof(publicKey, "agent-1", 42, "work_1", nonce+"x", timestamp, base64.RawURLEncoding.EncodeToString(proof)) {
+		t.Fatal("device proof was accepted for a different nonce")
+	}
+	identity := browserAgentIdentity{ID: "chatgpt-user-id", Email: "user@example.test", Name: "Example"}
+	message := browserAgentIdentityMessage("agent-1", 42, "work_1", nonce, timestamp, identity)
+	signature := ed25519.Sign(privateKey, message)
+	if !ed25519.Verify(publicKey, message, signature) {
+		t.Fatal("valid signed identity assertion could not be verified")
+	}
+	if ed25519.Verify(publicKey, browserAgentIdentityMessage("agent-1", 42, "work_1", nonce+"x", timestamp, identity), signature) {
+		t.Fatal("identity assertion signature was accepted for a different nonce")
 	}
 }

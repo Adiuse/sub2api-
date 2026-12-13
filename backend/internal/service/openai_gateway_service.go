@@ -452,6 +452,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
+	browserAgentService   *BrowserAgentService
 	accountRepo           AccountRepository
 	usageLogRepo          UsageLogRepository
 	usageBillingRepo      UsageBillingRepository
@@ -520,6 +521,22 @@ type OpenAIGatewayService struct {
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
 	openaiCodexTurnStateOrigins sync.Map
 	openaiCodexTurnStateWrites  atomic.Uint64
+}
+
+// SetBrowserAgentService attaches the optional user-owned ChatGPT browser transport.
+// Accounts without a confirmed Browser Agent binding continue to use the existing OAuth transport.
+func (s *OpenAIGatewayService) SetBrowserAgentService(browserAgent *BrowserAgentService) {
+	if s != nil {
+		s.browserAgentService = browserAgent
+	}
+}
+
+// BrowserAgent returns the Browser Agent service used by this gateway.
+func (s *OpenAIGatewayService) BrowserAgent() *BrowserAgentService {
+	if s == nil {
+		return nil
+	}
+	return s.browserAgentService
 }
 
 // configureCodexCanonicalUserAgentResolver binds account-level identity resolution

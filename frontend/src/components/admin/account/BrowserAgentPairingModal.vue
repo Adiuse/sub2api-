@@ -2,7 +2,7 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.chatgptBrowserAgent.title')"
-    size="lg"
+    width="wide"
     @close="emit('close')"
   >
     <div v-if="account" class="space-y-4 text-sm text-gray-700 dark:text-gray-300">

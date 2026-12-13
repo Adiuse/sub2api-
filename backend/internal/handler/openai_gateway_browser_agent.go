@@ -1,0 +1,180 @@
+package handler
+
+import (
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+)
+
+var browserAgentUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin: func(request *http.Request) bool {
+		origin := strings.TrimSpace(request.Header.Get("Origin"))
+		if origin == "" {
+			// The native Agent does not send an Origin header. Pairing/device
+			// credentials, not browser cookies, authenticate this endpoint.
+			return true
+		}
+		parsed, err := url.Parse(origin)
+		return err == nil && parsed.Host != "" && strings.EqualFold(parsed.Host, request.Host)
+	},
+}
+
+type createBrowserAgentPairingRequest struct {
+	ProfileID string `json:"profile_id" binding:"required"`
+}
+
+type confirmBrowserAgentIdentityRequest struct {
+	ChatGPTUserID string `json:"chatgpt_user_id" binding:"required"`
+}
+
+func (h *OpenAIGatewayHandler) browserAgentService(c *gin.Context) *service.BrowserAgentService {
+	if h == nil || h.gatewayService == nil || h.gatewayService.BrowserAgent() == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "service_unavailable", "message": "ChatGPT Browser Agent service is not configured"}})
+		return nil
+	}
+	return h.gatewayService.BrowserAgent()
+}
+
+func browserAgentAccountID(c *gin.Context) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid account ID")
+	}
+	return id, nil
+}
+
+// CreateBrowserAgentPairing issues a short-lived, single-use pairing code.
+// The raw code is returned once and is never persisted.
+func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	accountID, err := browserAgentAccountID(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
+	var request createBrowserAgentPairingRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "profile_id is required"}})
+		return
+	}
+	pairing, err := agent.CreatePairing(c.Request.Context(), accountID, request.ProfileID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "browser_agent_pairing_error", "message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{
+		"pairing_code": pairing.Code,
+		"profile_id": pairing.ProfileID,
+		"expires_at": pairing.ExpiresAt,
+		"one_time": true,
+	})
+}
+
+func (h *OpenAIGatewayHandler) GetBrowserAgentStatus(c *gin.Context) {
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	accountID, err := browserAgentAccountID(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
+	status, err := agent.Status(c.Request.Context(), accountID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "browser_agent_status_error", "message": "could not read Browser Agent status"}})
+		return
+	}
+	if status == nil {
+		c.JSON(http.StatusOK, gin.H{"connected": false, "agent": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"connected": status.Online, "agent": status})
+}
+
+func (h *OpenAIGatewayHandler) ConfirmBrowserAgentIdentity(c *gin.Context) {
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	accountID, err := browserAgentAccountID(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
+	var request confirmBrowserAgentIdentityRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "chatgpt_user_id is required"}})
+		return
+	}
+	if err := agent.ConfirmIdentity(c.Request.Context(), accountID, request.ChatGPTUserID); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"type": "browser_agent_identity_confirmation_error", "message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"confirmed": true})
+}
+
+func (h *OpenAIGatewayHandler) RevokeBrowserAgent(c *gin.Context) {
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	accountID, err := browserAgentAccountID(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		return
+	}
+	if err := agent.Revoke(c.Request.Context(), accountID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "browser_agent_revoke_error", "message": "could not revoke Browser Agent binding"}})
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// BrowserAgentConnect is the authenticated-by-pairing/device-credential WSS
+// endpoint. It deliberately sits outside the admin session middleware.
+func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
+	if h == nil || h.gatewayService == nil || h.gatewayService.BrowserAgent() == nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	secure := c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+	if !secure {
+		host := c.Request.Host
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			c.JSON(http.StatusUpgradeRequired, gin.H{"error": "Browser Agent connections require WSS"})
+			return
+		}
+	}
+	conn, err := browserAgentUpgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	if err := h.gatewayService.BrowserAgent().ServeConnection(ctx, conn); err != nil {
+		// Never log handshake frames, pairing codes, device tokens or browser
+		// response content. The service error contains only a bounded reason.
+		h.gatewayService.LogBrowserAgentDisconnect(err)
+	}
+}
+
+var _ = time.Second

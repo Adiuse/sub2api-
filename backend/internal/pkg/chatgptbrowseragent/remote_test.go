@@ -1,0 +1,86 @@
+package chatgptbrowseragent
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBrowserAgentWebSocketURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "https gateway", input: "https://gateway.example.test/base", want: "wss://gateway.example.test/base/browser-agent/connect"},
+		{name: "loopback development", input: "http://127.0.0.1:8080", want: "ws://127.0.0.1:8080/browser-agent/connect"},
+		{name: "localhost development", input: "http://localhost:8080", want: "ws://localhost:8080/browser-agent/connect"},
+		{name: "public plaintext rejected", input: "http://gateway.example.test", wantErr: true},
+		{name: "public websocket rejected", input: "ws://gateway.example.test", wantErr: true},
+		{name: "credentials rejected", input: "https://user:pass@gateway.example.test", wantErr: true},
+		{name: "query rejected", input: "https://gateway.example.test?token=secret", wantErr: true},
+		{name: "fragment rejected", input: "https://gateway.example.test/#unsafe", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := browserAgentWebSocketURL(test.input)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got URL %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("URL = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
+	profileDir := t.TempDir()
+	path := filepath.Join(profileDir, "device.json")
+	want := remoteCredential{
+		AgentID: "agent-1", AgentToken: "high-entropy-token",
+		ProfileID: "work_1", DeviceID: "device-1",
+	}
+	if err := saveRemoteCredential(path, profileDir, want); err != nil {
+		t.Fatalf("saveRemoteCredential: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("credential file mode = %04o, want 0600", info.Mode().Perm())
+	}
+	got, err := loadRemoteCredential(path, profileDir, "work_1")
+	if err != nil {
+		t.Fatalf("loadRemoteCredential: %v", err)
+	}
+	if got != want {
+		t.Fatalf("credential = %#v, want %#v", got, want)
+	}
+	if _, err := loadRemoteCredential(path, profileDir, "another_profile"); err == nil {
+		t.Fatal("credential was accepted for a different profile")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRemoteCredential(path, profileDir, "work_1"); err == nil {
+		t.Fatal("world-readable credential file was accepted")
+	}
+}
+
+func TestGenericFetchIsDisabled(t *testing.T) {
+	agent := &Agent{}
+	err := agent.Fetch(nil, Request{Method: "GET", Path: "/backend-api/models"}, func(ResponseEvent) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "typed Execute") {
+		t.Fatalf("Fetch error = %v, want generic tunnel rejection", err)
+	}
+}

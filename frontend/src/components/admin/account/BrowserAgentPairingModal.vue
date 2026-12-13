@@ -138,7 +138,7 @@ const statusLabel = computed(() => {
 const command = computed(() => {
   if (!pairing.value || !props.account) return ''
   const gateway = window.location.origin
-  return `./chatgpt-browser-agent --gateway-url "${gateway}" --browser ${browser.value} --profile ${profileId.value} --pairing-code ${pairing.value.pairing_code}`
+  return `./chatgpt-browser-agent --gateway-url "${gateway}" --browser ${browser.value} --profile ${profileId.value} --pairing-code-prompt`
 })
 
 watch(() => props.show, (visible) => {

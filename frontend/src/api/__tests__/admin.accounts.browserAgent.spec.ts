@@ -38,7 +38,7 @@ describe('admin ChatGPT Browser Agent API', () => {
   })
 
   it('reads the persisted Browser Agent identity and connection state', async () => {
-    const status = { connected: true, agent: { account_id: 42, profile_id: 'work_1', status: 'active', online: true } }
+    const status = { connected: true, agent: { account_id: 42, profile_id: 'work_1', status: 'active', online: true, identity_fingerprint: 'a'.repeat(64) } }
     get.mockResolvedValueOnce({ data: status })
 
     await expect(getBrowserAgentStatus(42)).resolves.toEqual(status)
@@ -49,9 +49,9 @@ describe('admin ChatGPT Browser Agent API', () => {
     post.mockResolvedValueOnce({ data: { confirmed: true } })
     del.mockResolvedValueOnce({ data: undefined })
 
-    await expect(confirmBrowserAgentIdentity(42, 'chatgpt-user-id')).resolves.toBeUndefined()
+    await expect(confirmBrowserAgentIdentity(42, 'a'.repeat(64))).resolves.toBeUndefined()
     await expect(revokeBrowserAgent(42)).resolves.toBeUndefined()
-    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/confirm', { chatgpt_user_id: 'chatgpt-user-id' })
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/confirm', { identity_fingerprint: 'a'.repeat(64) })
     expect(del).toHaveBeenCalledWith('/admin/accounts/42/browser-agent')
   })
 })

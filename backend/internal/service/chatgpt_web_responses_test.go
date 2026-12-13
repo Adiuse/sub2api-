@@ -22,7 +22,7 @@ func TestChatGPTWebResponsesTextContract(t *testing.T) {
 	require.True(t, parsed.stream)
 	require.NoError(t, ValidateChatGPTWebResponses([]byte(`{"model":"gpt-test","input":"q","tools":[],"tool_choice":"none","temperature":1,"top_p":1,"text":{"format":{"type":"text"}}}`)))
 	require.Equal(t, []chatgptweb.Message{{Role: "developer", Content: "rule"}, {Role: "user", Content: "question"}, {Role: "assistant", Content: "history"}}, parsed.messages)
-	for _, suffix := range []string{`"tools":[{"type":"function","name":"lookup"}]`, `"temperature":0.2`, `"previous_response_id":"resp_1"`, `"background":true`, `"text":{"format":{"type":"json_object"}}`, `"stream":"true"`} {
+	for _, suffix := range []string{`"tools":[{"type":"web_search"}]`, `"temperature":0.2`, `"previous_response_id":"resp_1"`, `"background":true`, `"text":{"format":{"type":"json_schema","name":"bad","schema":{"$ref":"https://example.test/s"}}}`, `"stream":"true"`} {
 		require.Error(t, ValidateChatGPTWebResponses([]byte(`{"model":"gpt-test","input":"q",`+suffix+`}`)), suffix)
 	}
 	for _, input := range []string{`[{"type":"function_call_output","call_id":"c","output":"x"}]`, `[{"role":"assistant","content":"text","tool_calls":[]}]`, `[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/img.png"}]}]`, `null`} {

@@ -13,9 +13,9 @@ for actual generation.
 
 | Requested capability | Implementation evidence | Status / limitations |
 | --- | --- | --- |
-| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; custom tools, audio/video and non-default sampling/structured output remain unsupported; no live-provider acceptance claimed |
+| Independent ChatGPT Web transport | internal/pkg/chatgptweb/client.go; service/chatgpt_web_transport.go; service/chatgpt_web_responses.go | Separate Web model/conversation requests, OAuth-only account eligibility, account proxy/concurrency, optional operator-managed Requirements Broker; one forced OAuth refresh retry after HTTP 401. Enabled per request with X-ChatGPT-Web-Transport: true for Chat Completions and ordinary Responses (unary and SSE). Text output; bounded UTF-8 document and raster image input in the final user message through Web upload; gateway-local client function calling, JSON object/schema verification, stop sequences and visible-output token bounds; native hosted tools, audio/video and non-default sampling remain unsupported; no live-provider acceptance claimed |
 | Web models for a real account | handler/openai_codex_models_handler.go and gateway model route | GET /v1/models with X-ChatGPT-Web-Models: true selects a regular OAuth account and queries /backend-api/models; group model allowlist filters the returned catalog; no live-provider acceptance claimed |
-| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); opaque item references are not resolved |
+| Conversations | handler/local_openai.go and local_openai_responses.go | CRUD plus item CRUD; max 20 supplied items per create request; stable item pagination and page boundaries; unary and streaming Responses replay for text messages, user image/file input, function and custom tool calls, string and typed text/image/file tool outputs, and assistant refusals, with optimistic conflict detection; additional structured items (reasoning, compaction, computer, file/web search, code interpreter, image generation, shell, patch, MCP and tool search calls) are preserved; all eight documented include selectors; advanced replay requires native Responses and originating account for provider state (reasoning-only history can use its original Codex OAuth account); owned local portable item references can be snapshotted; opaque upstream/provider-bound references are not resolved |
 | Retrieve/delete stored responses | handler/local_openai_responses.go, local_openai.go | store defaults to true; unary and streamed responses are stored for 30 days unless store:false; streamed terminal events are forwarded only after persistence commits, otherwise an SSE error event is sent; GET/DELETE /v1/responses/:id; streaming conversation append uses the same atomic transaction and optimistic conflict detection as unary |
 | Files | handler/local_openai.go | Local multipart create, list, get, content, delete; create accepts expires_after[anchor] and expires_after[seconds]; list supports purpose, asc/desc, after, limit 1–10000 (default 10000), first_id and last_id; per-owner storage caps still apply |
 | Multipart uploads | handler/local_openai.go; pkg/localopenai/blob.go; migration 256 | Create, add part, complete ordered part IDs, optional MD5 integrity verification, cancel; uploads up to 8 GiB with bounded 1 MiB SQL chunks and 64 MiB parts; one-hour upload expiry; expires_after sets the resulting file expiration (created_at, 3600–2592000 seconds) |
@@ -26,7 +26,7 @@ for actual generation.
 ## ChatGPT Web requirements and authentication
 
 The Web transport is isolated from Codex and is selected only when the caller
-explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream, store and supported inline user attachments. Unsupported effective tool, sampling and structured-output controls are rejected; neutral defaults are accepted. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks estimated usage on both Chat Completions and Responses, in unary and streaming modes. The official `usage` field is null when upstream counts are unavailable; the separate `sub2api_usage_estimate` extension contains local text-token estimates (including UTF-8 document text, excluding unknown image and upstream internal tokens). Existing internal billing uses these estimates, not measured Web usage. For Chat SSE, the estimate is emitted in a separate final usage-only chunk when `stream_options.include_usage` is true. Unknown Web Chat fields are rejected rather than silently ignored. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
+explicitly sends `X-ChatGPT-Web-Transport: true` to ordinary OpenAI chat-completions or Responses routes. The Responses adapter accepts text input and messages, instructions, stream, store and supported inline user attachments. The gateway-local compatibility adapter accepts declared client functions, matched function results, JSON object/schema formats and local visible-output limits; unsupported hosted tools and effective upstream sampling controls are rejected. Neutral defaults are accepted. It uses the existing Responses scheduler, moderation, billing and local response/conversation persistence. It emits locally generated response/message IDs and ordered Responses SSE events, not upstream Responses IDs; `X-Sub2API-Usage-Estimated: true` marks estimated usage on both Chat Completions and Responses, in unary and streaming modes. The official `usage` field is null when upstream counts are unavailable; the separate `sub2api_usage_estimate` extension contains local text-token estimates (including UTF-8 document text, excluding unknown image and upstream internal tokens). Existing internal billing uses these estimates, not measured Web usage. For Chat SSE, the estimate is emitted in a separate final usage-only chunk when `stream_options.include_usage` is true. Unknown Web Chat fields are rejected rather than silently ignored. It accepts regular OpenAI OAuth accounts only; PAT, SetupToken, Agent Identity and credential-shadow accounts are rejected before scheduling, token use and forced refresh. A Web HTTP 401 invalidates the cached access
 token and enters the existing distributed OAuth refresh/CAS path. The retry
 compares against the exact bearer token used by the rejected request, not an
 older scheduler snapshot or a mutable Account pointer. The request
@@ -195,8 +195,7 @@ and non-OpenAI groups retain their pre-existing generation behavior.
 
 Release blockers and limitations must not be represented as implemented:
 
-- W11–W14: Web returns text and supports real attachment upload for UTF-8 text,
-  JSON/XML and PNG/JPEG/GIF/WebP images, up to 10 files and 25 MiB total in the
+- W11–W14: Web returns text and supports real attachment upload for inspected UTF-8 text (text/*, JSON, XML, JavaScript, YAML, CSV, NDJSON, SQL) and PNG/JPEG/GIF/WebP images, up to 10 files and 25 MiB total in the
   final user message only. Inline base64 input (including owner-checked local
   file references) is validated before upload. Remote URLs, opaque upstream file IDs,
   audio/video, unsupported binary documents and historical Web attachments are
@@ -206,9 +205,29 @@ Release blockers and limitations must not be represented as implemented:
   Private Web protocol reference: [gptweb2api direct transport](https://github.com/5yu4n/gptweb2api/blob/985f4f45a49fbfdb2f8524686ab25759fd5195bb/docs/DIRECT_TRANSPORT.md)
   and [compatibility notes](https://github.com/5yu4n/gptweb2api/blob/985f4f45a49fbfdb2f8524686ab25759fd5195bb/docs/API_COMPATIBILITY.md).
   Neither reference establishes native arbitrary custom tools/function calls, JSON
-  mode, effective sampling/output-token controls, or exact token usage. These are
-  not emulated or presented as implemented. Live OAuth upload/model/usage acceptance
-  remains pending.
+  mode, effective sampling/output-token controls, or exact token usage. The Web
+  transport remains independent of Codex. W11/W13 now provide explicitly local
+  compatibility in ordinary Chat Completions and Responses: declared client
+  functions (up to 32), auto/none/required/named choice and bounded parallel calls,
+  matching text-only function result history, JSON object output and a bounded
+  nonreferential JSON Schema subset (object properties/required/additionalProperties,
+  items, scalar types, enum/const, numeric/string/array/object bounds and pattern).
+  Chat's legacy functions/function_call also reuse the existing API adapter.
+  The gateway prompts the Web model for a JSON envelope, verifies the entire
+  result, function allowlist and argument schema, and returns standard tool-call
+  objects; only the client executes functions. Chat stop sequences and local
+  visible-output token limits are enforced after generation using the existing
+  tokenizer (structured results that exceed a limit fail rather than becoming
+  malformed). These are not native constrained decoding or upstream generation
+  limits. Compatibility responses are marked X-Sub2API-Web-Compatibility: local;
+  local SSE output is buffered until validated, then emitted in ordered API
+  events. Invalid or noncompliant model output returns an error, never a forged
+  tool call or successful partial structured response. Tool-result moderation
+  uses the existing current-input audit. Hosted/native tools, arbitrary JSON
+  Schema dialects/references/combinators, audio/video and non-default sampling
+  remain unsupported. W14 remains estimated only; no token counts are invented
+  as measured usage. Live OAuth upload/model/function/usage acceptance remains
+  pending.
 - Local response persistence follows the Responses API default store=true
   behavior for unary and streaming responses, with a 30-day
   local retention period. For streaming requests, nonterminal events are
@@ -231,8 +250,14 @@ Release blockers and limitations must not be represented as implemented:
   original upstream IDs internally. Reasoning-only replay may use the original
   regular Codex OAuth account (its existing stateless encrypted-reasoning adapter
   strips upstream-only IDs). Account-bound caller items without owned
-  provenance and opaque `item_reference` items fail closed; advanced Web/legacy
-  compatibility replay is not supported. No tool is executed by the local store.
+  provenance and opaque upstream `item_reference` items fail closed. The local
+  Conversations API resolves owner-scoped local message and client call/result
+  item references into content snapshots before storage/replay, assigning new
+  local IDs when stored; provider-bound item references and duplicate references
+  to items already in a replay history are rejected. Web supports replay of
+  matched client function calls and text results (string or input_text parts)
+  through the local adapter, not arbitrary advanced native tool/provider state.
+  No tool is executed by the local store or Web adapter.
   Item creation/list/retrieve consistently project `message.input_image.image_url`,
   `message.output_text.logprobs`, `file_search_call.results`, `web_search_call.results`,
   `web_search_call.action.sources`, `computer_call_output.output.image_url`,

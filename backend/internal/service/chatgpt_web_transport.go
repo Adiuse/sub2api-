@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
@@ -179,18 +180,17 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 }
 
 type chatGPTWebChatRequest struct {
-	Model    string `json:"model"`
-	Messages []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	} `json:"messages"`
-	Stream        bool `json:"stream"`
+	Model         string                  `json:"model"`
+	Messages      []apicompat.ChatMessage `json:"messages"`
+	Stream        bool                    `json:"stream"`
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 	Tools               []json.RawMessage `json:"tools"`
 	ToolChoice          json.RawMessage   `json:"tool_choice"`
 	Functions           []json.RawMessage `json:"functions"`
+	FunctionCall        json.RawMessage   `json:"function_call"`
+	ParallelToolCalls   *bool             `json:"parallel_tool_calls"`
 	ResponseFormat      json.RawMessage   `json:"response_format"`
 	Temperature         *float64          `json:"temperature"`
 	TopP                *float64          `json:"top_p"`
@@ -226,41 +226,34 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		writeChatGPTWebClientError(c, http.StatusBadRequest, "model and messages are required")
 		return nil, errors.New("ChatGPT Web request requires model and messages")
 	}
-	if len(request.Tools) > 0 || len(request.Functions) > 0 || !webDefaultChoice(request.ToolChoice) ||
-		!webTextFormat(request.ResponseFormat) || request.Logprobs ||
+	if request.Logprobs ||
 		(request.N != nil && *request.N != 1) ||
 		(request.Temperature != nil && *request.Temperature != 1) ||
 		(request.TopP != nil && *request.TopP != 1) ||
 		(request.PresencePenalty != nil && *request.PresencePenalty != 0) ||
-		(request.FrequencyPenalty != nil && *request.FrequencyPenalty != 0) ||
-		request.MaxTokens != nil || request.MaxCompletionTokens != nil ||
-		(len(request.Stop) > 0 && string(request.Stop) != "null") {
-		writeChatGPTWebClientError(c, http.StatusBadRequest, "ChatGPT Web transport does not support tools, JSON mode, non-default sampling controls, or output-token limits")
+		(request.FrequencyPenalty != nil && *request.FrequencyPenalty != 0) {
+		writeChatGPTWebClientError(c, http.StatusBadRequest, "ChatGPT Web transport does not support non-default sampling controls, logprobs or multiple candidates")
 		return nil, errors.New("unsupported ChatGPT Web chat-completions parameter")
 	}
 
 	ctx, release := httputil.WithRequestBodyMemoryScope(ctx)
 	defer release()
-	messages := make([]chatgptweb.Message, 0, len(request.Messages))
-	for index, message := range request.Messages {
-		role := strings.TrimSpace(message.Role)
-		switch role {
-		case "system", "developer", "user", "assistant":
-		default:
-			writeChatGPTWebClientError(c, http.StatusBadRequest, fmt.Sprintf("messages[%d].role is not supported by ChatGPT Web transport", index))
-			return nil, fmt.Errorf("unsupported ChatGPT Web message role %q", role)
-		}
-		parsed, err := parseWebMessage(ctx, role, message.Content)
-		if err != nil {
-			writeChatGPTWebClientError(c, http.StatusBadRequest, fmt.Sprintf("messages[%d].content is invalid or unsupported", index))
-			return nil, err
-		}
-		messages = append(messages, parsed)
+	messages, compatibility, err := parseWebLocalChat(ctx, body, request)
+	if err != nil {
+		writeChatGPTWebClientError(c, http.StatusBadRequest, err.Error())
+		return nil, err
 	}
-
+	if len(messages) > 1000 {
+		writeChatGPTWebClientError(c, 400, "too many Web messages")
+		return nil, errors.New("too many Web messages")
+	}
 	if err := chatgptweb.ValidateMessages(ctx, messages); err != nil {
 		writeChatGPTWebClientError(c, 400, err.Error())
 		return nil, err
+	}
+	messages = compatibility.prepare(messages)
+	if len(messages) > 1000 {
+		return nil, errors.New("too many Web messages after local compatibility instructions")
 	}
 	billingModel := resolveOpenAIForwardModel(account, request.Model, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
@@ -283,7 +276,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	c.Header("X-Sub2API-Usage-Estimated", "true")
 	var output strings.Builder
 	var firstToken *int
-	if request.Stream {
+	if request.Stream && !compatibility.active() {
 		roleSent := false
 		writeChunk := func(delta map[string]any, finishReason any, usage *OpenAIUsage) error {
 			return writeChatGPTWebSSEChunk(c, completionID, request.Model, created, delta, finishReason, request.StreamOptions.IncludeUsage, usage)
@@ -366,7 +359,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		return result, nil
 	}
 
-	err := s.streamChatGPTWebWithAuthRetry(ctx, account, upstreamModel, messages, func(event chatgptweb.Event) error {
+	err = s.streamChatGPTWebWithAuthRetry(ctx, account, upstreamModel, messages, func(event chatgptweb.Event) error {
 		if event.ConversationID != "" {
 			result.ResponseID = event.ConversationID
 		} else if event.MessageID != "" && result.ResponseID == completionID {
@@ -375,11 +368,14 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		if event.Model != "" {
 			result.UpstreamResponseModel = event.Model
 		}
-		_, _ = output.WriteString(event.Text)
 		if firstToken == nil && event.Text != "" {
 			elapsed := int(time.Since(started).Milliseconds())
 			firstToken = &elapsed
 		}
+		if compatibility.active() && len(event.Text) > webLocalMaxOutputBytes-output.Len() {
+			return errors.New("Web local output exceeded buffer limit")
+		}
+		_, _ = output.WriteString(event.Text)
 		return nil
 	})
 	result.Duration = time.Since(started)
@@ -391,13 +387,24 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 			return result, err
 		}
 		// Never silently replay a partially executed, billable generation.
-		if output.Len() > 0 {
+		if output.Len() > 0 || (compatibility.active() && firstToken != nil) {
 			return result, err
 		}
 		return nil, chatGPTWebFailoverError(ctx, err)
 	}
 	if output.Len() == 0 {
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
+	}
+	if compatibility.active() {
+		local, parseErr := compatibility.parse(upstreamModel, output.String())
+		if parseErr != nil {
+			writeWebLocalOutputError(c)
+			return result, parseErr
+		}
+		if err := writeWebLocalChat(c, request, completionID, created, result.Usage, compatibility, local); err != nil {
+			return result, err
+		}
+		return result, nil
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"id":      completionID,

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
@@ -17,9 +18,10 @@ import (
 // The adapter supports the independent Web text-output and bounded attachment
 // protocol. Reject unsupported fields rather than silently ignoring them.
 type chatGPTWebResponsesInput struct {
-	model    string
-	stream   bool
-	messages []chatgptweb.Message
+	model         string
+	stream        bool
+	messages      []chatgptweb.Message
+	compatibility *webLocalCompatibility
 }
 
 func parseChatGPTWebResponses(body []byte) (chatGPTWebResponsesInput, error) {
@@ -32,18 +34,31 @@ func parseChatGPTWebResponsesContext(ctx context.Context, body []byte) (chatGPTW
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
 		return input, errors.New("invalid Responses request")
 	}
+	var tools []apicompat.ResponsesTool
+	var outputFormat json.RawMessage
+	var parallel *bool
+	var maxTokens *int
 	for key, value := range fields {
 		switch key {
 		case "model", "input", "instructions", "stream", "store":
 		case "tools":
-			var tools []json.RawMessage
-			if json.Unmarshal(value, &tools) != nil || len(tools) != 0 {
-				return input, errors.New("ChatGPT Web does not support custom tools")
+			var declarations []json.RawMessage
+			if json.Unmarshal(value, &declarations) != nil {
+				return input, errors.New("invalid Web function definitions")
+			}
+			for _, raw := range declarations {
+				var tool struct {
+					Type string `json:"type"`
+					apicompat.ChatFunction
+				}
+				if decodeWebPart(raw, &tool) != nil || tool.Type != "function" {
+					return input, errors.New("invalid Web function declaration")
+				}
+				tools = append(tools, apicompat.ResponsesTool{Type: tool.Type, Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, Strict: tool.Strict})
 			}
 		case "tool_choice":
-			if !webDefaultChoice(value) {
-				return input, errors.New("ChatGPT Web does not support tool choice")
-			}
+			// validated by the same local compatibility adapter as Chat.
+
 		case "temperature", "top_p":
 			var n *float64
 			if json.Unmarshal(value, &n) != nil || (n != nil && *n != 1) {
@@ -54,21 +69,31 @@ func parseChatGPTWebResponsesContext(ctx context.Context, body []byte) (chatGPTW
 				var format struct {
 					Format json.RawMessage `json:"format"`
 				}
-				if decodeWebPart(value, &format) != nil || !webTextFormat(format.Format) {
-					return input, errors.New("ChatGPT Web does not support structured output")
+				if decodeWebPart(value, &format) != nil {
+					return input, errors.New("unsupported Web text format controls")
 				}
+				outputFormat = format.Format
 			}
 		case "parallel_tool_calls":
-			var flag *bool
-			if json.Unmarshal(value, &flag) != nil {
+			if json.Unmarshal(value, &parallel) != nil {
 				return input, errors.New("invalid parallel_tool_calls")
 			}
+		case "max_output_tokens":
+			if json.Unmarshal(value, &maxTokens) != nil {
+				return input, errors.New("invalid max_output_tokens")
+			}
+
 		default:
 			if string(value) != "null" {
 				return input, fmt.Errorf("ChatGPT Web Responses does not support %s", key)
 			}
 		}
 	}
+	compatibility, err := newWebLocalCompatibility(tools, fields["tool_choice"], outputFormat, parallel, maxTokens, nil, false)
+	if err != nil {
+		return input, err
+	}
+	input.compatibility = compatibility
 	if json.Unmarshal(fields["model"], &input.model) != nil || strings.TrimSpace(input.model) == "" {
 		return input, errors.New("model is required")
 	}
@@ -101,40 +126,20 @@ func parseChatGPTWebResponsesContext(ctx context.Context, body []byte) (chatGPTW
 	if json.Unmarshal(fields["input"], &items) != nil || len(items) == 0 || len(items) > 1000 {
 		return input, errors.New("input must contain messages (maximum 1000)")
 	}
-	for i, raw := range items {
-		var itemFields map[string]json.RawMessage
-		if json.Unmarshal(raw, &itemFields) != nil || itemFields == nil {
-			return input, fmt.Errorf("input[%d] is not an object", i)
+	for _, item := range items {
+		var typ struct {
+			Type string `json:"type"`
 		}
-		for key := range itemFields {
-			switch key {
-			case "type", "role", "content", "id", "status":
-			default:
-				return input, fmt.Errorf("input[%d] has unsupported field %s", i, key)
-			}
+		if json.Unmarshal(item, &typ) == nil && (typ.Type == "function_call" || typ.Type == "function_call_output") {
+			compatibility.history = true
 		}
-		var item struct {
-			Type    string          `json:"type"`
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(raw, &item) != nil {
-			return input, fmt.Errorf("input[%d] is invalid", i)
-		}
-		if item.Type != "" && item.Type != "message" {
-			return input, fmt.Errorf("input[%d] is not a supported message", i)
-		}
-		switch item.Role {
-		case "user", "assistant", "developer", "system":
-		default:
-			return input, fmt.Errorf("input[%d] has an unsupported role", i)
-		}
-		message, err := parseWebMessage(ctx, item.Role, item.Content)
-		if err != nil || (message.Content == "" && len(message.Attachments) == 0) {
-			return input, fmt.Errorf("input[%d] has invalid or unsupported content", i)
-		}
-		input.messages = append(input.messages, message)
 	}
+	messages, err := webLocalHistory(ctx, items)
+	if err != nil {
+		return input, err
+	}
+	input.messages = append(input.messages, messages...)
+
 	if err := chatgptweb.ValidateMessages(ctx, input.messages); err != nil {
 		return input, err
 	}
@@ -231,6 +236,10 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 	if clientModel == "" {
 		clientModel = input.model
 	}
+	input.messages = input.compatibility.prepare(input.messages)
+	if len(input.messages) > 1000 {
+		return nil, errors.New("too many Web messages after compatibility instructions")
+	}
 	billingModel := resolveOpenAIForwardModel(account, input.model, "")
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)
@@ -255,8 +264,11 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 			elapsed := int(time.Since(started).Milliseconds())
 			firstToken = &elapsed
 		}
+		if input.compatibility.active() && len(event.Text) > webLocalMaxOutputBytes-text.Len() {
+			return errors.New("Web local output exceeded buffer limit")
+		}
 		_, _ = text.WriteString(event.Text)
-		if input.stream {
+		if input.stream && !input.compatibility.active() {
 			if first {
 				if err := o.start(); err != nil {
 					return err
@@ -274,13 +286,24 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 			result.ClientDisconnect = true
 			return result, err
 		}
-		if text.Len() > 0 {
+		if text.Len() > 0 || (input.compatibility.active() && firstToken != nil) {
 			return result, err
 		}
 		return nil, chatGPTWebFailoverError(ctx, err)
 	}
 	if text.Len() == 0 {
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
+	}
+	if input.compatibility.active() {
+		local, parseErr := input.compatibility.parse(upstreamModel, text.String())
+		if parseErr != nil {
+			writeWebLocalOutputError(c)
+			return result, parseErr
+		}
+		if err := o.writeLocal(input.stream, local, result.Usage); err != nil {
+			return result, err
+		}
+		return result, nil
 	}
 	if input.stream {
 		if err := o.finish(text.String(), result.Usage); err != nil {
@@ -291,4 +314,73 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 		c.JSON(http.StatusOK, o.response("completed", []gin.H{o.message("completed", []gin.H{chatGPTWebResponsePart(text.String())})}, &result.Usage))
 	}
 	return result, nil
+}
+
+// Structured local Web output is buffered until its schema and tool allowlist
+// pass. Only then emit the standard Responses item/event sequence.
+func (o *chatGPTWebResponseOutput) writeLocal(stream bool, result webLocalResult, usage OpenAIUsage) error {
+	o.c.Header("X-Sub2API-Web-Compatibility", "local")
+	status := "completed"
+	if result.finish == "length" {
+		status = "incomplete"
+	}
+	items := []gin.H{}
+	if len(result.calls) > 0 {
+		for _, call := range result.calls {
+			items = append(items, gin.H{"id": "fc_" + newChatGPTWebID(), "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments, "status": "completed"})
+		}
+	} else {
+		items = append(items, o.message(status, []gin.H{chatGPTWebResponsePart(result.text)}))
+	}
+	response := o.response(status, items, &usage)
+	if status == "incomplete" {
+		response["incomplete_details"] = gin.H{"reason": "max_output_tokens"}
+	}
+	if !stream {
+		o.c.JSON(200, response)
+		return nil
+	}
+	o.c.Header("Content-Type", "text/event-stream; charset=utf-8")
+	o.c.Header("Cache-Control", "no-cache")
+	for _, typ := range []string{"response.created", "response.in_progress"} {
+		if err := o.event(typ, gin.H{"response": o.response("in_progress", []gin.H{}, nil)}); err != nil {
+			return err
+		}
+	}
+	for index, item := range items {
+		id := item["id"]
+		if len(result.calls) > 0 {
+			added := gin.H{"id": id, "type": "function_call", "call_id": item["call_id"], "name": item["name"], "arguments": "", "status": "in_progress"}
+			if err := o.event("response.output_item.added", gin.H{"output_index": index, "item": added}); err != nil {
+				return err
+			}
+			if err := o.event("response.function_call_arguments.delta", gin.H{"output_index": index, "item_id": id, "delta": item["arguments"]}); err != nil {
+				return err
+			}
+			if err := o.event("response.function_call_arguments.done", gin.H{"output_index": index, "item_id": id, "arguments": item["arguments"]}); err != nil {
+				return err
+			}
+		} else {
+			part := chatGPTWebResponsePart(result.text)
+			if err := o.event("response.output_item.added", gin.H{"output_index": index, "item": o.message("in_progress", []gin.H{})}); err != nil {
+				return err
+			}
+			if err := o.event("response.content_part.added", gin.H{"output_index": index, "item_id": id, "content_index": 0, "part": chatGPTWebResponsePart("")}); err != nil {
+				return err
+			}
+			if err := o.delta(result.text); err != nil {
+				return err
+			}
+			if err := o.event("response.output_text.done", gin.H{"item_id": id, "output_index": index, "content_index": 0, "text": result.text, "logprobs": []any{}}); err != nil {
+				return err
+			}
+			if err := o.event("response.content_part.done", gin.H{"item_id": id, "output_index": index, "content_index": 0, "part": part}); err != nil {
+				return err
+			}
+		}
+		if err := o.event("response.output_item.done", gin.H{"output_index": index, "item": item}); err != nil {
+			return err
+		}
+	}
+	return o.event("response."+status, gin.H{"response": response})
 }

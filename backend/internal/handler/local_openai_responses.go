@@ -714,6 +714,11 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 				localError(c, err)
 				return
 			}
+			added, err = h.resolveLocalItemReferences(c.Request.Context(), owner, added, rec.Items)
+			if err != nil {
+				localError(c, err)
+				return
+			}
 			all := append(append([]json.RawMessage{}, rec.Items...), added...)
 			account, advanced, err := localAdvancedHistory(all)
 			if err != nil {

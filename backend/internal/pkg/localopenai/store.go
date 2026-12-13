@@ -63,6 +63,20 @@ func (s *Store) Get(ctx context.Context, owner Owner, kind, id string) (Object, 
 	return scan(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive, owner.KeyID, owner.GroupID, kind, id))
 }
 
+// ConversationItem resolves only locally owned, live conversation snapshots.
+// It does not look up upstream IDs or cross key/group boundaries.
+func (s *Store) ConversationItem(ctx context.Context, owner Owner, id string) (json.RawMessage, error) {
+	var item json.RawMessage
+	err := s.db.QueryRowContext(ctx, `SELECT i.item FROM local_openai_objects o
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.metadata->'items')='array' THEN o.metadata->'items' ELSE '[]'::jsonb END) AS i(item)
+        WHERE o.api_key_id=$1 AND o.group_id=$2 AND o.kind='conversation'
+        AND (o.expires_at IS NULL OR o.expires_at>NOW()) AND i.item->>'id'=$3 LIMIT 1`, owner.KeyID, owner.GroupID, id).Scan(&item)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return item, err
+}
+
 // List does not load file contents into memory. A stable cursor is optional.
 func (s *Store) List(ctx context.Context, owner Owner, kind, after string, limit int) ([]json.RawMessage, error) {
 	if limit < 1 || limit > 101 {

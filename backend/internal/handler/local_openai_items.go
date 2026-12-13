@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -122,6 +123,62 @@ func localCallerItems(items []json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// Expand a reference to an owned, fully represented portable item before
+// storing/replaying it. Provider-bound items are not copied across histories
+// because their upstream state and approval/call chain are not transferable.
+func (h *LocalOpenAIHandler) resolveLocalItemReferences(ctx context.Context, owner localopenai.Owner, items []json.RawMessage, existing []json.RawMessage) ([]json.RawMessage, error) {
+	out := make([]json.RawMessage, 0, len(items))
+	seen := map[string]bool{}
+	for _, item := range existing {
+		seen[itemID(item)] = true
+	}
+	size := 0
+	refs := 0
+	for _, raw := range items {
+		var v map[string]json.RawMessage
+		if json.Unmarshal(raw, &v) != nil || v == nil {
+			return nil, localopenai.ErrInvalid
+		}
+		if string(v["type"]) == `"item_reference"` {
+			var id string
+			if len(v) != 2 || json.Unmarshal(v["id"], &id) != nil || (!strings.HasPrefix(id, "msg_local_") && !strings.HasPrefix(id, "item_local_")) || seen[id] {
+				return nil, localopenai.ErrInvalid
+			}
+			refs++
+			if refs > 20 {
+				return nil, localopenai.ErrLimit
+			}
+			snapshot, err := h.store.ConversationItem(ctx, owner, id)
+			if err != nil {
+				return nil, err
+			}
+			var record struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+			}
+			if json.Unmarshal(snapshot, &record) != nil || record.ID != id {
+				return nil, localopenai.ErrInvalid
+			}
+			switch record.Type {
+			case "message", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output":
+			default:
+				return nil, localopenai.ErrInvalid
+			}
+			if localCallerItems([]json.RawMessage{snapshot}) != nil {
+				return nil, localopenai.ErrInvalid
+			}
+			raw = snapshot
+			seen[id] = true
+		}
+		size += len(raw)
+		if size > localopenai.MaxMetadataBytes {
+			return nil, localopenai.ErrLimit
+		}
+		out = append(out, raw)
+	}
+	return out, nil
 }
 
 func localAdvancedType(raw json.RawMessage) string {

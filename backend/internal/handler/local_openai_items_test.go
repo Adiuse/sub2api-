@@ -3,7 +3,9 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
@@ -77,4 +79,31 @@ func TestLocalAdvancedConversationAccountBoundReplay(t *testing.T) {
 		_, err := prepareLocalItems([]json.RawMessage{json.RawMessage(bad)})
 		require.ErrorIs(t, err, localopenai.ErrInvalid, bad)
 	}
+}
+
+func TestLocalConversationItemReferenceOwnedSnapshot(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	h := NewLocalOpenAIHandler(localopenai.New(db))
+	owner := localopenai.Owner{KeyID: 7, GroupID: 10}
+	ref := json.RawMessage(`{"type":"item_reference","id":"msg_local_source"}`)
+	snapshot := `{"type":"message","id":"msg_local_source","role":"user","content":"original"}`
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "msg_local_source").WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(snapshot))
+	expanded, err := h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{ref}, nil)
+	require.NoError(t, err)
+	require.JSONEq(t, snapshot, string(expanded[0]))
+	stored, err := prepareLocalItems(expanded)
+	require.NoError(t, err)
+	require.NotEqual(t, "msg_local_source", itemID(stored[0]))
+	_, err = h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{ref}, expanded)
+	require.ErrorIs(t, err, localopenai.ErrInvalid)
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(8), int64(10), "msg_local_source").WillReturnRows(sqlmock.NewRows([]string{"item"}))
+	_, err = h.resolveLocalItemReferences(context.Background(), localopenai.Owner{KeyID: 8, GroupID: 10}, []json.RawMessage{ref}, nil)
+	require.ErrorIs(t, err, localopenai.ErrNotFound)
+	advanced := json.RawMessage(`{"type":"item_reference","id":"item_local_advanced"}`)
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "item_local_advanced").WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(`{"type":"mcp_call","id":"item_local_advanced","_sub2api_upstream_item_account":99}`))
+	_, err = h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{advanced}, nil)
+	require.ErrorIs(t, err, localopenai.ErrInvalid)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

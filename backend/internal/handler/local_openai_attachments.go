@@ -91,6 +91,7 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 		}
 		platform := key.Group.Platform
 		native := platform == service.PlatformAnthropic || platform == service.PlatformGemini
+		web := platform == service.PlatformOpenAI && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true")
 		eligible := native || platform == service.PlatformOpenAI
 		if !eligible && c.GetHeader(localLongContextHeader) != "" {
 			localError(c, localopenai.ErrInvalid)
@@ -229,17 +230,17 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 				} else {
 					mediaType, _, _ = strings.Cut(http.DetectContentType(o.Content), ";")
 				}
-				if native {
-					if typ == "input_image" {
-						c.Set(localNativeAttachmentPlatformKey, platform)
-					} else {
-						// Only formats covered by the local moderation extractor.
-						// PDF/other binary formats are not enabled by this path.
+				if native || web {
+					if typ != "input_image" {
+						// Match the existing inspected-text contract; do not turn
+						// arbitrary binary files into model attachments.
 						if !utf8.Valid(o.Content) || bytes.ContainsRune(o.Content, 0) {
 							localError(c, localopenai.ErrInvalid)
 							return
 						}
 						mediaType = "text/plain"
+					}
+					if native {
 						c.Set(localNativeAttachmentPlatformKey, platform)
 					}
 				}

@@ -128,3 +128,16 @@ func TestWebAttachmentRejectsUntrustedUploadDestination(t *testing.T) {
 		t.Fatal("accepted binary text")
 	}
 }
+
+func TestWebAttachmentInspectedTextMediaTypes(t *testing.T) {
+	for _, media := range []string{"text/plain", "application/json", "application/xml", "application/javascript", "application/yaml", "application/x-yaml", "application/csv", "application/ndjson", "application/x-ndjson", "application/sql"} {
+		if _, err := ParseAttachment(context.Background(), "data:"+media+";base64,aGVsbG8=", "document.txt", false); err != nil {
+			t.Errorf("%s: %v", media, err)
+		}
+	}
+	for _, media := range []string{"application/pdf", "application/octet-stream", "application/zip"} {
+		if _, err := ParseAttachment(context.Background(), "data:"+media+";base64,aGVsbG8=", "document.bin", false); err == nil {
+			t.Errorf("accepted unsupported %s", media)
+		}
+	}
+}

@@ -715,7 +715,12 @@ func (h *LocalOpenAIHandler) createConversation(c *gin.Context) {
 		localError(c, err)
 		return
 	}
-	items, err := prepareLocalItems(req.Items)
+	expanded, err := h.resolveLocalItemReferences(c.Request.Context(), owner, req.Items, nil)
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	items, err := prepareLocalItems(expanded)
 	if err != nil {
 		localError(c, err)
 		return
@@ -817,7 +822,16 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 		localError(c, err)
 		return
 	}
-	items, err := prepareLocalItems(req.Items)
+	owner, ok := localOwner(c)
+	if !ok {
+		return
+	}
+	expanded, err := h.resolveLocalItemReferences(c.Request.Context(), owner, req.Items, nil)
+	if err != nil {
+		localError(c, err)
+		return
+	}
+	items, err := prepareLocalItems(expanded)
 	if err != nil {
 		localError(c, err)
 		return
@@ -831,7 +845,7 @@ func (h *LocalOpenAIHandler) createItems(c *gin.Context) {
 			return
 		}
 	}
-	_, ok := h.mutateConversation(c, func(rec *conversationRecord) error {
+	_, ok = h.mutateConversation(c, func(rec *conversationRecord) error {
 		if len(rec.Items)+len(items) > 1000 {
 			return localopenai.ErrLimit
 		}

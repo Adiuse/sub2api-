@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -9,6 +10,8 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -55,7 +58,77 @@ func (h *OpenAIGatewayHandler) checkSecurityAudit(c *gin.Context, reqLog *zap.Lo
 	if h == nil {
 		return nil
 	}
+	if c != nil && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true") {
+		body = webFunctionModerationBody(protocol, body)
+	}
 	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http")
+}
+
+// The Web text adapter exposes client tool results as the latest user input.
+// Audit the entire trailing group of results using existing user-input policy,
+// without modifying the actual request or forwarding a Codex normalization.
+func webFunctionModerationBody(protocol string, body []byte) []byte {
+	key := "messages"
+	if protocol == service.ContentModerationProtocolOpenAIResponses {
+		key = "input"
+	} else if protocol != service.ContentModerationProtocolOpenAIChat {
+		return body
+	}
+	items := gjson.GetBytes(body, key)
+	if !items.IsArray() {
+		return body
+	}
+	list := items.Array()
+	var values []string
+	at := len(list)
+	for at > 0 {
+		item := list[at-1]
+		var value gjson.Result
+		if key == "input" {
+			if item.Get("type").String() != "function_call_output" {
+				break
+			}
+			value = item.Get("output")
+		} else {
+			role := item.Get("role").String()
+			if role != "tool" && role != "function" {
+				break
+			}
+			value = item.Get("content")
+		}
+		if value.Type == gjson.String {
+			values = append(values, value.String())
+		} else if key == "input" && value.IsArray() {
+			var parts []string
+			for _, part := range value.Array() {
+				if part.Get("type").String() != "input_text" || part.Get("text").Type != gjson.String {
+					return body
+				}
+				parts = append(parts, part.Get("text").String())
+			}
+			values = append(values, strings.Join(parts, "\n"))
+		} else {
+			break
+		}
+		at--
+	}
+	if len(values) == 0 {
+		return body
+	}
+	for i, j := 0, len(values)-1; i < j; i, j = i+1, j-1 {
+		values[i], values[j] = values[j], values[i]
+	}
+	out := make([]json.RawMessage, 0, at+1)
+	for _, item := range list[:at] {
+		out = append(out, json.RawMessage(item.Raw))
+	}
+	current, _ := json.Marshal(map[string]string{"role": "user", "content": "Client function results:\n" + strings.Join(values, "\n")})
+	out = append(out, current)
+	updated, err := sjson.SetBytes(body, key, out)
+	if err != nil {
+		return body
+	}
+	return updated
 }
 
 func (h *OpenAIGatewayHandler) checkSecurityAuditStage(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) *securityaudit.Decision {

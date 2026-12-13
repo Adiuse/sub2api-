@@ -90,8 +90,8 @@ func (a *Attachment) validate(ctx context.Context, picture bool) error {
 			a.Name = "image." + format
 		}
 	} else {
-		if !(strings.HasPrefix(a.MIMEType, "text/") || a.MIMEType == "application/json" || a.MIMEType == "application/xml") || !utf8.Valid(a.Data) || bytes.ContainsRune(a.Data, 0) {
-			return errors.New("Web file attachments require UTF-8 text, JSON or XML")
+		if !httputil.IsInlineTextMediaType(a.MIMEType) || !utf8.Valid(a.Data) || bytes.ContainsRune(a.Data, 0) {
+			return errors.New("Web file attachments require a supported UTF-8 text media type")
 		}
 		if a.Name == "" {
 			a.Name = "attachment.txt"

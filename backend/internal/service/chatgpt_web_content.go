@@ -138,10 +138,6 @@ func parseWebMessage(ctx context.Context, role string, raw json.RawMessage) (cha
 	return m, nil
 }
 
-// Only values which require no upstream behavior can be accepted as defaults.
-func webDefaultChoice(raw json.RawMessage) bool {
-	return len(raw) == 0 || string(raw) == "null" || string(raw) == `"none"` || string(raw) == `"auto"`
-}
 func webTextFormat(raw json.RawMessage) bool {
 	if len(raw) == 0 || string(raw) == "null" {
 		return true

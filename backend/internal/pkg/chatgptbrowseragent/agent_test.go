@@ -171,6 +171,7 @@ func TestOperationHeaderValidationRejectsCallerControlledHeaders(t *testing.T) {
 		{"cookie":"session=secret"},
 		{"origin":"https://evil.example"},
 		{"accept":"text/html"},
+		{"x-oai-sentinel-token":"forbidden"},
 	} {
 		request := browserRequest{OperationID:OperationModelsList, Method:http.MethodGet, Path:"/backend-api/models", Headers:headers}
 		if _, err := validateRequest(request); err == nil {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -35,7 +36,15 @@ type createBrowserAgentPairingRequest struct {
 }
 
 type confirmBrowserAgentIdentityRequest struct {
-	ChatGPTUserID string `json:"chatgpt_user_id" binding:"required"`
+	IdentityFingerprint string `json:"identity_fingerprint" binding:"required"`
+}
+
+func browserAgentAdminID(c *gin.Context) (int64, error) {
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 {
+		return 0, errors.New("authenticated administrator identity is unavailable")
+	}
+	return subject.UserID, nil
 }
 
 func (h *OpenAIGatewayHandler) browserAgentService(c *gin.Context) *service.BrowserAgentService {
@@ -71,7 +80,12 @@ func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "profile_id is required"}})
 		return
 	}
-	pairing, err := agent.CreatePairing(c.Request.Context(), accountID, request.ProfileID)
+	adminID, err := browserAgentAdminID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "unauthorized", "message": err.Error()}})
+		return
+	}
+	pairing, err := agent.CreatePairing(c.Request.Context(), accountID, request.ProfileID, adminID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "browser_agent_pairing_error", "message": err.Error()}})
 		return
@@ -94,7 +108,12 @@ func (h *OpenAIGatewayHandler) GetBrowserAgentStatus(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
 		return
 	}
-	status, err := agent.Status(c.Request.Context(), accountID)
+	adminID, err := browserAgentAdminID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "unauthorized", "message": err.Error()}})
+		return
+	}
+	status, err := agent.Status(c.Request.Context(), accountID, adminID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "browser_agent_status_error", "message": "could not read Browser Agent status"}})
 		return
@@ -118,10 +137,15 @@ func (h *OpenAIGatewayHandler) ConfirmBrowserAgentIdentity(c *gin.Context) {
 	}
 	var request confirmBrowserAgentIdentityRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "chatgpt_user_id is required"}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "identity_fingerprint is required"}})
 		return
 	}
-	if err := agent.ConfirmIdentity(c.Request.Context(), accountID, request.ChatGPTUserID); err != nil {
+	adminID, err := browserAgentAdminID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "unauthorized", "message": err.Error()}})
+		return
+	}
+	if err := agent.ConfirmIdentity(c.Request.Context(), accountID, adminID, request.IdentityFingerprint); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"type": "browser_agent_identity_confirmation_error", "message": err.Error()}})
 		return
 	}
@@ -138,7 +162,12 @@ func (h *OpenAIGatewayHandler) RevokeBrowserAgent(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
 		return
 	}
-	if err := agent.Revoke(c.Request.Context(), accountID); err != nil {
+	adminID, err := browserAgentAdminID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "unauthorized", "message": err.Error()}})
+		return
+	}
+	if err := agent.Revoke(c.Request.Context(), accountID, adminID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "browser_agent_revoke_error", "message": "could not revoke Browser Agent binding"}})
 		return
 	}

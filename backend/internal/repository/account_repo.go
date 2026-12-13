@@ -2659,10 +2659,18 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	return nil
 }
 
-// SetBrowserAgentUnavailable applies a long-lived scheduler block only when
-// the account has no other active temporary block or is already blocked by
-// this Browser Agent integration. The conditional update prevents a reconnect
-// from overwriting unrelated quota, rate-limit, or operator scheduling state.
+// browserAgentSchedulerBlockState preserves any temporary scheduler block that
+// existed before Browser Agent took ownership of the account's temporary block.
+type browserAgentSchedulerBlockState struct {
+	State          string     `json:"state,omitempty"`
+	PreviousReason string     `json:"previous_reason,omitempty"`
+	PreviousUntil  *time.Time `json:"previous_until,omitempty"`
+}
+
+// SetBrowserAgentUnavailable takes ownership of the account's temporary
+// scheduler block while retaining the previous block for restoration. The
+// update is transactional and repeated heartbeats do not overwrite the saved
+// pre-existing block.
 func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id int64, until time.Time, reason string) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.SetBrowserAgentUnavailable(ctx, id, until, reason)
@@ -2670,21 +2678,64 @@ func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id i
 	if !strings.HasPrefix(reason, "browser_agent:") {
 		return errors.New("invalid Browser Agent scheduler-block reason")
 	}
-	result, err := r.sql.ExecContext(ctx, `
+	exec := r.sql
+	var tx *sql.Tx
+	if db, ok := r.sql.(*sql.DB); ok {
+		var err error
+		tx, err = db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+		}()
+		exec = tx
+	}
+	var currentReason sql.NullString
+	var currentUntil sql.NullTime
+	err := exec.QueryRowContext(ctx, `
+		SELECT temp_unschedulable_reason, temp_unschedulable_until
+		FROM accounts
+		WHERE id=$1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, id).Scan(&currentReason, &currentUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	state := browserAgentSchedulerBlockState{State: strings.TrimPrefix(reason, "browser_agent:")}
+	if strings.HasPrefix(currentReason.String, "browser_agent:") {
+		encodedState := strings.TrimPrefix(currentReason.String, "browser_agent:")
+		if strings.HasPrefix(encodedState, "{") {
+			if err := json.Unmarshal([]byte(encodedState), &state); err != nil {
+				return fmt.Errorf("decode existing Browser Agent scheduler block: %w", err)
+			}
+		} else {
+			state.State = encodedState
+		}
+		state.State = strings.TrimPrefix(reason, "browser_agent:")
+	} else {
+		state.PreviousReason = currentReason.String
+		if currentUntil.Valid {
+			previousUntil := currentUntil.Time
+			state.PreviousUntil = &previousUntil
+		}
+	}
+	encodedState, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	storedReason := "browser_agent:" + string(encodedState)
+	result, err := exec.ExecContext(ctx, `
 		UPDATE accounts
-		SET temp_unschedulable_until = $1,
-			temp_unschedulable_reason = $2,
-			updated_at = NOW()
-		WHERE id = $3
-			AND deleted_at IS NULL
-			AND status = $4
-			AND schedulable IS TRUE
-			AND (
-				temp_unschedulable_until IS NULL
-				OR temp_unschedulable_until <= NOW()
-				OR temp_unschedulable_reason LIKE 'browser_agent:%'
-			)
-	`, until, reason, id, service.StatusActive)
+		SET temp_unschedulable_until=$1, temp_unschedulable_reason=$2, updated_at=NOW()
+		WHERE id=$3 AND deleted_at IS NULL
+	`, until, storedReason, id)
 	if err != nil {
 		return err
 	}
@@ -2694,6 +2745,12 @@ func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id i
 	}
 	if affected == 0 {
 		return nil
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		tx = nil
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue Browser Agent unavailable failed: account=%d err=%v", id, err)
@@ -2702,21 +2759,68 @@ func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id i
 	return nil
 }
 
-// ClearBrowserAgentUnavailable removes only the temporary block owned by
-// Browser Agent; unrelated scheduler blocks are preserved.
+// ClearBrowserAgentUnavailable restores the previous temporary scheduler block
+// if it is still active; otherwise it clears the Browser Agent-owned block.
 func (r *accountRepository) ClearBrowserAgentUnavailable(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearBrowserAgentUnavailable(ctx, id)
 	}
-	result, err := r.sql.ExecContext(ctx, `
-		UPDATE accounts
-		SET temp_unschedulable_until = NULL,
-			temp_unschedulable_reason = NULL,
-			updated_at = NOW()
-		WHERE id = $1
-			AND deleted_at IS NULL
-			AND temp_unschedulable_reason LIKE 'browser_agent:%'
-	`, id)
+	exec := r.sql
+	var tx *sql.Tx
+	if db, ok := r.sql.(*sql.DB); ok {
+		var err error
+		tx, err = db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+		}()
+		exec = tx
+	}
+	var currentReason sql.NullString
+	err := exec.QueryRowContext(ctx, `
+		SELECT temp_unschedulable_reason
+		FROM accounts
+		WHERE id=$1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, id).Scan(&currentReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(currentReason.String, "browser_agent:") {
+		return nil
+	}
+	var state browserAgentSchedulerBlockState
+	encodedState := strings.TrimPrefix(currentReason.String, "browser_agent:")
+	if strings.HasPrefix(encodedState, "{") {
+		if err := json.Unmarshal([]byte(encodedState), &state); err != nil {
+			return fmt.Errorf("decode Browser Agent scheduler block before restore: %w", err)
+		}
+	}
+	restorePrevious := state.PreviousUntil != nil && state.PreviousUntil.After(time.Now())
+	if state.PreviousUntil == nil && state.PreviousReason != "" {
+		restorePrevious = true
+	}
+	var result sql.Result
+	if restorePrevious {
+		result, err = exec.ExecContext(ctx, `
+			UPDATE accounts
+			SET temp_unschedulable_until=$1, temp_unschedulable_reason=$2, updated_at=NOW()
+			WHERE id=$3 AND deleted_at IS NULL
+		`, state.PreviousUntil, state.PreviousReason, id)
+	} else {
+		result, err = exec.ExecContext(ctx, `
+			UPDATE accounts
+			SET temp_unschedulable_until=NULL, temp_unschedulable_reason=NULL, updated_at=NOW()
+			WHERE id=$1 AND deleted_at IS NULL
+		`, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -2726,6 +2830,12 @@ func (r *accountRepository) ClearBrowserAgentUnavailable(ctx context.Context, id
 	}
 	if affected == 0 {
 		return nil
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		tx = nil
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue Browser Agent availability restored failed: account=%d err=%v", id, err)

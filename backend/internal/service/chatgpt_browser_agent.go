@@ -732,11 +732,13 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			}
 		case "identity_required":
 			session.ready.Store(false)
-			_, _ = s.db.ExecContext(ctx, `
+			if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET status=CASE WHEN identity_confirmed_at IS NULL THEN 'pending_confirmation' ELSE 'pending_identity' END,
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+				return fmt.Errorf("persist Browser Agent identity-required state: %w", err)
+			}
 			if err := s.markAccountUnavailable(ctx, accountID, "identity_revalidation_required"); err != nil {
 				return fmt.Errorf("exclude Browser Agent account pending identity revalidation: %w", err)
 			}
@@ -888,13 +890,19 @@ WHERE id=$1::uuid AND chatgpt_user_id_hash IS NULL`,
 			return err
 		}
 		session.identityID = identity.ID
-		_ = s.markAccountUnavailable(ctx, session.accountID, "browser_agent_pending_confirmation")
+		if err := s.markAccountUnavailable(ctx, session.accountID, "pending_user_confirmation"); err != nil {
+			return fmt.Errorf("exclude Browser Agent account pending user confirmation: %w", err)
+		}
 		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
 	}
 	if len(storedHash) != sha256.Size || subtle.ConstantTimeCompare(storedHash, identityHash) != 1 {
-		_, _ = s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_mismatch', updated_at=NOW() WHERE id=$1::uuid", session.agentID)
+		if _, err := s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_mismatch', updated_at=NOW() WHERE id=$1::uuid", session.agentID); err != nil {
+			return fmt.Errorf("persist Browser Agent identity mismatch: %w", err)
+		}
 		session.ready.Store(false)
-		_ = s.markAccountUnavailable(ctx, session.accountID, "browser_agent_identity_mismatch")
+		if err := s.markAccountUnavailable(ctx, session.accountID, "identity_mismatch"); err != nil {
+			return fmt.Errorf("exclude Browser Agent account after identity mismatch: %w", err)
+		}
 		return errors.New("the signed-in ChatGPT user no longer matches the account's confirmed identity")
 	}
 	session.identityID = identity.ID
@@ -908,7 +916,9 @@ WHERE id=$1::uuid AND identity_confirmed_at IS NULL`,
 		if err != nil {
 			return err
 		}
-		_ = s.markAccountUnavailable(ctx, session.accountID, "browser_agent_pending_confirmation")
+		if err := s.markAccountUnavailable(ctx, session.accountID, "pending_user_confirmation"); err != nil {
+			return fmt.Errorf("exclude Browser Agent account pending user confirmation: %w", err)
+		}
 		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
 	}
 	_, err = s.db.ExecContext(ctx, `

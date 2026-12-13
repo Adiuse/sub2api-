@@ -1,6 +1,9 @@
 package chatgptbrowseragent
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,9 +48,13 @@ func TestBrowserAgentWebSocketURL(t *testing.T) {
 func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 	profileDir := t.TempDir()
 	path := filepath.Join(profileDir, "device.json")
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil { t.Fatal(err) }
 	want := remoteCredential{
 		AgentID: "agent-1", AgentToken: "high-entropy-token",
 		ProfileID: "work_1", DeviceID: "device-1",
+		PublicKey: base64.RawURLEncoding.EncodeToString(publicKey),
+		PrivateKey: base64.RawURLEncoding.EncodeToString(privateKey),
 	}
 	if err := saveRemoteCredential(path, profileDir, want); err != nil {
 		t.Fatalf("saveRemoteCredential: %v", err)

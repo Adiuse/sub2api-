@@ -200,10 +200,14 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		return nil, fmt.Errorf("start local browser: %w", err)
 	}
 
+	deviceID, err := newOperationUUID()
+	if err != nil {
+		return nil, err
+	}
 	a := &Agent{
 		config:      config,
 		profileDir:  profileDir,
-		deviceID:    newUUID(),
+		deviceID:    deviceID,
 		profileLock: profileLock,
 		process:     command,
 		processDone: make(chan error, 1),

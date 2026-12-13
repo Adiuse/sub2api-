@@ -23,7 +23,7 @@ var (
 	errRemoteCredentialRejected = errors.New("Browser Agent device credential or pairing was rejected")
 )
 
-const maxRemoteFrameBytes = 20 << 20
+const maxRemoteFrameBytes = 24 << 20
 
 type RemoteConfig struct {
 	GatewayURL   string

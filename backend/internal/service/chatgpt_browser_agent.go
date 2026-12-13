@@ -340,18 +340,33 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	if s == nil || s.db == nil || accountID <= 0 || adminID <= 0 {
 		return errors.New("invalid Browser Agent revoke request")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	agentResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
+	if err != nil { return err }
+	pairingResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
+	if err != nil { return err }
+	agentRows, err := agentResult.RowsAffected()
+	if err != nil { return err }
+	pairingRows, err := pairingResult.RowsAffected()
+	if err != nil { return err }
+	if agentRows+pairingRows == 0 {
+		return errors.New("Browser Agent binding was not found for this administrator")
+	}
+	if err := tx.Commit(); err != nil { return err }
 	s.mu.Lock()
 	session := s.sessions[accountID]
-	delete(s.sessions, accountID)
+	if session != nil && session.adminID == adminID {
+		delete(s.sessions, accountID)
+	} else {
+		session = nil
+	}
 	s.mu.Unlock()
 	if session != nil {
 		session.close()
-	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
-		return err
 	}
 	return s.clearAccountUnavailable(ctx, accountID)
 }

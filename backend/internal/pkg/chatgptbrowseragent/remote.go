@@ -144,7 +144,7 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 func browserAgentWebSocketURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("Browser Agent gateway URL is invalid")
+		return "", errors.New("browser agent gateway URL is invalid")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	switch u.Scheme {
@@ -152,7 +152,7 @@ func browserAgentWebSocketURL(raw string) (string, error) {
 	case "http":
 		host := u.Hostname(); ip := net.ParseIP(host)
 		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
-			return "", errors.New("Browser Agent requires HTTPS/WSS except for loopback development")
+			return "", errors.New("browser agent requires HTTPS/WSS except for loopback development")
 		}
 		u.Scheme = "ws"
 	case "wss":
@@ -161,11 +161,11 @@ func browserAgentWebSocketURL(raw string) (string, error) {
 		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
 			return "", errors.New("unencrypted Browser Agent connections are permitted only on loopback")
 		}
-	default: return "", errors.New("Browser Agent gateway URL must use http(s) or ws(s)")
+	default: return "", errors.New("browser agent gateway URL must use http(s) or ws(s)")
 	}
 	for _, segment := range strings.Split(u.Path, "/") {
 		if segment == "." || segment == ".." || strings.Contains(segment, "\\") {
-			return "", errors.New("Browser Agent gateway URL contains an invalid path")
+			return "", errors.New("browser agent gateway URL contains an invalid path")
 		}
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/browser-agent/connect"
@@ -187,22 +187,22 @@ func loadRemoteCredential(path, profileDir, profile string) (remoteCredential, e
 		return remoteCredential{}, fmt.Errorf("inspect Browser Agent credential file: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-		return remoteCredential{}, errors.New("Browser Agent credential file must be a private regular file (0600)")
+		return remoteCredential{}, errors.New("browser agent credential file must be a private regular file (0600)")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil { return remoteCredential{}, err }
 	var credential remoteCredential
 	if err := json.Unmarshal(data, &credential); err != nil {
-		return remoteCredential{}, errors.New("Browser Agent credential file is invalid")
+		return remoteCredential{}, errors.New("browser agent credential file is invalid")
 	}
 	if credential.AgentID == "" || credential.AgentToken == "" || credential.ProfileID != profile ||
 		credential.DeviceID == "" || len(credential.AgentToken) > 256 {
-		return remoteCredential{}, errors.New("Browser Agent credential file does not match the selected profile")
+		return remoteCredential{}, errors.New("browser agent credential file does not match the selected profile")
 	}
 	pub, priv, err := decodeRemoteDeviceKeys(credential)
 	if err != nil { return remoteCredential{}, err }
 	if !priv.Public().(ed25519.PublicKey).Equal(pub) {
-		return remoteCredential{}, errors.New("Browser Agent device key pair is inconsistent")
+		return remoteCredential{}, errors.New("browser agent device key pair is inconsistent")
 	}
 	return credential, nil
 }
@@ -210,11 +210,11 @@ func loadRemoteCredential(path, profileDir, profile string) (remoteCredential, e
 func decodeRemoteDeviceKeys(credential remoteCredential) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	pub, err := base64.RawURLEncoding.DecodeString(credential.PublicKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return nil, nil, errors.New("Browser Agent public key in the credential file is invalid")
+		return nil, nil, errors.New("browser agent public key in the credential file is invalid")
 	}
 	priv, err := base64.RawURLEncoding.DecodeString(credential.PrivateKey)
 	if err != nil || len(priv) != ed25519.PrivateKeySize {
-		return nil, nil, errors.New("Browser Agent private key in the credential file is invalid")
+		return nil, nil, errors.New("browser agent private key in the credential file is invalid")
 	}
 	return ed25519.PublicKey(pub), ed25519.PrivateKey(priv), nil
 }
@@ -225,7 +225,7 @@ func saveRemoteCredential(path, profileDir string, credential remoteCredential) 
 	if err := os.MkdirAll(dir, 0700); err != nil { return fmt.Errorf("create Browser Agent credential directory: %w", err) }
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("Browser Agent credential directory must be a private ordinary directory")
+		return errors.New("browser agent credential directory must be a private ordinary directory")
 	}
 	if err := os.Chmod(dir, 0700); err != nil { return err }
 	payload, err := json.Marshal(credential)
@@ -376,7 +376,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		_, payload, err := conn.ReadMessage()
 		if err != nil {
 			select { case <-agent.done: return errRemoteBrowserExited; default: }
-			return fmt.Errorf("Browser Agent Gateway connection closed: %w", err)
+			return fmt.Errorf("browser agent Gateway connection closed: %w", err)
 		}
 		var frame remoteFrame
 		if err := json.Unmarshal(payload, &frame); err != nil { return errors.New("Gateway sent an invalid Browser Agent frame") }

@@ -357,64 +357,114 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 }
 
 func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) error {
-	if s == nil || s.db == nil || conn == nil {
+	if s == nil || s.db == nil || conn == nil || len(s.identityHashKey) < 32 {
 		return errors.New("Browser Agent WebSocket service is not configured")
 	}
 	conn.SetReadLimit(browserAgentMaxFrame)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	_, payload, err := conn.ReadMessage()
+	hello, err := readBrowserAgentFrame(conn)
 	if err != nil {
 		return fmt.Errorf("read Browser Agent handshake: %w", err)
 	}
-	var hello browserAgentFrame
-	if err := json.Unmarshal(payload, &hello); err != nil || hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
-		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 || strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
+	if hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
+		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 ||
+		strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
 		return errors.New("invalid Browser Agent handshake")
+	}
+	publicKey, err := base64.RawURLEncoding.DecodeString(hello.PublicKey)
+	if err != nil || len(publicKey) != ed25519.PublicKeySize {
+		return errors.New("Browser Agent did not provide a valid Ed25519 device public key")
 	}
 
 	var agentID string
-	var accountID int64
-	var profileID, expectedUserID string
+	var accountID, adminID int64
+	var profileID string
 	var rawToken string
-	if strings.TrimSpace(hello.PairingCode) != "" {
-		hash := sha256.Sum256([]byte(hello.PairingCode))
+	var expectedIdentityHash []byte
+	isPairing := strings.TrimSpace(hello.PairingCode) != ""
+	if isPairing {
+		pairingHash := sha256.Sum256([]byte(hello.PairingCode))
+		var storedHash []byte
+		var expiresAt time.Time
+		var failedAttempts int
+		err = s.db.QueryRowContext(ctx, `
+SELECT account_id, profile_id, created_by_admin_id, pairing_code_hash, failed_attempts, expires_at
+FROM chatgpt_browser_agent_pairings WHERE pairing_code_hash=$1`, pairingHash[:]).Scan(
+			&accountID, &profileID, &adminID, &storedHash, &failedAttempts, &expiresAt,
+		)
+		if err != nil || time.Now().After(expiresAt) || failedAttempts >= 5 ||
+			profileID != hello.ProfileID || subtle.ConstantTimeCompare(storedHash, pairingHash[:]) != 1 {
+			return errors.New("Browser Agent pairing code is invalid, expired or locked")
+		}
+		agentID, err = browserAgentRandomUUID()
+		if err != nil {
+			return err
+		}
+		nonce, nonceErr := browserAgentRandomToken(32)
+		if nonceErr != nil {
+			return nonceErr
+		}
+		challengeTimestamp := time.Now().Unix()
+		if err := writeBrowserAgentFrame(conn, browserAgentFrame{
+			Type: "pair_challenge", AgentID: agentID, AccountID: accountID,
+			ProfileID: profileID, Nonce: nonce, Timestamp: challengeTimestamp,
+			ExpiresAt: time.Now().Add(60 * time.Second).Unix(),
+		}); err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		proof, proofErr := readBrowserAgentFrame(conn)
+		if proofErr != nil || proof.Type != "pair_proof" || proof.AgentID != agentID ||
+			proof.Nonce != nonce || !verifyBrowserAgentProof(ed25519.PublicKey(publicKey), agentID, accountID, profileID, nonce, proof.Timestamp, proof.Signature) {
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agent_pairings
+SET failed_attempts=failed_attempts+1
+WHERE pairing_code_hash=$1 AND failed_attempts<5`, pairingHash[:])
+			_, _ = s.db.ExecContext(ctx, `
+DELETE FROM chatgpt_browser_agent_pairings
+WHERE pairing_code_hash=$1 AND failed_attempts>=5`, pairingHash[:])
+			return errors.New("Browser Agent pairing proof was invalid or expired")
+		}
+		if delta := time.Now().Unix() - proof.Timestamp; delta < -60 || delta > 60 {
+			_, _ = s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agent_pairings SET failed_attempts=failed_attempts+1 WHERE pairing_code_hash=$1 AND failed_attempts<5", pairingHash[:])
+			return errors.New("Browser Agent pairing proof timestamp is outside the allowed window")
+		}
+		rawToken, err = browserAgentRandomToken(32)
+		if err != nil {
+			return err
+		}
+		tokenHash := sha256.Sum256([]byte(rawToken))
 		tx, txErr := s.db.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
-		var storedHash []byte
-		var storedExpiry time.Time
-		if txErr = tx.QueryRowContext(ctx, `
-SELECT account_id, profile_id, pairing_code_hash, expires_at
+		var lockedOwner int64
+		var lockedProfile string
+		var lockedHash []byte
+		var lockedExpiry time.Time
+		var lockedAttempts int
+		txErr = tx.QueryRowContext(ctx, `
+SELECT created_by_admin_id, profile_id, pairing_code_hash, expires_at, failed_attempts
 FROM chatgpt_browser_agent_pairings
-WHERE pairing_code_hash=$1
-FOR UPDATE`, hash[:]).Scan(&accountID, &profileID, &storedHash, &storedExpiry); txErr != nil {
+WHERE account_id=$1 FOR UPDATE`, accountID).Scan(
+			&lockedOwner, &lockedProfile, &lockedHash, &lockedExpiry, &lockedAttempts,
+		)
+		if txErr != nil || lockedOwner != adminID || lockedProfile != profileID ||
+			time.Now().After(lockedExpiry) || lockedAttempts >= 5 ||
+			subtle.ConstantTimeCompare(lockedHash, pairingHash[:]) != 1 {
 			_ = tx.Rollback()
-			return errors.New("Browser Agent pairing code is invalid or expired")
+			return errors.New("Browser Agent pairing code was consumed, expired or superseded")
 		}
-		if profileID != hello.ProfileID || time.Now().After(storedExpiry) || subtle.ConstantTimeCompare(storedHash, hash[:]) != 1 {
-			_ = tx.Rollback()
-			return errors.New("Browser Agent pairing code is invalid, expired or bound to a different profile")
-		}
-		rawToken, err = browserAgentRandomToken(32)
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		agentID, err = browserAgentRandomUUID()
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		tokenHash := sha256.Sum256([]byte(rawToken))
 		if _, txErr = tx.ExecContext(ctx, `
 INSERT INTO chatgpt_browser_agents
-(id, account_id, profile_id, device_id, device_token_hash, status, created_at, updated_at)
-VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, accountID, profileID, hello.DeviceID, tokenHash[:]); txErr != nil {
+(id, account_id, profile_id, device_id, device_public_key, device_token_hash, created_by_admin_id, status, created_at, updated_at)
+VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'pending_identity', NOW(), NOW())`,
+			agentID, accountID, profileID, hello.DeviceID, publicKey, tokenHash[:], adminID,
+		); txErr != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("persist Browser Agent pairing: %w", txErr)
 		}
-		result, txErr := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, hash[:])
+		result, txErr := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, pairingHash[:])
 		if txErr != nil {
 			_ = tx.Rollback()
 			return txErr
@@ -430,25 +480,57 @@ VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, a
 		_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
 	} else {
 		agentID = strings.TrimSpace(hello.AgentID)
-		rawToken = strings.TrimSpace(hello.AgentToken)
+		rawToken := strings.TrimSpace(hello.AgentToken)
 		if agentID == "" || rawToken == "" || len(rawToken) > 256 {
 			return errors.New("Browser Agent reconnect requires its stored device credential")
 		}
-		var tokenHash []byte
-		var registeredDeviceID string
+		var storedTokenHash, storedPublicKey []byte
 		err = s.db.QueryRowContext(ctx, `
-SELECT account_id, profile_id, device_id, device_token_hash, COALESCE(chatgpt_user_id, '')
-FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profileID, &registeredDeviceID, &tokenHash, &expectedUserID)
+SELECT account_id, profile_id, device_id, device_token_hash, device_public_key,
+       created_by_admin_id, COALESCE(chatgpt_user_id_hash, ''::bytea)
+FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(
+			&accountID, &profileID, new(string), &storedTokenHash, &storedPublicKey,
+			&adminID, &expectedIdentityHash,
+		)
 		if err != nil {
 			return errors.New("Browser Agent device credential is not registered")
 		}
-		actualHash := sha256.Sum256([]byte(rawToken))
-		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID || subtle.ConstantTimeCompare(tokenHash, actualHash[:]) != 1 {
-			return errors.New("Browser Agent device credential is invalid")
+		// Read device_id separately so that it is compared without accepting a
+		// caller-controlled profile/device substitution.
+		var registeredDeviceID string
+		err = s.db.QueryRowContext(ctx, "SELECT device_id FROM chatgpt_browser_agents WHERE id=$1::uuid", agentID).Scan(&registeredDeviceID)
+		actualTokenHash := sha256.Sum256([]byte(rawToken))
+		if err != nil || profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||
+			subtle.ConstantTimeCompare(storedTokenHash, actualTokenHash[:]) != 1 ||
+			subtle.ConstantTimeCompare(storedPublicKey, publicKey) != 1 {
+			return errors.New("Browser Agent device credential or public key is invalid")
+		}
+		nonce, nonceErr := browserAgentRandomToken(32)
+		if nonceErr != nil {
+			return nonceErr
+		}
+		challengeTimestamp := time.Now().Unix()
+		if err := writeBrowserAgentFrame(conn, browserAgentFrame{
+			Type: "agent_challenge", AgentID: agentID, AccountID: accountID,
+			ProfileID: profileID, Nonce: nonce, Timestamp: challengeTimestamp,
+			ExpiresAt: time.Now().Add(60 * time.Second).Unix(),
+		}); err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		proof, proofErr := readBrowserAgentFrame(conn)
+		if proofErr != nil || proof.Type != "agent_proof" || proof.AgentID != agentID ||
+			proof.Nonce != nonce || !verifyBrowserAgentProof(ed25519.PublicKey(storedPublicKey), agentID, accountID, profileID, nonce, proof.Timestamp, proof.Signature) {
+			return errors.New("Browser Agent reconnect proof was invalid or expired")
+		}
+		if delta := time.Now().Unix() - proof.Timestamp; delta < -60 || delta > 60 {
+			return errors.New("Browser Agent reconnect proof timestamp is outside the allowed window")
 		}
 	}
+
 	session := &browserAgentSession{
 		conn: conn, accountID: accountID, agentID: agentID, profileID: profileID,
+		adminID: adminID, publicKey: append(ed25519.PublicKey(nil), publicKey...),
 		pending: make(map[string]chan browserAgentFrame), closed: make(chan struct{}),
 	}
 	session.lastBeat.Store(time.Now().UnixNano())
@@ -460,14 +542,16 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profi
 		old.close()
 	}
 	frameType := "welcome"
-	if rawToken != "" && strings.TrimSpace(hello.PairingCode) != "" {
+	if isPairing {
 		frameType = "paired"
 	}
 	if err := session.write(browserAgentFrame{
 		Type: frameType, AgentID: agentID, AccountID: accountID, ProfileID: profileID,
-		AgentToken: func() string { if frameType == "paired" { return rawToken }; return "" }(),
-		ExpectedUserID: expectedUserID,
+		AgentToken: func() string { if isPairing { return rawToken }; return "" }(),
 	}); err != nil {
+		return err
+	}
+	if err := s.issueIdentityChallenge(session); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
@@ -493,6 +577,7 @@ UPDATE chatgpt_browser_agents
 SET status=CASE WHEN status='active' THEN 'offline' ELSE status END,
     lease_expires_at=NOW(), updated_at=NOW()
 WHERE id=$1::uuid`, agentID)
+			_ = s.markAccountUnavailable(context.Background(), accountID, "browser_agent_offline")
 		}
 	}()
 
@@ -523,7 +608,7 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			if frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
 				return errors.New("Browser Agent sent an invalid identity projection")
 			}
-			if err := s.acceptIdentity(ctx, session, *frame.Identity); err != nil {
+			if err := s.acceptIdentity(ctx, session, frame); err != nil {
 				_ = session.write(browserAgentFrame{Type: "error", Error: err.Error()})
 				return err
 			}
@@ -533,6 +618,12 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 UPDATE chatgpt_browser_agents
 SET status='pending_identity',
     last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
+			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
+		case "identity_unavailable":
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents SET status='pending_identity', last_seen_at=NOW(),
+    lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 			_ = s.markAccountUnavailable(ctx, accountID, "browser_agent_pending_identity")
 		case "ready":
@@ -559,37 +650,56 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds()))
 	}
 }
 
-func (s *BrowserAgentService) markAccountUnavailable(ctx context.Context, accountID int64, reason string) error {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
-		return nil
+func readBrowserAgentFrame(conn *websocket.Conn) (browserAgentFrame, error) {
+	var frame browserAgentFrame
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		return frame, err
 	}
-	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil {
-		return err
+	if err := json.Unmarshal(payload, &frame); err != nil {
+		return frame, errors.New("Browser Agent sent an invalid JSON frame")
 	}
-	if account.TempUnschedulableReason != "" && !strings.HasPrefix(account.TempUnschedulableReason, "browser_agent_") {
-		return nil
-	}
-	ttl := 5 * time.Minute
-	if reason != "browser_agent_pairing" {
-		ttl = 24 * time.Hour
-	}
-	return s.accountRepo.SetTempUnschedulable(ctx, accountID, time.Now().Add(ttl), reason)
+	return frame, nil
 }
 
-func (s *BrowserAgentService) clearAccountUnavailable(ctx context.Context, accountID int64) error {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
-		return nil
+func browserAgentProofMessage(agentID string, accountID int64, profileID, nonce string, timestamp int64) []byte {
+	return []byte(strings.Join([]string{
+		"sub2api-browser-agent-proof-v1", agentID, strconv.FormatInt(accountID, 10),
+		profileID, nonce, strconv.FormatInt(timestamp, 10),
+	}, "\n"))
+}
+
+func browserAgentIdentityMessage(agentID string, accountID int64, profileID, nonce string, timestamp int64, identity browserAgentIdentity) []byte {
+	encode := func(value string) string { return base64.RawURLEncoding.EncodeToString([]byte(value)) }
+	return []byte(strings.Join([]string{
+		"sub2api-browser-agent-identity-v1", agentID, strconv.FormatInt(accountID, 10),
+		profileID, nonce, strconv.FormatInt(timestamp, 10),
+		encode(identity.ID), encode(identity.Email), encode(identity.Name),
+	}, "\n"))
+}
+
+func verifyBrowserAgentProof(publicKey ed25519.PublicKey, agentID string, accountID int64, profileID, nonce string, timestamp int64, encodedSignature string) bool {
+	signature, err := base64.RawURLEncoding.DecodeString(encodedSignature)
+	if err != nil || len(signature) != ed25519.SignatureSize || len(publicKey) != ed25519.PublicKeySize {
+		return false
 	}
-	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil {
+	return ed25519.Verify(publicKey, browserAgentProofMessage(agentID, accountID, profileID, nonce, timestamp), signature)
+}
+
+func (s *BrowserAgentService) issueIdentityChallenge(session *browserAgentSession) error {
+	nonce, err := browserAgentRandomToken(32)
+	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(account.TempUnschedulableReason, "browser_agent_") {
-		return nil
-	}
-	return s.accountRepo.ClearTempUnschedulable(ctx, accountID)
+	session.identityNonce = nonce
+	session.identityNonceExpiry = time.Now().Add(2 * time.Minute)
+	return session.write(browserAgentFrame{
+		Type: "identity_challenge", AgentID: session.agentID, AccountID: session.accountID,
+		ProfileID: session.profileID, Nonce: nonce, Timestamp: time.Now().Unix(),
+		ExpiresAt: session.identityNonceExpiry.Unix(),
+	})
 }
+
 
 func validBrowserAgentIdentity(identity browserAgentIdentity) bool {
 	return strings.TrimSpace(identity.ID) != "" && len(identity.ID) <= 256 &&

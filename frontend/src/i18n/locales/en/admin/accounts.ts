@@ -48,7 +48,7 @@ export default {
         createPairing: 'Create pairing code',
         pairingCode: 'One-time pairing code',
         expires: 'Expires at {time}',
-        commandHint: 'Run this command on the device where the browser profile should run:',
+        commandHint: 'Run this command in an interactive terminal on the device where the browser profile should run. The Agent will prompt for the pairing code without displaying your keystrokes:',
         copyCommand: 'Copy command',
         copyFailed: 'Could not copy the command. Select and copy it manually.',
         oneTimeWarning: 'This code is shown only once and expires in five minutes. Do not share it.',

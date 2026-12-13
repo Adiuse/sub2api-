@@ -48,7 +48,7 @@ export default {
         createPairing: '生成配对码',
         pairingCode: '一次性配对码',
         expires: '过期时间：{time}',
-        commandHint: '请在需要运行浏览器个人资料的设备上执行以下命令：',
+        commandHint: '请在运行浏览器个人资料的设备上的交互式终端中执行以下命令。Agent 会隐藏输入内容并提示您输入配对码：',
         copyCommand: '复制命令',
         copyFailed: '无法复制命令，请手动选择并复制。',
         oneTimeWarning: '此配对码仅显示一次，并在五分钟后过期。请勿分享。',

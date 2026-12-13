@@ -436,7 +436,7 @@ The work is not complete until all of the following pass:
 
 1. A user can pair a local Agent with Sub2API using an expiring, single-use flow and explicit consent.
 2. The user can sign in directly at ChatGPT in a dedicated persistent local profile.
-3. The Agent can identify and verify the signed-in account using an approved, documented verification mechanism without exporting cookies or raw session credentials.
+3. The Agent must call `GET /api/auth/session` and `GET /backend-api/me` in the selected browser profile, require the same non-empty stable user ID from both responses, and send only a nonce-bound, Agent-signed sanitized identity assertion; no cookie or raw session credential may leave the browser page context.
 4. The visible login window can be closed while the Agent's required background browser context remains alive and usable.
 5. The Gateway verifies the one-time pairing proof, Agent signature, nonce, account/profile scope, and user-confirmed identity binding; it can identify the exact Agent/profile bound to the selected account.
 6. Only the typed Contract v1 operations are routable: identity session/profile checks, model listing, and text conversation streaming. Unknown paths, methods, headers and operation IDs are rejected.

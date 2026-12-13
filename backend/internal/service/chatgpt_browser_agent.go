@@ -345,14 +345,15 @@ VALUES ($1::uuid, $2, $3, $4, $5, 'pending_identity', NOW(), NOW())`, agentID, a
 			return errors.New("Browser Agent reconnect requires its stored device credential")
 		}
 		var tokenHash []byte
+		var registeredDeviceID string
 		err = s.db.QueryRowContext(ctx, `
-SELECT account_id, profile_id, device_token_hash, COALESCE(chatgpt_user_id, '')
-FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profileID, &tokenHash, &expectedUserID)
+SELECT account_id, profile_id, device_id, device_token_hash, COALESCE(chatgpt_user_id, '')
+FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profileID, &registeredDeviceID, &tokenHash, &expectedUserID)
 		if err != nil {
 			return errors.New("Browser Agent device credential is not registered")
 		}
 		actualHash := sha256.Sum256([]byte(rawToken))
-		if profileID != hello.ProfileID || subtle.ConstantTimeCompare(tokenHash, actualHash[:]) != 1 {
+		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID || subtle.ConstantTimeCompare(tokenHash, actualHash[:]) != 1 {
 			return errors.New("Browser Agent device credential is invalid")
 		}
 	}
@@ -391,15 +392,18 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(&accountID, &profi
 	defer func() {
 		session.close()
 		s.mu.Lock()
-		if s.sessions[accountID] == session {
+		wasCurrent := s.sessions[accountID] == session
+		if wasCurrent {
 			delete(s.sessions, accountID)
 		}
 		s.mu.Unlock()
-		_, _ = s.db.ExecContext(context.Background(), `
+		if wasCurrent {
+			_, _ = s.db.ExecContext(context.Background(), `
 UPDATE chatgpt_browser_agents
 SET status=CASE WHEN status='active' THEN 'offline' ELSE status END,
     lease_expires_at=NOW(), updated_at=NOW()
 WHERE id=$1::uuid`, agentID)
+		}
 	}()
 
 	for {

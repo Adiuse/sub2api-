@@ -427,12 +427,6 @@ func (a *Agent) createPageTarget(ctx context.Context, hidden bool) (string, erro
 			return "", fmt.Errorf("install browser fetch event binding: %w", err)
 		}
 	}
-	if err := a.cdp.command(ctx, session, "Page.navigate", map[string]any{"url": chatGPTURL}, nil); err != nil {
-		return "", fmt.Errorf("navigate browser profile to ChatGPT: %w", err)
-	}
-	if err := a.waitForDocumentReady(ctx, session); err != nil {
-		return "", err
-	}
 	if hidden {
 		var window struct {
 			WindowID int `json:"windowId"`
@@ -446,6 +440,17 @@ func (a *Agent) createPageTarget(ctx context.Context, hidden bool) (string, erro
 		}, nil); err != nil {
 			return "", fmt.Errorf("minimize background browser window: %w", err)
 		}
+	}
+	if err := a.cdp.command(ctx, session, "Page.navigate", map[string]any{"url": chatGPTURL}, nil); err != nil {
+		return "", fmt.Errorf("navigate browser profile to ChatGPT: %w", err)
+	}
+	if !hidden {
+		if err := a.cdp.command(ctx, "", "Target.activateTarget", map[string]any{"targetId": target.TargetID}, nil); err != nil {
+			return "", fmt.Errorf("activate visible ChatGPT window: %w", err)
+		}
+	}
+	if err := a.waitForDocumentReady(ctx, session); err != nil {
+		return "", err
 	}
 	return session, nil
 }
@@ -483,11 +488,14 @@ func (a *Agent) waitForDocumentReady(ctx context.Context, session string) error 
 			} `json:"result"`
 		}
 		err := a.cdp.command(ctx, session, "Runtime.evaluate", map[string]any{
-			"expression": "document.readyState",
+			"expression": "location.href + '|' + document.readyState",
 			"returnByValue": true,
 		}, &result)
-		if err == nil && (result.Result.Value == "interactive" || result.Result.Value == "complete") {
-			return nil
+		if err == nil {
+			parts := strings.SplitN(result.Result.Value, "|", 2)
+			if len(parts) == 2 && parts[0] != "about:blank" && (parts[1] == "interactive" || parts[1] == "complete") {
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():

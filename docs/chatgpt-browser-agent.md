@@ -28,6 +28,10 @@ Start a dedicated Chromium profile:
 
     ./bin/chatgpt-browser-agent --browser chromium --profile personal
 
+The local supervisor accepts multiple explicitly selected profiles in a single process. A failed or stopped browser does not stop other active profiles. Local status reports process state only, never authenticated account readiness.
+
+    ./bin/chatgpt-browser-agent --browser chromium --profile personal --profile work
+
 Optional browser-context overrides:
 
     ./bin/chatgpt-browser-agent --browser chromium --profile personal --user-agent "Mozilla/5.0 ..." --locale en-US --timezone Europe/Amsterdam
@@ -81,7 +85,7 @@ This is intentionally not a headless restart: changing to headless mode after lo
 ## Current limitations
 
 - Linux only.
-- The current CLI starts one browser/profile per Agent process.
+- The CLI supervises explicitly selected isolated browser profiles in one process; live account identity verification, health-based routing and Gateway pairing are not implemented.
 - The existing Admin UI custom-protocol launcher is not yet wired to this Agent.
 - Existing TLS/uTLS fingerprint settings are not applied to Chromium. Chromium uses its own native TLS implementation. The CLI currently supports optional User-Agent, locale, and timezone overrides; broader browser fingerprint settings require a separate mapping and validation against the existing fingerprint settings UI.
 - The central Gateway cannot call Fetch yet; the authenticated Agent-to-Gateway transport is not part of this first step.

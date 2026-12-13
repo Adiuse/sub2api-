@@ -15,7 +15,11 @@ import (
 func main() {
 	var config chatgptbrowseragent.Config
 	flag.StringVar(&config.Browser, "browser", "chromium", "local browser: chrome, chromium, or edge")
-	flag.StringVar(&config.Profile, "profile", "default", "private Sub2API browser profile name")
+	var profiles []string
+	flag.Func("profile", "private local browser profile name; repeat for multiple profiles", func(value string) error {
+		profiles = append(profiles, value)
+		return nil
+	})
 	flag.StringVar(&config.ConfigRoot, "config-root", "", "absolute configuration root (defaults to the OS user config directory)")
 	flag.StringVar(&config.UserAgent, "user-agent", "", "optional browser User-Agent override")
 	flag.StringVar(&config.Locale, "locale", "", "optional browser locale override, for example en-US")
@@ -26,15 +30,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	agent, err := chatgptbrowseragent.Start(ctx, config)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "ChatGPT Browser Agent:", err)
-		os.Exit(1)
-	}
-	defer func() { _ = agent.Close() }()
-
-	fmt.Fprintf(os.Stderr, "ChatGPT Browser Agent is active for profile %q. The visible login window may be closed; the minimized background browser context remains active. Stop the agent with Ctrl+C.\n", config.Profile)
-	if err := agent.Wait(ctx); err != nil {
+	if err := chatgptbrowseragent.RunLocalProfiles(ctx, config, profiles, func(profile string, state chatgptbrowseragent.LocalProfileState) {
+		fmt.Fprintf(os.Stderr, "Local browser profile %q: %s (authentication not verified)\n", profile, state)
+	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ChatGPT Browser Agent stopped:", err)
 		os.Exit(1)
 	}

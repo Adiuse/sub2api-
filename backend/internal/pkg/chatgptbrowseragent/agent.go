@@ -116,6 +116,7 @@ type Agent struct {
 	requestSlots   chan struct{}
 	requests       map[string]*requestWaiter
 	closeOnce      sync.Once
+	closeErr       error
 }
 
 func Start(ctx context.Context, config Config) (*Agent, error) {
@@ -890,8 +891,7 @@ func (a *Agent) Wait(ctx context.Context) error {
 	}
 	select {
 	case <-ctx.Done():
-		_ = a.Close()
-		return nil
+		return a.Close()
 	case err := <-a.processDone:
 		if a.cdp != nil {
 			_ = a.cdp.Close()
@@ -908,7 +908,6 @@ func (a *Agent) Close() error {
 	if a == nil {
 		return nil
 	}
-	var closeErr error
 	a.closeOnce.Do(func() {
 		if a.cdp != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -921,12 +920,18 @@ func (a *Agent) Close() error {
 			select {
 			case <-a.done:
 			case <-time.After(3 * time.Second):
-				closeErr = errors.New("browser agent could not stop the local browser process")
+				a.closeErr = errors.New("browser agent could not stop the local browser process")
+				// Keep the exclusive lock until Chromium actually exits.
+				go func() {
+					<-a.done
+					a.releaseProfileLock()
+				}()
+				return
 			}
 		}
 		a.releaseProfileLock()
 	})
-	return closeErr
+	return a.closeErr
 }
 
 func (a *Agent) releaseProfileLock() {

@@ -144,7 +144,21 @@ func (c *cdpClient) command(ctx context.Context, sessionID, method string, param
 		message["sessionId"] = sessionID
 	}
 	c.writeMu.Lock()
-	writeErr := c.conn.WriteJSON(message)
+	writeErr := ctx.Err()
+	if writeErr == nil {
+		deadline := time.Now().Add(5 * time.Second)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		writeErr = c.conn.SetWriteDeadline(deadline)
+		if writeErr == nil {
+			writeErr = c.conn.WriteJSON(message)
+		}
+		if writeErr != nil {
+			// A timed-out WebSocket write invalidates the connection.
+			_ = c.conn.Close()
+		}
+	}
 	c.writeMu.Unlock()
 	if writeErr != nil {
 		c.mu.Lock()

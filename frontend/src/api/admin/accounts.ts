@@ -1151,6 +1151,48 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
+export interface ChatGPTBrowserAgentStatus {
+  agent_id: string
+  account_id: number
+  profile_id: string
+  status: 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
+  chatgpt_user_id?: string
+  email?: string
+  name?: string
+  last_seen_at?: string | null
+  lease_expires_at?: string | null
+  online: boolean
+}
+
+export interface ChatGPTBrowserAgentPairing {
+  pairing_code: string
+  profile_id: string
+  expires_at: string
+  one_time: boolean
+}
+
+export async function createBrowserAgentPairing(id: number, profileId: string): Promise<ChatGPTBrowserAgentPairing> {
+  const { data } = await apiClient.post<ChatGPTBrowserAgentPairing>(`/admin/accounts/${id}/browser-agent/pairing`, {
+    profile_id: profileId
+  })
+  return data
+}
+
+export async function getBrowserAgentStatus(id: number): Promise<{ connected: boolean; agent: ChatGPTBrowserAgentStatus | null }> {
+  const { data } = await apiClient.get<{ connected: boolean; agent: ChatGPTBrowserAgentStatus | null }>(
+    `/admin/accounts/${id}/browser-agent`
+  )
+  return data
+}
+
+export async function confirmBrowserAgentIdentity(id: number, chatgptUserId: string): Promise<void> {
+  await apiClient.post(`/admin/accounts/${id}/browser-agent/confirm`, { chatgpt_user_id: chatgptUserId })
+}
+
+export async function revokeBrowserAgent(id: number): Promise<void> {
+  await apiClient.delete(`/admin/accounts/${id}/browser-agent`)
+}
+
 export const accountsAPI = {
   list,
   listWithEtag,
@@ -1220,7 +1262,11 @@ export const accountsAPI = {
   updateOpenCodeGoUsageSettings,
   getOpenCodeGoUsage,
   setOpenCodeGoUsageAutoRefresh,
-  refreshOpenCodeGoUsage
+  refreshOpenCodeGoUsage,
+  createBrowserAgentPairing,
+  getBrowserAgentStatus,
+  confirmBrowserAgentIdentity,
+  revokeBrowserAgent
 }
 
 export default accountsAPI

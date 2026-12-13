@@ -20,6 +20,8 @@ import (
 
 var errRemoteBrowserExited = errors.New("local ChatGPT browser process exited")
 
+const maxRemoteFrameBytes = 20 << 20
+
 type RemoteConfig struct {
 	GatewayURL   string
 	PairingCode  string
@@ -90,7 +92,7 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			}
 			return startErr
 		}
-		credential, credentialErr := loadRemoteCredential(remote.TokenFile, agent.profileDir, config.Profile)
+		credential, credentialErr := loadRemoteCredential(remote.TokenFile, agent.profileDir, agent.config.Profile)
 		if credentialErr != nil && remote.PairingCode == "" {
 			_ = agent.Close()
 			return credentialErr
@@ -133,6 +135,10 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		}
 		if !hasCredential && remote.PairingCode != "" {
 			return fmt.Errorf("Browser Agent pairing failed before a durable device credential was issued: %w", err)
+		}
+		if credential.AgentID != "" && credential.AgentToken != "" {
+			hasCredential = true
+			remote.PairingCode = ""
 		}
 		if err == nil {
 			backoff = remote.ReconnectMin
@@ -266,7 +272,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		return fmt.Errorf("connect Browser Agent to Gateway: %w", err)
 	}
 	defer conn.Close()
-	conn.SetReadLimit(browserAgentMaxFrame)
+	conn.SetReadLimit(maxRemoteFrameBytes)
 	writeMu := &sync.Mutex{}
 	send := func(frame remoteFrame) error {
 		writeMu.Lock()
@@ -372,6 +378,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		case <-agent.done:
 			_ = conn.Close()
 		case <-sessionCtx.Done():
+			_ = conn.Close()
 		}
 		close(agentExited)
 	}()

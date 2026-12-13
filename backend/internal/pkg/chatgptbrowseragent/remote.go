@@ -361,6 +361,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	defer close(heartbeatDone)
 
 	identityDone := make(chan struct{})
+	identityRetry := make(chan struct{}, 1)
 	go func() {
 		defer close(identityDone)
 		ticker := time.NewTicker(5 * time.Second)
@@ -368,8 +369,19 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		for {
 			identity, identityErr := agent.VerifyIdentity(sessionCtx)
 			if identityErr == nil {
-				_ = send(remoteFrame{Type: "identity", Identity: &identity})
-				return
+				if send(remoteFrame{Type: "identity", Identity: &identity}) != nil {
+					return
+				}
+				// Once the identity is reported, wait for a reauthentication signal
+				// instead of polling the signed-in profile continuously.
+				select {
+				case <-sessionCtx.Done():
+					return
+				case <-agent.done:
+					return
+				case <-identityRetry:
+					continue
+				}
 			}
 			_ = send(remoteFrame{Type: "identity_required", Error: sanitizeRemoteError(identityErr.Error())})
 			select {
@@ -378,6 +390,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			case <-agent.done:
 				return
 			case <-ticker.C:
+			case <-identityRetry:
 			}
 		}
 	}()
@@ -427,6 +440,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			identity, err := agent.ConfirmIdentityBinding(sessionCtx, frame.AccountID, frame.ProfileID, frame.ExpectedUserID)
 			if err != nil {
 				_ = send(remoteFrame{Type: "identity_required", Error: sanitizeRemoteError(err.Error())})
+				select { case identityRetry <- struct{}{}: default: }
 				continue
 			}
 			if err := send(remoteFrame{Type: "ready", ExpectedUserID: identity.ID}); err != nil {
@@ -473,6 +487,11 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				result := remoteFrame{Type: "result", RequestID: request.RequestID}
 				if err != nil {
 					result.Error = sanitizeRemoteError(err.Error())
+					if errors.Is(err, ErrReauthenticationRequired) || errors.Is(err, ErrUpstreamInteractionRequired) ||
+						errors.Is(err, ErrIdentityMismatch) || errors.Is(err, ErrIdentityNotBound) {
+						_ = send(remoteFrame{Type: "identity_required", Error: result.Error})
+						select { case identityRetry <- struct{}{}: default: }
+					}
 				}
 				_ = send(result)
 			}(frame, requestCtx, requestCancel)

@@ -66,7 +66,9 @@ func (s *Store) Get(ctx context.Context, owner Owner, kind, id string) (Object, 
 // ConversationItem resolves only locally owned, live conversation snapshots.
 // It does not look up upstream IDs or cross key/group boundaries.
 func (s *Store) ConversationItem(ctx context.Context, owner Owner, id string) (json.RawMessage, error) {
-	var item json.RawMessage
+	// database/sql supports both textual and []byte JSONB driver values
+	// through a byte slice; RawMessage aliases jsontext.Value in newer Go.
+	var item []byte
 	err := s.db.QueryRowContext(ctx, `SELECT i.item FROM local_openai_objects o
         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.metadata->'items')='array' THEN o.metadata->'items' ELSE '[]'::jsonb END) AS i(item)
         WHERE o.api_key_id=$1 AND o.group_id=$2 AND o.kind='conversation'
@@ -74,7 +76,7 @@ func (s *Store) ConversationItem(ctx context.Context, owner Owner, id string) (j
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
-	return item, err
+	return json.RawMessage(item), err
 }
 
 // List does not load file contents into memory. A stable cursor is optional.

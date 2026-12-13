@@ -135,6 +135,84 @@ func NewBrowserAgentService(db *sql.DB, accountRepo browserAgentAccountRepositor
 	}
 }
 
+// ReconcileStartup marks persisted Browser Agent bindings unavailable before
+// the Gateway begins serving traffic. WSS sessions are process-local and cannot
+// survive a process restart, so an account is re-enabled only after its Agent
+// reconnects, revalidates identity and reports ready.
+func (s *BrowserAgentService) ReconcileStartup(ctx context.Context) error {
+	if s == nil || s.db == nil || s.accountRepo == nil {
+		return errors.New("Browser Agent startup reconciliation is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	collectIDs := func(query string) ([]int64, error) {
+		rows, err := s.db.QueryContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		ids := make([]int64, 0)
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return ids, nil
+	}
+
+	agentAccountIDs, err := collectIDs(`SELECT account_id FROM chatgpt_browser_agents`)
+	if err != nil {
+		return fmt.Errorf("load persisted Browser Agent bindings: %w", err)
+	}
+	for _, accountID := range agentAccountIDs {
+		if err := s.markAccountUnavailable(ctx, accountID, "gateway_startup_waiting_for_agent"); err != nil {
+			return fmt.Errorf("exclude Browser Agent account %d until reconnect: %w", accountID, err)
+		}
+	}
+
+	pendingPairingIDs, err := collectIDs(`
+SELECT account_id
+FROM chatgpt_browser_agent_pairings
+WHERE expires_at > NOW()
+  AND account_id NOT IN (SELECT account_id FROM chatgpt_browser_agents)
+`)
+	if err != nil {
+		return fmt.Errorf("load pending Browser Agent pairings: %w", err)
+	}
+	for _, accountID := range pendingPairingIDs {
+		if err := s.markAccountUnavailable(ctx, accountID, "pairing_pending"); err != nil {
+			return fmt.Errorf("exclude account %d during Browser Agent pairing: %w", accountID, err)
+		}
+	}
+
+	staleBlockIDs, err := collectIDs(`
+SELECT a.id
+FROM accounts a
+WHERE a.deleted_at IS NULL
+  AND a.temp_unschedulable_reason LIKE 'browser_agent:%'
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_browser_agents ba WHERE ba.account_id=a.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM chatgpt_browser_agent_pairings bp
+      WHERE bp.account_id=a.id AND bp.expires_at>NOW()
+  )
+`)
+	if err != nil {
+		return fmt.Errorf("load stale Browser Agent scheduler blocks: %w", err)
+	}
+	for _, accountID := range staleBlockIDs {
+		if err := s.clearAccountUnavailable(ctx, accountID); err != nil {
+			return fmt.Errorf("restore account %d after stale Browser Agent binding: %w", accountID, err)
+		}
+	}
+	return nil
+}
+
 // markAccountUnavailable keeps a paired account out of the normal Account Pool
 // until its local browser session has passed identity verification and is ready.
 // The repository implementation uses a reason-scoped update so it cannot

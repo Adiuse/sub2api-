@@ -2695,16 +2695,25 @@ func (r *accountRepository) SetBrowserAgentUnavailable(ctx context.Context, id i
 	}
 	var currentReason sql.NullString
 	var currentUntil sql.NullTime
-	err := exec.QueryRowContext(ctx, `
+	rows, err := exec.QueryContext(ctx, `
 		SELECT temp_unschedulable_reason, temp_unschedulable_until
 		FROM accounts
 		WHERE id=$1 AND deleted_at IS NULL
 		FOR UPDATE
-	`, id).Scan(&currentReason, &currentUntil)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+	`, id)
 	if err != nil {
+		return err
+	}
+	if !rows.Next() {
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		return rowsErr
+	}
+	if err := rows.Scan(&currentReason, &currentUntil); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 
@@ -2781,16 +2790,25 @@ func (r *accountRepository) ClearBrowserAgentUnavailable(ctx context.Context, id
 		exec = tx
 	}
 	var currentReason sql.NullString
-	err := exec.QueryRowContext(ctx, `
+	rows, err := exec.QueryContext(ctx, `
 		SELECT temp_unschedulable_reason
 		FROM accounts
 		WHERE id=$1 AND deleted_at IS NULL
 		FOR UPDATE
-	`, id).Scan(&currentReason)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+	`, id)
 	if err != nil {
+		return err
+	}
+	if !rows.Next() {
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		return rowsErr
+	}
+	if err := rows.Scan(&currentReason); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(currentReason.String, "browser_agent:") {

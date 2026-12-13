@@ -702,6 +702,17 @@ func fetchExpression(quotedInput string) string {
 	return `(async () => {
 const input = JSON.parse(` + quotedInput + `);
 const emit = (type, extra = {}) => globalThis.` + bindingName + `(JSON.stringify({request_id: input.request_id, type, ...extra}));
+const emitText = (text) => {
+  let chunk = "";
+  for (const character of text) {
+    if (chunk.length && chunk.length + character.length > 4096) {
+      emit("chunk", {data: chunk});
+      chunk = "";
+    }
+    chunk += character;
+  }
+  if (chunk) emit("chunk", {data: chunk});
+};
 const requests = globalThis.__sub2apiAgentRequests || (globalThis.__sub2apiAgentRequests = new Map());
 const controller = new AbortController();
 requests.set(input.request_id, controller);

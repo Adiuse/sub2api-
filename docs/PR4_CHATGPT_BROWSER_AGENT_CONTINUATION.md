@@ -7,6 +7,7 @@
 **Companion prototype branch:** `feat/pr4-chatgpt-browser-agent`  
 **Audit date:** 2026-12-13  
 **Implementation status reviewed at:** `e8fbb0bb98301b1c7d9c1b6351ca10ce2dcac8bf`  
+**Browser Agent integration implemented through:** `55615da47709a048322cf22ad20c4beb7386914b`  
 **Document status:** Continuation specification and implementation plan; not a claim that end-to-end integration is complete.
 
 ---
@@ -196,40 +197,67 @@ Status below is tied to the reviewed PR4 implementation baseline in section 2 an
 
 These are local Agent foundations only. At the status review, the Security Scan workflow for `e8fbb0bb` completed successfully and CI was in progress; this is not a claim that all tests passed. The implementation does not yet prove a successful ChatGPT login, an authenticated live request, Gateway connectivity or end-to-end Open WebUI streaming.
 
-### 6.2 Not yet implemented or not yet verified
+### 6.2 Gateway integration and current implementation status
 
-| Area | Remaining work | Status |
+The following status reflects the Browser Agent implementation added to PR4 after the original audit. “Implemented” means code and an integration path exist; it does not mean a real ChatGPT account has passed live acceptance.
+
+| Area | Current implementation | Status |
 | --- | --- | --- |
-| Agent service lifecycle | Install/manage the background device service, including restart and shutdown; local CLI supervision already exists | Incomplete |
-| Multi-profile lifecycle | Add dynamic activation, distinct settings per profile, account readiness and idle lifecycle to the existing local supervisor | Incomplete |
-| Secure pairing | One-time, expiring device pairing and explicit user consent | Not implemented |
-| Agent authentication | Device-scoped credentials, rotation, revocation and secure local storage | Not implemented |
-| Outbound connection | Authenticated WSS channel from Agent to Gateway | Not implemented |
-| Connection resilience | Heartbeat, reconnect, lease expiry, duplicate-session handling and offline state | Not implemented |
-| Request multiplexing | Correlation IDs, bounded queues, backpressure and per-request cancellation across the channel | Not implemented |
-| Account/profile binding | Persist and validate the mapping between a Sub2API account, Agent and local profile | Not implemented |
-| Account identity verification | Prove which ChatGPT account is signed into a profile before enabling it for routing | Not implemented |
-| Account Pool | Include Agent-backed accounts in selection, availability, concurrency and scheduling | Not implemented |
-| Gateway transport adapter | Route eligible requests to the Agent rather than the current Bearer-token HTTP upstream | Not implemented |
-| Models endpoint | Retrieve the signed-in profile's available Web models through the Agent and apply existing group/model policy | Not integrated |
-| Chat generation | Forward a selected account's request to the correct Agent/profile | Not integrated |
-| End-to-end SSE | Relay Agent chunks through Gateway with correct OpenAI-compatible event framing and terminal events | Not implemented |
-| Admin UI | Pair Agent, select profile, verify identity, show online/offline/expired state and safely unbind | Not implemented |
-| Existing login action | Replace or extend login-preparation-only behavior so it can start the actual Agent onboarding flow | Not integrated |
-| Browser settings UI | Connect the existing supported User-Agent, locale and timezone settings to profile management; keep Codex and server uTLS configuration separate | Not integrated |
-| Cross-platform support | Windows and macOS packaging, lifecycle and browser discovery | Not implemented; current prototype is Linux-only |
-| Exact operation registry and identity checks | Implement typed operation registry and sanitized identity projection per sections 7.5–7.7; verify endpoint contracts in live acceptance | Specification added, code not implemented |
-| Live browser acceptance | Real sign-in, model discovery and a real streamed request using an authorized test account | Not verified |
-| Operational benchmarks | Measure RAM, CPU, startup time and behavior with multiple profiles on supported hardware | Not measured |
-| Security and regression suite | Agent/Gateway threat review, integration tests, race tests, reconnect tests and regression suite | Not completed |
+| Secure pairing | Admin-issued, five-minute, single-use pairing code; only its hash is stored; failed attempts are bounded; code is consumed during the first authenticated WSS handshake | Implemented |
+| Agent authentication | Device Ed25519 key pair, nonce-bound proof-of-possession, durable device-token hash and profile-scoped local credential file with restrictive permissions | Implemented; credential rotation is not implemented |
+| Outbound connection | Agent initiates TLS-protected WSS to `/browser-agent/connect`; public plaintext WebSocket URLs are rejected | Implemented |
+| Reconnect and heartbeat | Reconnect loop with bounded backoff, WebSocket ping/pong, JSON heartbeat, 45-second server lease and offline state | Implemented in code; failure-injection tests and live verification remain |
+| Request multiplexing | Request IDs, pending-request map, bounded frame sizes, four concurrent browser operations per Agent, per-request cancellation and response streaming | Implemented in code; load/backpressure acceptance remains |
+| Typed operation registry | Fixed identity, model-list and text-conversation operation IDs; fixed method/path/header contracts; arbitrary HTTP tunneling is rejected | Implemented |
+| Account/profile binding | PostgreSQL binding records, device public key, profile ID, keyed ChatGPT identity hash and administrator-scoped confirmation | Implemented |
+| Identity verification | Same-origin `/api/auth/session` and `/backend-api/me` checks, stable-ID cross-check, signed identity assertion and explicit Admin confirmation | Implemented in code; upstream schema and real-account behavior are not live-verified |
+| Admin API and UI | Pairing creation, status, identity confirmation and revocation routes; pairing modal displays detected identity and online/offline state | Implemented |
+| Pairing-code handling | Admin command now uses `--pairing-code-prompt`; CLI reads the code without terminal echo, avoiding shell history and process-argument exposure | Implemented |
+| Account Pool / scheduler | Pairing, pending identity, identity mismatch and offline states apply a reason-scoped temporary scheduler block; readiness or revocation restores the prior temporary scheduler state | Implemented |
+| Pairing expiry | An abandoned pairing blocks scheduling only until its five-minute pairing expiry; expired/revoked bindings clear only the Browser Agent-owned block | Implemented |
+| Gateway transport adapter | Bound accounts use Browser Agent transport; unbound accounts retain the existing OAuth Bearer transport; a bound account does not silently fall back to OAuth | Implemented |
+| Web model discovery | `FetchChatGPTWebModels` dispatches `models.list` through the selected Agent and reuses the existing strict model parser | Implemented |
+| Text conversation | `streamChatGPTWebWithAuthRetry` dispatches text-only conversation requests through the Agent and reuses the existing conversation payload builder | Implemented |
+| SSE relay | Browser response chunks are relayed through WSS and parsed by the existing ChatGPT Web SSE parser before the Gateway emits its OpenAI-compatible stream | Implemented in code; real Open WebUI stream acceptance remains |
+| Error mapping | Reauthentication and interaction-required results retain typed 401/403 upstream errors; identity mismatch and unbound states remain explicit | Implemented |
+| Existing OAuth transport | Accounts without a Browser Agent binding continue using the existing OAuth/Bearer transport and refresh path | Preserved |
+| Browser profile settings UI | CLI supports User-Agent, locale and timezone overrides; per-profile configuration is not yet exposed in Admin UI | Partial |
+| Local Agent lifecycle | Linux CLI and local multi-profile supervisor exist; native service installation, upgrade and device-level management are not complete | Partial |
+| Cross-platform support | Current launcher and Agent runtime support Linux only | Not implemented for Windows/macOS |
+| Gateway horizontal scaling | WSS sessions are held in a process-local map. Shared Redis relay, node ownership and cross-replica dispatch are not implemented. | Not implemented; use one Gateway instance |
+| File uploads and multimodal | Contract v1 intentionally supports text-only conversation; upload and multimodal operations are not registered | Not implemented |
+| Live browser acceptance | Real sign-in, model discovery and streamed generation with an explicitly authorized test account | Not verified |
+| Operational benchmarks | RAM, CPU, startup time, idle cost and multi-profile throughput | Not measured |
+| Full regression and security acceptance | Race, reconnect, cancellation, failure-injection, full CI and live end-to-end coverage | In progress |
 
-### 6.3 Current PR4 behavior that must not be misreported
+### 6.3 Important remaining constraints
 
-- PR4's current ChatGPT Web service uses OAuth Bearer-token requests through the server-side HTTP upstream.
-- The integrated Browser Agent uses a local browser session and is not connected to that service.
-- The current account UI supports login preparation/profile selection; it does not yet pair an Agent or prove account connectivity.
-- The current PR4 draft documentation identifies independent Web account authorization and end-to-end acceptance as gates. This continuation plan must be reconciled with those requirements rather than silently treating them as already satisfied.
-- No live ChatGPT account, model-list or generation test is claimed as passed in this document.
+- **Single Gateway process:** the Agent WebSocket session registry is process-local. The Account Pool scheduler block is persisted and shared through the existing scheduler outbox, but a request reaching another Gateway replica cannot currently be relayed to the process holding the Agent connection. Do not deploy Browser-Agent-backed accounts behind multiple Gateway replicas until distributed dispatch or an explicitly supported routing/affinity design is implemented and tested.
+- **Live upstream contract:** `/api/auth/session`, `/backend-api/me`, `/backend-api/models` and `/backend-api/f/conversation` are ChatGPT Web internal endpoints, not stable public APIs. Their response schemas, authorization requirements and stream format must be verified with an authorized account. Any mismatch must fail closed.
+- **Text-only Contract v1:** attachments, file uploads, image input, audio, video, tool execution and other multimodal paths must not be reported as supported by the Browser Agent transport.
+- **Linux-only runtime:** browser discovery, process supervision and the current launcher have not been packaged or tested on Windows or macOS.
+- **No live success claim:** repository code, unit tests and CI do not prove that a real user can sign in, pair, discover models and complete a streamed Open WebUI conversation. That acceptance test remains mandatory before enabling the feature for production accounts.
+- **No implicit fallback:** once an account has a Browser Agent binding, offline, reauthentication and identity errors must not cause the Gateway to send that account's request through the OAuth Bearer transport or another profile.
+
+### 6.4 Scheduler ownership and restoration
+
+Browser Agent availability uses the existing account temporary-unschedulable mechanism rather than changing the account's permanent `status` or the operator-controlled `schedulable` flag.
+
+The repository stores the pre-existing temporary block (reason and expiry) inside the Browser Agent-owned reason payload. Repeated heartbeat or identity-state updates preserve that original block. When the Agent becomes ready or an administrator revokes the binding, only the Browser Agent-owned block is removed and the previous block is restored if it is still active. This prevents a reconnect from accidentally clearing an unrelated quota, rate-limit or operator scheduling block.
+
+An unconsumed pairing intent uses the five-minute pairing lifetime rather than a permanent scheduler block. Once the pairing is consumed, the account remains unavailable until identity is confirmed and the Agent reports ready. Offline or identity-mismatch state fails closed.
+
+### 6.5 Acceptance gates still required
+
+1. Run the complete CI and Security Scan workflows against the final PR head; require every required job to pass.
+2. Run the Browser Agent unit tests, service tests, repository scheduler-block tests and frontend API/component tests.
+3. On one Linux host, create a pairing from Admin UI, run the CLI, sign in directly at `chatgpt.com`, confirm the detected identity and verify that the account becomes schedulable only after the Agent reports ready.
+4. Verify `GET /v1/models` through the Browser Agent-backed account.
+5. Send a text-only streaming request through Open WebUI and verify ordered SSE events, exactly one terminal event, cancellation propagation and usage/billing accounting.
+6. Close the browser or terminate the Agent during an idle period and during an active stream; verify lease expiry, scheduler exclusion, cancellation and successful reconnect.
+7. Test a mismatched ChatGPT identity and an expired/revoked pairing; both must fail closed without OAuth fallback.
+8. Verify that a pre-existing temporary scheduler block is restored after Agent readiness/revocation.
+9. Keep the feature restricted to one Gateway process until cross-replica dispatch is implemented and tested.
 
 ## 7. Required integration design
 

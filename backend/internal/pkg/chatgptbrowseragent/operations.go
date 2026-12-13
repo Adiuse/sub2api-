@@ -17,11 +17,11 @@ import (
 type OperationID string
 
 const (
-	OperationIdentitySessionRead OperationID = "identity.session.read"
-	OperationIdentityProfileRead OperationID = "identity.profile.read"
-	OperationModelsList          OperationID = "models.list"
-	OperationConversationCreate  OperationID = "conversation.create_stream"
-	identityProfileRefreshInterval           = 5 * time.Minute
+	OperationIdentitySessionRead	OperationID = "identity.session.read"
+	OperationIdentityProfileRead	OperationID = "identity.profile.read"
+	OperationModelsList		OperationID = "models.list"
+	OperationConversationCreate	OperationID = "conversation.create_stream"
+	identityProfileRefreshInterval		= 5 * time.Minute
 )
 
 var (

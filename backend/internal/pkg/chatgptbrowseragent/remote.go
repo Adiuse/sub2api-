@@ -52,6 +52,7 @@ type remoteCredential struct {
 const BindingProtocol = 2
 
 type remoteFrame struct {
+	Settings       LaunchSettings    `json:"settings"`
 	Protocol       int               `json:"protocol,omitempty"`
 	Type           string            `json:"type"`
 	PairingCode    string            `json:"pairing_code,omitempty"`
@@ -410,7 +411,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		return conn.WriteJSON(frame)
 	}
-	hello := remoteFrame{Type: "hello", Protocol: BindingProtocol, ProfileID: agent.config.Profile, DeviceID: agent.deviceID, PublicKey: base64.RawURLEncoding.EncodeToString(pub)}
+	hello := remoteFrame{Settings: agent.config.LaunchSettings(), Type: "hello", Protocol: BindingProtocol, ProfileID: agent.config.Profile, DeviceID: agent.deviceID, PublicKey: base64.RawURLEncoding.EncodeToString(pub)}
 	if hasCredential {
 		hello.AgentID = credential.AgentID
 		hello.AgentToken = credential.AgentToken

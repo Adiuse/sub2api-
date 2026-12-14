@@ -9,7 +9,8 @@
       <p class="font-medium">{{ account.name }}</p>
       <p>{{ t('admin.accounts.chatgptBrowserAgent.intro') }}</p>
 
-      <div class="grid gap-3 sm:grid-cols-2">
+      <p>{{ t('admin.accounts.chatgptBrowserAgent.dedicated') }}</p>
+      <div v-if="!status && !pairing" class="grid gap-3 sm:grid-cols-2">
         <label class="block">
           <span class="input-label">{{ t('admin.accounts.chatgptBrowserAgent.browser') }}</span>
           <select v-model="browser" class="input" :disabled="loading || creating">
@@ -30,15 +31,20 @@
             :aria-invalid="!validProfile"
           />
         </label>
+        <label v-for="field in fields" :key="field" class="block">
+          <span class="input-label">{{ t('admin.accounts.chatgptBrowserAgent.' + field) }}</span>
+          <input v-model.trim="overrides[field]" class="input" autocomplete="off" :disabled="creating || loading"
+            :placeholder="field === 'proxy' ? 'http://host:port / socks5://host:port' : 'Native'" />
+        </label>
       </div>
-      <p v-if="!validProfile" class="text-red-600 dark:text-red-400">
-        {{ t('admin.accounts.chatgptWebLogin.invalidProfileName') }}
+      <p v-if="!status && !pairing && !validProfile" class="text-red-600 dark:text-red-400">
+        {{ t('admin.accounts.chatgptBrowserAgent.invalidSettings') }}
       </p>
 
       <div class="rounded-lg border border-gray-200 p-3 dark:border-dark-600">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-semibold">{{ t('admin.accounts.chatgptBrowserAgent.statusTitle') }}</span>
-          <button type="button" class="btn btn-secondary px-3 py-1.5" :disabled="loading" @click="refreshStatus()">
+          <button type="button" class="btn btn-secondary px-3 py-1.5" :disabled="loading || creating || revoking" @click="refreshStatus()">
             {{ loading ? t('common.loading') : t('admin.accounts.chatgptBrowserAgent.refresh') }}
           </button>
         </div>
@@ -47,6 +53,12 @@
           {{ new Date(status.state_changed_at).toLocaleString() }}
         </p>
         <template v-if="status">
+          <p>{{ t('admin.accounts.chatgptBrowserAgent.profile') }} · {{ status.profile_id }}</p>
+          <template v-if="status.settings">
+            <p>{{ status.settings.browser }}</p>
+            <p v-for="field in fields" :key="field">{{ t('admin.accounts.chatgptBrowserAgent.' + field) }} · {{ status.settings[field] || 'Native' }}</p>
+            <pre class="overflow-x-auto text-xs">{{ launchCommand(origin, status.profile_id, status.settings, false) }}</pre>
+          </template>
           <p v-if="status.email" class="mt-2">{{ t('admin.accounts.chatgptBrowserAgent.detectedEmail') }}: <strong>{{ status.email }}</strong></p>
           <p v-if="status.name" class="mt-1">{{ t('admin.accounts.chatgptBrowserAgent.detectedName') }}: <strong>{{ status.name }}</strong></p>
           <p v-if="status.identity_fingerprint" class="mt-1 break-all font-mono text-xs text-gray-500">{{ t('admin.accounts.chatgptBrowserAgent.identityFingerprint') }}: {{ status.identity_fingerprint }}</p>
@@ -77,7 +89,7 @@
       </div>
 
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-primary" :disabled="!validProfile || creating" @click="createPairing">
+        <button type="button" class="btn btn-primary" v-if="!status && !pairing" :disabled="!validProfile || creating || loading || revoking" @click="createPairing">
           {{ creating ? t('common.loading') : t('admin.accounts.chatgptBrowserAgent.createPairing') }}
         </button>
       </div>
@@ -109,6 +121,7 @@ import type { Account } from '@/types'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { useAppStore } from '@/stores/app'
 import type { ChatGPTBrowserAgentPairing, ChatGPTBrowserAgentStatus } from '@/api/admin/accounts'
+import { launchCommand, validLaunch } from './browserLaunch'
 import { readBrowserSelection } from './chatgptBrowserProfile'
 
 const props = defineProps<{ show: boolean; account: Account | null }>()
@@ -125,7 +138,13 @@ const creating = ref(false)
 const confirming = ref(false)
 const revoking = ref(false)
 const copied = ref(false)
-const validProfile = computed(() => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(profileId.value))
+const origin = window.location.origin
+const fields = ['user_agent', 'locale', 'timezone', 'proxy'] as const
+const defaults = () => ({ user_agent: '', locale: '', timezone: '', proxy: '' })
+const overrides = ref(defaults())
+const settings = computed(() => ({ browser: browser.value, ...overrides.value }))
+const validProfile = computed(() => validLaunch(profileId.value, settings.value))
+watch([browser, profileId], () => { overrides.value = defaults() }, { flush: 'sync' })
 const statusLabel = computed(() => {
   if (!status.value) return t('admin.accounts.chatgptBrowserAgent.notPaired')
   if (status.value.status === 'pairing_pending') return t('admin.accounts.chatgptBrowserAgent.pairingPending')
@@ -147,11 +166,7 @@ const statusLabel = computed(() => {
   }
   return t('admin.accounts.chatgptBrowserAgent.status.' + (labels[status.value.status] || 'offline'))
 })
-const command = computed(() => {
-  if (!pairing.value || !props.account) return ''
-  const gateway = window.location.origin
-  return `./chatgpt-browser-agent --gateway-url "${gateway}" --browser ${browser.value} --profile ${profileId.value} --pairing-code-prompt`
-})
+const command = ref('')
 
 let revision = 0
 watch(() => [props.show, props.account?.id] as const, ([visible], _, onCleanup) => {
@@ -159,6 +174,7 @@ watch(() => [props.show, props.account?.id] as const, ([visible], _, onCleanup) 
   loading.value = false
   status.value = null
   if (!visible || !props.account) return
+  overrides.value = defaults()
   const selection = readBrowserSelection()
   browser.value = selection.browser
   profileId.value = selection.profile
@@ -178,7 +194,10 @@ async function refreshStatus(silent = false) {
   loading.value = true
   try {
     const result = await adminAPI.accounts.getBrowserAgentStatus(props.account.id)
-    if (revision === current) status.value = result.agent
+    if (revision === current) {
+      status.value = result.agent
+      if (result.agent?.status !== 'pairing_pending') pairing.value = null
+    }
   } catch (error) {
     if (revision === current) {
       status.value = null
@@ -191,11 +210,17 @@ async function refreshStatus(silent = false) {
 
 async function createPairing() {
   if (!props.account || !validProfile.value) return
+  const current = ++revision
+  const snapshot = settings.value
+  const profile = profileId.value
   creating.value = true
   copied.value = false
   try {
-    pairing.value = await adminAPI.accounts.createBrowserAgentPairing(props.account.id, profileId.value)
-    status.value = null
+    const issued = await adminAPI.accounts.createBrowserAgentPairing(props.account.id, profile, snapshot)
+    if (current !== revision) return
+    command.value = launchCommand(origin, profile, snapshot, true)
+    pairing.value = issued
+    await refreshStatus()
   } catch (error) {
     appStore.showError(extractApiErrorMessage(error))
   } finally {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -38,6 +39,7 @@ var browserAgentUpgrader = websocket.Upgrader{
 
 type createBrowserAgentPairingRequest struct {
 	ProfileID string `json:"profile_id" binding:"required"`
+	Settings chatgptbrowseragent.LaunchSettings `json:"settings"`
 }
 
 type confirmBrowserAgentIdentityRequest struct {
@@ -90,7 +92,7 @@ func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "unauthorized", "message": err.Error()}})
 		return
 	}
-	pairing, err := agent.CreatePairing(c.Request.Context(), accountID, request.ProfileID, adminID)
+	pairing, err := agent.CreatePairing(c.Request.Context(), accountID, request.ProfileID, adminID, request.Settings)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "browser_agent_pairing_error", "message": err.Error()}})
 		return

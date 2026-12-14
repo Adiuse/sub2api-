@@ -25,6 +25,7 @@ describe('admin ChatGPT Browser Agent API', () => {
   })
 
   it('creates a single-use pairing for the selected local profile', async () => {
+    const settings = { browser: 'chrome' as const, locale: '', timezone: '', user_agent: '', proxy: '' }
     const pairing = {
       pairing_code: 'one-time-code',
       profile_id: 'work_1',
@@ -33,8 +34,8 @@ describe('admin ChatGPT Browser Agent API', () => {
     }
     post.mockResolvedValueOnce({ data: pairing })
 
-    await expect(createBrowserAgentPairing(42, 'work_1')).resolves.toEqual(pairing)
-    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/pairing', { profile_id: 'work_1' })
+    await expect(createBrowserAgentPairing(42, 'work_1', settings)).resolves.toEqual(pairing)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/pairing', { profile_id: 'work_1', settings })
   })
 
   it('reads the persisted Browser Agent identity and connection state', async () => {

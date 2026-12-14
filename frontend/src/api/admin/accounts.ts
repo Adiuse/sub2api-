@@ -1151,7 +1151,10 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
+type BrowserLaunch = import('@/components/admin/account/browserLaunch').LaunchSettings
+
 export interface ChatGPTBrowserAgentStatus {
+  settings?: BrowserLaunch | null
   agent_id: string
   account_id: number
   profile_id: string
@@ -1173,9 +1176,10 @@ export interface ChatGPTBrowserAgentPairing {
   one_time: boolean
 }
 
-export async function createBrowserAgentPairing(id: number, profileId: string): Promise<ChatGPTBrowserAgentPairing> {
+export async function createBrowserAgentPairing(id: number, profileId: string, settings: BrowserLaunch): Promise<ChatGPTBrowserAgentPairing> {
   const { data } = await apiClient.post<ChatGPTBrowserAgentPairing>(`/admin/accounts/${id}/browser-agent/pairing`, {
-    profile_id: profileId
+    profile_id: profileId,
+    settings
   })
   return data
 }

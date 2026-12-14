@@ -18,6 +18,12 @@ export default {
         invalidProfileName: 'Use 1–32 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.',
       },
       chatgptBrowserAgent: {
+        dedicated: 'Dedicated browser only. Pair an existing regular OpenAI OAuth account, sign in inside the Agent window and confirm the detected identity. Leave overrides blank for native defaults. Use a POSIX shell.',
+        user_agent: 'User-Agent',
+        locale: 'Locale',
+        timezone: 'IANA timezone',
+        proxy: 'Browser proxy without credentials',
+        invalidSettings: 'Check profile, User-Agent, locale, timezone and proxy endpoint.',
         title: 'ChatGPT Browser Agent',
         manage: 'Manage Browser Agent',
         intro: 'Pair a local Browser Agent with this OpenAI OAuth account. The Agent opens its own selected browser profile, uses the signed-in chatgpt.com session, and keeps session credentials on your device.',

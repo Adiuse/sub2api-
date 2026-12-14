@@ -42,6 +42,7 @@ type BrowserAgentPairing struct {
 }
 
 type BrowserAgentStatus struct {
+	Settings json.RawMessage `json:"settings,omitempty"`
 	AgentID             string     `json:"agent_id"`
 	AccountID           int64      `json:"account_id"`
 	ProfileID           string     `json:"profile_id"`
@@ -82,6 +83,7 @@ func IsBrowserAgentCredentialError(err error) bool {
 }
 
 type browserAgentFrame struct {
+	Settings chatgptbrowseragent.LaunchSettings `json:"settings"`
 	Protocol       int                   `json:"protocol,omitempty"`
 	Type           string                `json:"type"`
 	PairingCode    string                `json:"pairing_code,omitempty"`
@@ -359,7 +361,14 @@ func browserAgentIdentityFingerprint(hash []byte) string {
 	return hex.EncodeToString(hash)
 }
 
-func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64, profileID string, adminID int64) (*BrowserAgentPairing, error) {
+func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64, profileID string, adminID int64, settings chatgptbrowseragent.LaunchSettings) (*BrowserAgentPairing, error) {
+	if !settings.Valid() {
+		return nil, errors.New("invalid browser profile settings")
+	}
+	launch, err := json.Marshal(settings)
+	if err != nil {
+		return nil, err
+	}
 	if s == nil || s.db == nil || s.accountRepo == nil {
 		return nil, errors.New("browser agent service is not configured")
 	}
@@ -383,13 +392,15 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	expiresAt := time.Now().Add(browserAgentPairingTTL)
 	hash := sha256.Sum256([]byte(code))
 
-	// A new pairing is an explicit re-pair action. Persist only the code hash,
-	// invalidate the previous device credential, then close the old session.
+	// Serialize intent replacement. Existing devices require explicit revocation.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "SELECT id FROM accounts WHERE id=$1 FOR UPDATE", accountID); err != nil {
+		return nil, err
+	}
 	var existingOwner int64
 	ownerErr := tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agents WHERE account_id=$1", accountID).Scan(&existingOwner)
 	if ownerErr != nil {
@@ -400,7 +411,7 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if ownerErr == nil && existingOwner != adminID {
 		return nil, errors.New("this Browser Agent binding belongs to another administrator")
 	}
-	ownerErr = tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agent_pairings WHERE account_id=$1", accountID).Scan(&existingOwner)
+	ownerErr = tx.QueryRowContext(ctx, "SELECT created_by_admin_id FROM chatgpt_browser_agent_pairings WHERE account_id=$1 FOR UPDATE", accountID).Scan(&existingOwner)
 	if ownerErr != nil {
 		if !errors.Is(ownerErr, sql.ErrNoRows) {
 			return nil, ownerErr
@@ -409,15 +420,19 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if ownerErr == nil && existingOwner != adminID {
 		return nil, errors.New("this Browser Agent pairing belongs to another administrator")
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id = $1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
-		return nil, fmt.Errorf("invalidate previous Browser Agent binding: %w", err)
+	var bound bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)", accountID).Scan(&bound); err != nil {
+		return nil, err
+	}
+	if bound {
+		return nil, errors.New("disconnect the existing browser profile before pairing")
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id = $1 AND created_by_admin_id=$2", accountID, adminID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO chatgpt_browser_agent_pairings (account_id, profile_id, created_by_admin_id, pairing_code_hash, expires_at)
-VALUES ($1, $2, $3, $4, $5)`, accountID, profileID, adminID, hash[:], expiresAt); err != nil {
+INSERT INTO chatgpt_browser_agent_pairings (account_id, profile_id, created_by_admin_id, pairing_code_hash, expires_at, launch_settings)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb)`, accountID, profileID, adminID, hash[:], expiresAt, string(launch)); err != nil {
 		return nil, fmt.Errorf("persist Browser Agent pairing: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -471,15 +486,16 @@ func (s *BrowserAgentService) Status(ctx context.Context, accountID int64, admin
 		return nil, errors.New("invalid account or administrator ID")
 	}
 	var status BrowserAgentStatus
+	var settingsJSON string
 	var identityHash []byte
 	var lastSeen, lease sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
 SELECT id::text, account_id, profile_id, status,
        COALESCE(chatgpt_user_id_hash, ''::bytea), COALESCE(chatgpt_email, ''), COALESCE(chatgpt_name, ''),
-       last_seen_at, lease_expires_at, state_changed_at, COALESCE(blocked_reason, '')
+       last_seen_at, lease_expires_at, state_changed_at, COALESCE(blocked_reason, ''), COALESCE(launch_settings, 'null'::jsonb)::text
 FROM chatgpt_browser_agents WHERE account_id = $1 AND created_by_admin_id=$2`, accountID, adminID).Scan(
 		&status.AgentID, &status.AccountID, &status.ProfileID, &status.Status,
-		&identityHash, &status.Email, &status.Name, &lastSeen, &lease, &status.StateChangedAt, &status.BlockedReason,
+		&identityHash, &status.Email, &status.Name, &lastSeen, &lease, &status.StateChangedAt, &status.BlockedReason, &settingsJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		var profileID string
@@ -502,6 +518,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID,
 		return nil, err
 	}
 
+	status.Settings = json.RawMessage(settingsJSON)
 	if lastSeen.Valid {
 		value := lastSeen.Time
 		status.LastSeenAt = &value
@@ -618,11 +635,11 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	agentResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
+	pairingResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
 	if err != nil {
 		return err
 	}
-	pairingResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
+	agentResult, err := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1 AND created_by_admin_id=$2", accountID, adminID)
 	if err != nil {
 		return err
 	}
@@ -682,6 +699,10 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 	var profileID string
 	var rawToken string
 	var expectedIdentityHash []byte
+	launch, err := json.Marshal(hello.Settings)
+	if err != nil {
+		return err
+	}
 	isPairing := strings.TrimSpace(hello.PairingCode) != ""
 	if isPairing {
 		pairingHash := sha256.Sum256([]byte(hello.PairingCode))
@@ -757,7 +778,7 @@ WHERE pairing_code_hash=$1 AND failed_attempts>=5`, pairingHash[:])
 		txErr = tx.QueryRowContext(ctx, `
 SELECT created_by_admin_id, profile_id, pairing_code_hash, expires_at, failed_attempts
 FROM chatgpt_browser_agent_pairings
-WHERE account_id=$1 FOR UPDATE`, accountID).Scan(
+WHERE account_id=$1 AND launch_settings=$2::jsonb FOR UPDATE`, accountID, string(launch)).Scan(
 			&lockedOwner, &lockedProfile, &lockedHash, &lockedExpiry, &lockedAttempts,
 		)
 		if txErr != nil {
@@ -767,7 +788,7 @@ WHERE account_id=$1 FOR UPDATE`, accountID).Scan(
 			}
 			return fmt.Errorf("recheck Browser Agent pairing intent: %w", txErr)
 		}
-		if lockedOwner != adminID || lockedProfile != profileID ||
+		if !hello.Settings.Valid() || lockedOwner != adminID || lockedProfile != profileID ||
 			time.Now().After(lockedExpiry) || lockedAttempts >= 5 ||
 			subtle.ConstantTimeCompare(lockedHash, pairingHash[:]) != 1 {
 			_ = tx.Rollback()
@@ -775,9 +796,9 @@ WHERE account_id=$1 FOR UPDATE`, accountID).Scan(
 		}
 		if _, txErr = tx.ExecContext(ctx, `
 INSERT INTO chatgpt_browser_agents
-(id, account_id, profile_id, device_id, device_public_key, device_token_hash, created_by_admin_id, status, created_at, updated_at)
-VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'paired', NOW(), NOW())`,
-			agentID, accountID, profileID, hello.DeviceID, publicKey, tokenHash[:], adminID,
+(id, account_id, profile_id, device_id, device_public_key, device_token_hash, created_by_admin_id, status, created_at, updated_at, launch_settings)
+VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'paired', NOW(), NOW(), $8::jsonb)`,
+			agentID, accountID, profileID, hello.DeviceID, publicKey, tokenHash[:], adminID, string(launch),
 		); txErr != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("persist Browser Agent pairing: %w", txErr)
@@ -807,18 +828,22 @@ VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'paired', NOW(), NOW())`,
 		}
 		var storedTokenHash, storedPublicKey []byte
 		var registeredDeviceID string
+		var matches bool
 		err = s.db.QueryRowContext(ctx, `
 SELECT account_id, profile_id, device_id, device_token_hash, device_public_key,
-       created_by_admin_id, COALESCE(chatgpt_user_id_hash, ''::bytea)
-FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(
+       created_by_admin_id, COALESCE(chatgpt_user_id_hash, ''::bytea), COALESCE(launch_settings=$2::jsonb, false)
+FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 			&accountID, &profileID, &registeredDeviceID, &storedTokenHash, &storedPublicKey,
-			&adminID, &expectedIdentityHash,
+			&adminID, &expectedIdentityHash, &matches,
 		)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return browserAgentCredentialError("Browser Agent device credential is not registered")
 			}
 			return fmt.Errorf("look up Browser Agent device credential: %w", err)
+		}
+		if !matches {
+			return errors.New("browser launch settings mismatch")
 		}
 		actualTokenHash := sha256.Sum256([]byte(rawToken))
 		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||
@@ -1098,7 +1123,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, session.agentID).Scan(&storedHas
 		return err
 	}
 	if len(storedHash) == 0 {
-		_, err := s.db.ExecContext(ctx, `
+		result, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET identity_key_version=$6, state_changed_at=NOW(), chatgpt_user_id_hash=$2, chatgpt_email=$3, chatgpt_name=$4, status=CASE WHEN status='interaction_required' THEN status ELSE 'pending_confirmation' END,
     last_seen_at=NOW(), lease_expires_at=NOW()+($5 * INTERVAL '1 second'), updated_at=NOW()
@@ -1106,6 +1131,9 @@ WHERE id=$1::uuid AND chatgpt_user_id_hash IS NULL`,
 			session.agentID, identityHash, identity.Email, identity.Name, int(browserAgentLeaseTTL.Seconds()), s.keyVersion)
 		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.New("browser identity binding changed")
 		}
 		session.observe(identity.ID, identityHash, frame.Nonce)
 		if err := s.markAccountUnavailable(ctx, session.accountID, "pending_user_confirmation"); err != nil {

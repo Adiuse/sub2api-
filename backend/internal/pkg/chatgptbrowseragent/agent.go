@@ -61,6 +61,7 @@ type Config struct {
 	UserAgent      string
 	Locale         string
 	Timezone       string
+	Proxy          string
 	StartupTimeout time.Duration
 }
 
@@ -193,7 +194,10 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	command := exec.Command(executable, browserArgs(profileDir)...)
+	command := exec.Command(executable, launchArgs(profileDir, config)...)
+	if config.Timezone != "" {
+		command.Env = append(os.Environ(), "TZ="+config.Timezone)
+	}
 	command.Stdout = io.Discard
 	command.Stderr = io.Discard
 	if err := command.Start(); err != nil {
@@ -269,6 +273,16 @@ func normalizeConfig(config Config) (Config, error) {
 	config.ConfigRoot = strings.TrimSpace(config.ConfigRoot)
 	if config.ConfigRoot != "" && !filepath.IsAbs(config.ConfigRoot) {
 		return Config{}, errors.New("browser agent config root must be an absolute path")
+	}
+	if config.Proxy != "" {
+		u, err := url.Parse(config.Proxy)
+		if err != nil || len(config.Proxy) > 280 || !proxyPattern.MatchString(config.Proxy) {
+			return Config{}, errors.New("invalid browser proxy endpoint")
+		}
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port > 65535 {
+			return Config{}, errors.New("invalid browser proxy port")
+		}
 	}
 	config.UserAgent = strings.TrimSpace(config.UserAgent)
 	if len(config.UserAgent) > 512 || containsForbiddenControl(config.UserAgent) {
@@ -940,4 +954,38 @@ func (a *Agent) releaseProfileLock() {
 		_ = releaseProfileLock(a.profileLock)
 		a.profileLock = nil
 	})
+}
+
+// LaunchSettings contains no credentials. Compare normalized values at pairing and reconnect.
+type LaunchSettings struct {
+	Browser   string `json:"browser"`
+	UserAgent string `json:"user_agent"`
+	Locale    string `json:"locale"`
+	Timezone  string `json:"timezone"`
+	Proxy     string `json:"proxy"`
+}
+
+func (c Config) LaunchSettings() LaunchSettings {
+	return LaunchSettings{c.Browser, c.UserAgent, c.Locale, c.Timezone, c.Proxy}
+}
+
+func (s LaunchSettings) Valid() bool {
+	c, err := normalizeConfig(Config{Browser: s.Browser, UserAgent: s.UserAgent, Locale: s.Locale, Timezone: s.Timezone, Proxy: s.Proxy})
+	return err == nil && c.LaunchSettings() == s
+}
+
+var proxyPattern = regexp.MustCompile(`^(http|socks5)://[a-zA-Z0-9][a-zA-Z0-9.-]*:[1-9][0-9]{0,4}$`)
+
+func launchArgs(dir string, c Config) []string {
+	args := browserArgs(dir)
+	if c.Proxy != "" {
+		args = append([]string{"--proxy-server=" + c.Proxy}, args...)
+	}
+	if c.Locale != "" {
+		args = append([]string{"--lang=" + c.Locale}, args...)
+	}
+	if c.UserAgent != "" {
+		args = append([]string{"--user-agent=" + c.UserAgent}, args...)
+	}
+	return args
 }

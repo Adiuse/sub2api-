@@ -137,3 +137,41 @@ A 403 blocks routing. Complete the challenge in the paired profile and explicitl
 Deploy the Gateway and Agent together. The typed operation contract stays at v1. The WSS hello and proof challenge now require protocol 2. A legacy peer must be upgraded before pairing. A mismatch does not revoke a stored credential. Each bind now requires a fresh, scoped ready response within two minutes. A missing, expired, cross-profile or replayed reply fails closed. A profile exit notification is best effort. Network loss without notification is reported as an offline Agent.
 
 The [phase 1 and 2 audit](pr4-phase12-audit-fa.md) lists the evidence and remaining live checks.
+
+## Phase 3 rollout and acceptance
+
+Deploy migration 260, Gateway, panel and Agent together. Drain connections first. Check for duplicate web identities with
+`SELECT array_agg(account_id) FROM chatgpt_browser_agents WHERE chatgpt_user_id_hash IS NOT NULL GROUP BY chatgpt_user_id_hash HAVING count(*)>1;`
+Resolve duplicates with owners before migrating. The unique index intentionally fails on conflicts. Legacy bindings without launch settings require explicit Disconnect and pairing again. Old pending codes must be replaced. Do not mix builds.
+
+### A — account and profile
+
+1. Create a regular OpenAI OAuth pool entry using the existing account form, assign its OpenAI group, then open Browser Agent. OAuth is mandatory for admission. Authentication at chatgpt.com is independent. The operator must compare the displayed identity to the intended account before confirmation. Current opens a standalone local tab only and cannot activate a remote account.
+2. Select a dedicated browser and a distinct profile per account. Blank overrides inherit native defaults. Use an HTTP or SOCKS5 host and port only. Never put passwords in the panel, command, or logs. For HTTP authentication use a native prompt if supported. Authenticated SOCKS and stored proxy passwords are unsupported. Use a managed local forwarder if needed. The browser uses its native TLS stack. Server-side proxy settings and uTLS do not configure this profile or its network path. The browser proxy does not configure the Agent WSS connection.
+3. Issue a code then Disconnect before use. Verify the old code fails. Issue another, run the POSIX command, sign in inside the dedicated window and confirm. Check status becomes active only after ready. Try a second account with the same ChatGPT ID and verify no second activation. Re-login with another identity must block. Disconnect explicitly before replacing a binding.
+4. Restart using the command in the status card without the prompt. Verify settings survive and another profile is unchanged. Change one flag and verify the Gateway rejects reconnect. Settings report Agent configuration, not measured browser behavior. For each proxy type use an authorized test proxy, verify requests to chatgpt.com appear at the proxy, disable it and verify an uncached request fails. Verify another profile still works. Never capture cookies or request bodies.
+
+### B — Open WebUI
+
+Use Admin Panel → Settings → Connections → OpenAI → add/edit an OpenAI-compatible connection. Use a Gateway API key restricted to a dedicated OpenAI group containing only confirmed Agent accounts, with allowed models. Unbound accounts can otherwise take the regular OAuth route. Base URL is https://gateway.example/v1 for direct connections. Set connection headers as JSON where supported:
+`{"X-ChatGPT-Web-Models":"true","X-ChatGPT-Web-Transport":"true"}`.
+Check both catalog refresh and chat. If either misses a header, point this connection at https://web-agent.internal/v1 via a dedicated private reverse proxy. Example Nginx location inside a TLS virtual host restricted to the Open WebUI backend, with a trusted upstream CA configured:
+
+```nginx
+location /v1/ {
+    proxy_pass https://gateway.example;
+    proxy_ssl_server_name on;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    proxy_set_header Host gateway.example;
+    proxy_set_header X-ChatGPT-Web-Models true;
+    proxy_set_header X-ChatGPT-Web-Transport true;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+}
+```
+
+Source review of the OpenAI router in [0.6.18](https://github.com/open-webui/open-webui/blob/v0.6.18/backend/open_webui/routers/openai.py) and [0.6.32](https://github.com/open-webui/open-webui/blob/v0.6.32/backend/open_webui/routers/openai.py) found no generic connection headers merge there. [0.8.0](https://github.com/open-webui/open-webui/blob/v0.8.0/backend/open_webui/routers/openai.py) merges headers in get_headers_and_cookies but also uses send_get_request for catalog discovery. Prefer the dedicated proxy for these versions. No live version is certified.
+
+Use GET /v1/models and POST /v1/chat/completions with text, including SSE. POST /v1/responses uses a compatibility adapter with input validation. Limit this Agent acceptance to text. Do not assume native Responses state, attachments, hosted tools or full API parity.
+On staging set STAGING_BASE to the private proxy URL ending in /v1 and inject STAGING_KEY from a secret manager. Run `node docs/open-webui-smoke.mjs` with Node 24. Repeat in Open WebUI, check error rendering with an invalid test key, stop an active stream and verify upstream cancellation. With two approved accounts isolate each in turn and check the selected account ID and model list in Gateway telemetry. Then restore both and verify concurrent conversations stay separate. A client abort alone cannot establish upstream cancellation.

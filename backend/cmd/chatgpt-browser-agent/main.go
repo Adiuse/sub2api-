@@ -31,6 +31,7 @@ func main() {
 	flag.StringVar(&config.ConfigRoot, "config-root", "", "absolute configuration root (defaults to the OS user config directory)")
 	flag.StringVar(&config.UserAgent, "user-agent", "", "optional browser User-Agent override")
 	flag.StringVar(&config.Locale, "locale", "", "optional browser locale override, for example en-US")
+	flag.StringVar(&config.Proxy, "browser-proxy", "", "HTTP or SOCKS5 endpoint without credentials")
 	flag.StringVar(&config.Timezone, "timezone", "", "optional IANA timezone override, for example Europe/Amsterdam")
 	flag.DurationVar(&config.StartupTimeout, "startup-timeout", 25*time.Second, "maximum time to start and attach to the browser")
 	flag.Parse()

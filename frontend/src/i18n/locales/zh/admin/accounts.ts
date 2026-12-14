@@ -18,6 +18,12 @@ export default {
         invalidProfileName: '请输入 1–32 个小写英文字母、数字、下划线或连字符，并以字母或数字开头。',
       },
       chatgptBrowserAgent: {
+        dedicated: '仅限专用浏览器。请配对已有的普通 OpenAI OAuth 账户，在 Agent 窗口中登录并确认身份。留空使用原生配置。命令适用于 POSIX shell。',
+        user_agent: '用户代理',
+        locale: '区域',
+        timezone: 'IANA 时区',
+        proxy: '浏览器代理（不含凭据）',
+        invalidSettings: '请检查配置名称、用户代理、区域、时区和代理地址。',
         title: 'ChatGPT 浏览器代理',
         manage: '管理浏览器代理',
         intro: '将本地浏览器代理与此 OpenAI OAuth 账号配对。代理会启动所选的独立浏览器个人资料，使用已登录的 chatgpt.com 会话，并将会话凭据保留在您的设备上。',

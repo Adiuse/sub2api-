@@ -51,6 +51,7 @@ type remoteCredential struct {
 	Settings   LaunchSettings `json:"settings"`
 	AgentID    string         `json:"agent_id"`
 	AgentToken string         `json:"agent_token"`
+	Pending    bool           `json:"pending,omitempty"`
 	ProfileID  string         `json:"profile_id"`
 	DeviceID   string         `json:"device_id"`
 	PublicKey  string         `json:"public_key"`
@@ -58,7 +59,7 @@ type remoteCredential struct {
 }
 
 // BindingProtocol requires a scoped, single-use acknowledgement for every bind.
-const BindingProtocol = 4
+const BindingProtocol = 5
 
 type remoteFrame struct {
 	Settings       LaunchSettings    `json:"settings"`
@@ -183,7 +184,9 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		err := runRemoteSession(ctx, agent, remote, credential, hasCredential, health)
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
-			remote.PairingCode = ""
+			if !credential.Pending {
+				remote.PairingCode = ""
+			}
 		}
 		if errors.Is(err, errIdle) || errors.Is(err, errRemoteLocalCredential) {
 			return err
@@ -197,7 +200,20 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 			if !hasCredential && remote.PairingCode != "" {
 				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", classified)
 			}
-			return errors.Join(fmt.Errorf("create a new pairing in the admin panel: %w", classified), eraseRemoteCredential(remote.TokenFile, agent.profileDir, credential))
+			if credential.Pending && remote.PairingCode != "" {
+				// The receipt may have been lost before the Gateway committed.
+				// Only explicit rejection permits retrying the original intent.
+				key := remoteCredential{ProfileID: credential.ProfileID, DeviceID: credential.DeviceID,
+					PublicKey: credential.PublicKey, PrivateKey: credential.PrivateKey}
+				if err := eraseRemoteCredential(remote.TokenFile, agent.profileDir, credential); err != nil {
+					return errors.Join(classified, err)
+				}
+				*credential = key
+				hasCredential = false
+				classified = NewConnectionError(CodeRetryable, nil, 0)
+			} else {
+				return errors.Join(fmt.Errorf("create a new pairing in the admin panel: %w", classified), eraseRemoteCredential(remote.TokenFile, agent.profileDir, credential))
+			}
 		}
 		select {
 		case <-agent.done:
@@ -406,11 +422,11 @@ func saveRemoteCredential(path, profileDir string, credential remoteCredential) 
 		_ = os.Remove(temp)
 		return closeErr
 	}
-	if err := os.Rename(temp, path); err != nil {
+	if err := replaceCredentialFile(temp, path); err != nil {
 		_ = os.Remove(temp)
 		return fmt.Errorf("save Browser Agent device credential: %w", err)
 	}
-	return os.Chmod(path, 0600)
+	return nil
 }
 
 func randomHex(count int) (string, error) {
@@ -475,7 +491,16 @@ func validateRemoteWelcome(frame, challenge remoteFrame, hasCredential bool) err
 		if frame.Type != "welcome" || frame.AgentToken != "" {
 			return errRemoteProtocol
 		}
-	} else if frame.Type != "paired" || frame.AgentToken == "" || len(frame.AgentToken) > 256 {
+	} else if frame.Type != "paired" || frame.AgentToken != "" {
+		return errRemoteProtocol
+	}
+	return nil
+}
+
+func validateCredentialOffer(frame, challenge remoteFrame) error {
+	if frame.Type != "credential_offer" || frame.Protocol != BindingProtocol ||
+		!remoteFrameMatchesScope(frame, challenge) || frame.Nonce != challenge.Nonce ||
+		frame.AgentToken == "" || len(frame.AgentToken) > 256 {
 		return errRemoteProtocol
 	}
 	return nil
@@ -560,20 +585,48 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	if welcome.Type == "error" {
 		return remoteHandshakeError(welcome)
 	}
-	if err := validateRemoteWelcome(welcome, challenge, hasCredential); err != nil {
-		return err
-	}
-	if welcome.Type == "paired" {
+	if !hasCredential {
+		offer := welcome
+		if err := validateCredentialOffer(offer, challenge); err != nil {
+			return err
+		}
 		issued := remoteCredential{
 			Gateway: remote.GatewayURL, Settings: agent.config.LaunchSettings(),
-			AgentID: welcome.AgentID, AgentToken: welcome.AgentToken, ProfileID: welcome.ProfileID,
+			AgentID: offer.AgentID, AgentToken: offer.AgentToken, ProfileID: offer.ProfileID,
 			DeviceID: agent.deviceID, PublicKey: base64.RawURLEncoding.EncodeToString(pub),
-			PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
+			PrivateKey: base64.RawURLEncoding.EncodeToString(priv), Pending: true,
 		}
 		if err := saveRemoteCredential(remote.TokenFile, agent.profileDir, issued); err != nil {
 			return errors.Join(errRemoteLocalCredential, err)
 		}
 		*credential = issued
+		timestamp := time.Now().Unix()
+		receipt := ed25519.Sign(priv, remoteProofMessage(offer.AgentID, offer.AccountID, offer.ProfileID,
+			CredentialReceiptNonce(offer.Nonce, offer.AgentToken), timestamp))
+		if err := send(remoteFrame{Type: "credential_saved", Protocol: BindingProtocol,
+			AgentID: offer.AgentID, AccountID: offer.AccountID, ProfileID: offer.ProfileID,
+			Nonce: offer.Nonce, Timestamp: timestamp, Signature: base64.RawURLEncoding.EncodeToString(receipt)}); err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+		welcome, err = readRemoteFrame(conn)
+		if err != nil {
+			return fmt.Errorf("read pairing commit acknowledgement: %w", err)
+		}
+		if welcome.Type == "error" {
+			return remoteHandshakeError(welcome)
+		}
+	}
+	if err := validateRemoteWelcome(welcome, challenge, hasCredential); err != nil {
+		return err
+	}
+	if credential.Pending {
+		committed := *credential
+		committed.Pending = false
+		if err := saveRemoteCredential(remote.TokenFile, agent.profileDir, committed); err != nil {
+			return errors.Join(errRemoteLocalCredential, err)
+		}
+		*credential = committed
 	}
 	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(65 * time.Second)) }
 	if err := refreshRead(); err != nil {

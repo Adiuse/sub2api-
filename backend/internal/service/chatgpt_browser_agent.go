@@ -709,6 +709,17 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	return s.clearAccountUnavailable(ctx, accountID)
 }
 
+func validateBrowserAgentCredentialReceipt(frame browserAgentFrame, agentID string, accountID int64, profileID, nonce, token string, key ed25519.PublicKey, now time.Time) error {
+	delta := now.Unix() - frame.Timestamp
+	if frame.Type != "credential_saved" || frame.Protocol != chatgptbrowseragent.BindingProtocol ||
+		frame.AgentID != agentID || frame.AccountID != accountID || frame.ProfileID != profileID ||
+		frame.Nonce != nonce || delta < -60 || delta > 60 ||
+		!verifyBrowserAgentProof(key, agentID, accountID, profileID, chatgptbrowseragent.CredentialReceiptNonce(nonce, token), frame.Timestamp, frame.Signature) {
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+	}
+	return nil
+}
+
 func browserAgentConnectionErrorFrame(err error) browserAgentFrame {
 	classified := chatgptbrowseragent.ClassifyConnectionError(err, chatgptbrowseragent.CodeRetryable)
 	return browserAgentFrame{
@@ -835,60 +846,87 @@ WHERE pairing_code_hash=$1 AND failed_attempts>=5`, pairingHash[:])
 			return err
 		}
 		tokenHash := sha256.Sum256([]byte(rawToken))
-		tx, txErr := s.db.BeginTx(ctx, nil)
-		if txErr != nil {
-			return txErr
+		if err := writeBrowserAgentFrame(conn, browserAgentFrame{
+			Type: "credential_offer", Protocol: chatgptbrowseragent.BindingProtocol,
+			AgentID: agentID, AccountID: accountID, ProfileID: profileID,
+			Nonce: nonce, AgentToken: rawToken,
+		}); err != nil {
+			return err
 		}
-		var lockedOwner int64
-		var lockedProfile string
-		var lockedHash []byte
-		var lockedExpiry time.Time
-		var lockedAttempts int
-		txErr = tx.QueryRowContext(ctx, `
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		receipt, err := readBrowserAgentFrame(conn)
+		if err != nil {
+			return fmt.Errorf("read Browser Agent credential receipt: %w", err)
+		}
+		if err := validateBrowserAgentCredentialReceipt(receipt, agentID, accountID, profileID, nonce, rawToken, ed25519.PublicKey(publicKey), time.Now()); err != nil {
+			return err
+		}
+		if err := func() error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.ownerLost.Load() {
+				return errors.New("browser agent gateway ownership lost")
+			}
+			tx, txErr := s.db.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			var lockedOwner int64
+			var lockedProfile string
+			var lockedHash []byte
+			var lockedExpiry time.Time
+			var lockedAttempts int
+			txErr = tx.QueryRowContext(ctx, `
 SELECT created_by_admin_id, profile_id, pairing_code_hash, expires_at, failed_attempts
 FROM chatgpt_browser_agent_pairings
 WHERE account_id=$1 AND launch_settings=$2::jsonb FOR UPDATE`, accountID, string(launch)).Scan(
-			&lockedOwner, &lockedProfile, &lockedHash, &lockedExpiry, &lockedAttempts,
-		)
-		if txErr != nil {
-			_ = tx.Rollback()
-			if errors.Is(txErr, sql.ErrNoRows) {
-				return browserAgentCredentialError("Browser Agent pairing code was consumed or superseded")
+				&lockedOwner, &lockedProfile, &lockedHash, &lockedExpiry, &lockedAttempts,
+			)
+			if txErr != nil {
+				_ = tx.Rollback()
+				if errors.Is(txErr, sql.ErrNoRows) {
+					return browserAgentCredentialError("Browser Agent pairing code was consumed or superseded")
+				}
+				return fmt.Errorf("recheck Browser Agent pairing intent: %w", txErr)
 			}
-			return fmt.Errorf("recheck Browser Agent pairing intent: %w", txErr)
-		}
-		if !hello.Settings.Valid() || lockedOwner != adminID || lockedProfile != profileID ||
-			time.Now().After(lockedExpiry) || lockedAttempts >= 5 ||
-			subtle.ConstantTimeCompare(lockedHash, pairingHash[:]) != 1 {
-			_ = tx.Rollback()
-			return browserAgentCredentialError("Browser Agent pairing code was consumed, expired or superseded")
-		}
-		if _, txErr = tx.ExecContext(ctx, `
+			if !hello.Settings.Valid() || lockedOwner != adminID || lockedProfile != profileID ||
+				time.Now().After(lockedExpiry) || lockedAttempts >= 5 ||
+				subtle.ConstantTimeCompare(lockedHash, pairingHash[:]) != 1 {
+				_ = tx.Rollback()
+				return browserAgentCredentialError("Browser Agent pairing code was consumed, expired or superseded")
+			}
+			if _, txErr = tx.ExecContext(ctx, `
 INSERT INTO chatgpt_browser_agents
 (id, account_id, profile_id, device_id, device_public_key, device_token_hash, created_by_admin_id, status, created_at, updated_at, launch_settings)
 VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'paired', NOW(), NOW(), $8::jsonb)`,
-			agentID, accountID, profileID, hello.DeviceID, publicKey, tokenHash[:], adminID, string(launch),
-		); txErr != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("persist Browser Agent pairing: %w", txErr)
+				agentID, accountID, profileID, hello.DeviceID, publicKey, tokenHash[:], adminID, string(launch),
+			); txErr != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("persist Browser Agent pairing: %w", txErr)
+			}
+			result, txErr := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, pairingHash[:])
+			if txErr != nil {
+				_ = tx.Rollback()
+				return txErr
+			}
+			affected, txErr := result.RowsAffected()
+			if txErr != nil {
+				_ = tx.Rollback()
+				return txErr
+			}
+			if affected != 1 {
+				_ = tx.Rollback()
+				return browserAgentCredentialError("Browser Agent pairing code was already consumed")
+			}
+			if txErr = tx.Commit(); txErr != nil {
+				return txErr
+			}
+			return nil
+		}(); err != nil {
+			return err
 		}
-		result, txErr := tx.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND pairing_code_hash=$2", accountID, pairingHash[:])
-		if txErr != nil {
-			_ = tx.Rollback()
-			return txErr
-		}
-		affected, txErr := result.RowsAffected()
-		if txErr != nil || affected != 1 {
-			_ = tx.Rollback()
-			return browserAgentCredentialError("Browser Agent pairing code was already consumed")
-		}
-		if txErr = tx.Commit(); txErr != nil {
-			return txErr
-		}
-		// The account is already blocked by the short-lived pairing intent.
-		// Do not fail after consuming the one-time code and persisting the device
-		// token: the Agent has not received that token yet. The heartbeat and
-		// identity-confirmation paths extend the block once the session is live.
+		// The local file was acknowledged before the code was consumed.
+		// Losing the final acknowledgement is recoverable with the saved token.
 	} else {
 		agentID = strings.TrimSpace(hello.AgentID)
 		rawToken := strings.TrimSpace(hello.AgentToken)
@@ -1015,12 +1053,6 @@ WHERE id=$1::uuid`, agentID)
 	}
 	if err := session.write(browserAgentFrame{
 		Type: frameType, Protocol: chatgptbrowseragent.BindingProtocol, AgentID: agentID, AccountID: accountID, ProfileID: profileID,
-		AgentToken: func() string {
-			if isPairing {
-				return rawToken
-			}
-			return ""
-		}(),
 	}); err != nil {
 		return err
 	}

@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"testing"
 	"time"
@@ -114,5 +117,38 @@ func TestBrowserAgentStaleSessionCannotMutate(t *testing.T) {
 	svc.mu.Unlock()
 	if svc.suspendIdentity(t.Context(), current, browserAgentFrame{}) == nil {
 		t.Fatal("revoked session still accepted")
+	}
+}
+
+func TestBrowserAgentCredentialReceiptScope(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	frame := browserAgentFrame{Type: "credential_saved", Protocol: chatgptbrowseragent.BindingProtocol,
+		AgentID: "agent", AccountID: 42, ProfileID: "work", Nonce: "nonce", Timestamp: now.Unix()}
+	frame.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, browserAgentProofMessage("agent", 42, "work", chatgptbrowseragent.CredentialReceiptNonce("nonce", "token"), frame.Timestamp)))
+	if err := validateBrowserAgentCredentialReceipt(frame, "agent", 42, "work", "nonce", "token", pub, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*browserAgentFrame){
+		func(f *browserAgentFrame) { f.Type = "ready" },
+		func(f *browserAgentFrame) { f.Protocol-- },
+		func(f *browserAgentFrame) { f.AccountID++ },
+		func(f *browserAgentFrame) { f.AgentID = "other" },
+		func(f *browserAgentFrame) { f.ProfileID = "other" },
+		func(f *browserAgentFrame) { f.Nonce = "other" },
+		func(f *browserAgentFrame) { f.Signature = "" },
+	} {
+		bad := frame
+		mutate(&bad)
+		if validateBrowserAgentCredentialReceipt(bad, "agent", 42, "work", "nonce", "token", pub, now) == nil {
+			t.Fatal("invalid credential receipt accepted")
+		}
+	}
+	if validateBrowserAgentCredentialReceipt(frame, "agent", 42, "work", "nonce", "different-token", pub, now) == nil ||
+		validateBrowserAgentCredentialReceipt(frame, "agent", 42, "work", "nonce", "token", pub, now.Add(61*time.Second)) == nil {
+		t.Fatal("receipt replayed across offer or expiry")
 	}
 }

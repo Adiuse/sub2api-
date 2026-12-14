@@ -108,7 +108,18 @@ func TestWSSAllErrorStages(t *testing.T) {
 							welcome := scope
 							welcome.Type = "welcome"
 							if !paired {
-								welcome.Type, welcome.AgentToken = "paired", "issued-token"
+								offer := scope
+								offer.Type, offer.AgentToken, offer.Nonce = "credential_offer", "issued-token", "nonce"
+								if err := conn.WriteJSON(offer); err != nil {
+									t.Error(err)
+									return
+								}
+								var receipt remoteFrame
+								if err := conn.ReadJSON(&receipt); err != nil || receipt.Type != "credential_saved" {
+									t.Error("missing durable credential receipt")
+									return
+								}
+								welcome.Type = "paired"
 							}
 							if err := conn.WriteJSON(welcome); err != nil {
 								t.Error(err)
@@ -244,13 +255,22 @@ func TestRemoteProtocolValidators(t *testing.T) {
 	if err := validateRemoteChallenge(challenge, "work", "", false, now); err != nil {
 		t.Fatal(err)
 	}
-	welcome.Type, welcome.AgentToken = "paired", "issued-token"
+	offer := challenge
+	offer.Type, offer.AgentToken = "credential_offer", "issued-token"
+	if err := validateCredentialOffer(offer, challenge); err != nil {
+		t.Fatal(err)
+	}
+	offer.AgentToken = ""
+	if !errors.Is(validateCredentialOffer(offer, challenge), errRemoteProtocol) {
+		t.Fatal("empty credential offer accepted")
+	}
+	welcome.Type, welcome.AgentToken = "paired", ""
 	if err := validateRemoteWelcome(welcome, challenge, false); err != nil {
 		t.Fatal(err)
 	}
-	welcome.AgentToken = ""
+	welcome.AgentToken = "unexpected-token"
 	if !errors.Is(validateRemoteWelcome(welcome, challenge, false), errRemoteProtocol) {
-		t.Fatal("pairing without device credential accepted")
+		t.Fatal("unexpected credential in commit acknowledgement")
 	}
 }
 

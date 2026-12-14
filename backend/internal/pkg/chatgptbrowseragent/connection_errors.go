@@ -2,6 +2,8 @@ package chatgptbrowseragent
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -179,4 +181,11 @@ func classifyDialError(response *http.Response, cause error, now time.Time) *Con
 		// An intermediary can return 401/403 without verifying a device token.
 		return NewConnectionError(CodeUnknown, cause, delay)
 	}
+}
+
+// CredentialReceiptNonce binds a possession receipt to the specific offer.
+// The receipt is signed using the normal account/profile-scoped device proof.
+func CredentialReceiptNonce(nonce, token string) string {
+	digest := sha256.Sum256([]byte(token))
+	return "credential-saved:" + nonce + ":" + hex.EncodeToString(digest[:])
 }

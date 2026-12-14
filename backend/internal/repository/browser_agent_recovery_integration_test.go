@@ -171,17 +171,30 @@ func (p *browserAgentRecoveryPeer) authenticate(t *testing.T, conn *websocket.Co
 		"type": proofType, "agent_id": challenge.AgentID, "nonce": challenge.Nonce,
 		"timestamp": timestamp, "signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(message))),
 	}))
+	if pairing {
+		offer := readRecoveryFrame(t, conn, "credential_offer")
+		require.Equal(t, challenge.AgentID, offer.AgentID)
+		require.Equal(t, challenge.Nonce, offer.Nonce)
+		require.NotEmpty(t, offer.AgentToken)
+		p.agentID, p.token = offer.AgentID, offer.AgentToken
+		timestamp = time.Now().Unix()
+		receiptMessage := strings.Join([]string{
+			"sub2api-browser-agent-proof-v1", offer.AgentID, strconv.FormatInt(offer.AccountID, 10),
+			offer.ProfileID, chatgptbrowseragent.CredentialReceiptNonce(offer.Nonce, offer.AgentToken), strconv.FormatInt(timestamp, 10),
+		}, "\n")
+		require.NoError(t, conn.WriteJSON(map[string]any{
+			"type": "credential_saved", "protocol": chatgptbrowseragent.BindingProtocol,
+			"agent_id": offer.AgentID, "account_id": offer.AccountID, "profile_id": offer.ProfileID,
+			"nonce": offer.Nonce, "timestamp": timestamp,
+			"signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(receiptMessage))),
+		}))
+	}
 	welcome := readRecoveryFrame(t, conn, welcomeType)
 	require.Equal(t, chatgptbrowseragent.BindingProtocol, welcome.Protocol)
 	require.Equal(t, challenge.AgentID, welcome.AgentID)
 	require.Equal(t, p.accountID, welcome.AccountID)
 	require.Equal(t, "work", welcome.ProfileID)
-	if pairing {
-		require.NotEmpty(t, welcome.AgentToken)
-		p.agentID, p.token = welcome.AgentID, welcome.AgentToken
-	} else {
-		require.Empty(t, welcome.AgentToken)
-	}
+	require.Empty(t, welcome.AgentToken)
 }
 
 func (p *browserAgentRecoveryPeer) identity(t *testing.T, ctx context.Context, svc *service.BrowserAgentService, conn *websocket.Conn, adminID int64, initial bool) {

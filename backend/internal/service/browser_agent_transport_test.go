@@ -106,6 +106,20 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				if scenario == "already consumed" {
+					var offer browserAgentFrame
+					if err := conn.ReadJSON(&offer); err != nil || offer.Type != "credential_offer" {
+						t.Fatal("missing credential offer", err)
+					}
+					ts = time.Now().Unix()
+					sig := ed25519.Sign(key, browserAgentProofMessage(offer.AgentID, offer.AccountID, offer.ProfileID,
+						chatgptbrowseragent.CredentialReceiptNonce(offer.Nonce, offer.AgentToken), ts))
+					if err := conn.WriteJSON(browserAgentFrame{Type: "credential_saved", Protocol: chatgptbrowseragent.BindingProtocol,
+						AgentID: offer.AgentID, AccountID: offer.AccountID, ProfileID: offer.ProfileID, Nonce: offer.Nonce,
+						Timestamp: ts, Signature: base64.RawURLEncoding.EncodeToString(sig)}); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			select {
 			case result := <-results:

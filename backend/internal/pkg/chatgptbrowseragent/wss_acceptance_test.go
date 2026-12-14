@@ -1,0 +1,174 @@
+package chatgptbrowseragent
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestWSSAllErrorStages(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		want ConnectionErrorCode
+		raw  string
+	}{
+		{name: "credential", code: CodeCredentialRejected, want: CodeCredentialRejected},
+		{name: "retryable", code: CodeRetryable, want: CodeRetryable},
+		{name: "identity", code: CodeIdentityMismatch, want: CodeIdentityMismatch},
+		{name: "interaction", code: CodeInteractionRequired, want: CodeInteractionRequired},
+		{name: "protocol", code: CodeProtocolIncompatible, want: CodeProtocolIncompatible},
+		{name: "rate", code: CodeRateLimited, want: CodeRateLimited},
+		{name: "unknown", code: CodeUnknown, want: CodeUnknown},
+		{name: "missing", want: CodeUnknown},
+		{name: "future", code: "future_error", want: CodeUnknown},
+		{name: "malformed", raw: `{"type":"error","error_code":`, want: CodeUnknown},
+		{name: "duplicate", raw: `{"type":"error","error_code":"retryable","error_code":"credential_rejected"}`, want: CodeUnknown},
+		{name: "case_duplicate", raw: `{"type":"error","error_code":"retryable","ERROR_CODE":"credential_rejected"}`, want: CodeUnknown},
+	}
+	for _, paired := range []bool{false, true} {
+		for stage := 0; stage < 3; stage++ {
+			for _, tc := range cases {
+				t.Run(fmt.Sprintf("paired=%t/stage=%d/%s", paired, stage, tc.name), func(t *testing.T) {
+					pub, priv, err := ed25519.GenerateKey(rand.Reader)
+					if err != nil {
+						t.Fatal(err)
+					}
+					credential := remoteCredential{
+						ProfileID: "work", DeviceID: "fixture",
+						PublicKey:  base64.RawURLEncoding.EncodeToString(pub),
+						PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
+					}
+					if paired {
+						credential.AgentID, credential.AgentToken = "agent", "existing-token"
+					}
+					dir := t.TempDir()
+					if paired {
+						if err := saveRemoteCredential("", dir, credential); err != nil {
+							t.Fatal(err)
+						}
+					}
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						upgrader := websocket.Upgrader{}
+						conn, err := upgrader.Upgrade(w, req, nil)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+						var hello remoteFrame
+						if err := conn.ReadJSON(&hello); err != nil {
+							t.Error(err)
+							return
+						}
+						if (paired && (hello.AgentToken != "existing-token" || hello.PairingCode != "")) ||
+							(!paired && (hello.PairingCode != "pair-code" || hello.AgentToken != "")) {
+							t.Error("pairing and reconnect credentials crossed")
+							return
+						}
+						scope := remoteFrame{AgentID: "agent", AccountID: 42, ProfileID: "work", Protocol: BindingProtocol}
+						if stage > 0 {
+							challenge := scope
+							challenge.Type, challenge.Nonce = "agent_challenge", "nonce"
+							if !paired {
+								challenge.Type = "pair_challenge"
+							}
+							challenge.ExpiresAt = time.Now().Add(time.Minute).Unix()
+							if err := conn.WriteJSON(challenge); err != nil {
+								t.Error(err)
+								return
+							}
+							var proof remoteFrame
+							if err := conn.ReadJSON(&proof); err != nil {
+								t.Error(err)
+								return
+							}
+							wantProof := "agent_proof"
+							if !paired {
+								wantProof = "pair_proof"
+							}
+							if proof.Type != wantProof {
+								t.Error("incorrect proof type")
+								return
+							}
+						}
+						if stage == 2 {
+							welcome := scope
+							welcome.Type = "welcome"
+							if !paired {
+								welcome.Type, welcome.AgentToken = "paired", "issued-token"
+							}
+							if err := conn.WriteJSON(welcome); err != nil {
+								t.Error(err)
+								return
+							}
+						}
+						if tc.raw != "" {
+							if err := conn.WriteMessage(websocket.TextMessage, []byte(tc.raw)); err != nil {
+								t.Error(err)
+							}
+							return
+						}
+						scope.Type, scope.ErrorCode = "error", tc.code
+						scope.Error, scope.RetryAfterMS = "private diagnostic", 2500
+						if err := conn.WriteJSON(scope); err != nil {
+							t.Error(err)
+						}
+					}))
+					defer server.Close()
+					agent := &Agent{config: Config{Profile: "work"}, deviceID: "fixture", profileDir: dir, done: make(chan struct{})}
+					remote := RemoteConfig{GatewayURL: "ws" + strings.TrimPrefix(server.URL, "http")}
+					if !paired {
+						remote.PairingCode = "pair-code"
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					err = runRemoteSession(ctx, agent, remote, &credential, paired, &remoteSessionHealth{})
+					got := ClassifyConnectionError(err, CodeRetryable)
+					if got.Code != tc.want || strings.Contains(got.Error(), "private diagnostic") {
+						t.Fatalf("want %s, got %v", tc.want, got)
+					}
+					if tc.raw == "" && got.RetryAfter != 2500*time.Millisecond {
+						t.Fatal("retry floor lost across wire")
+					}
+					_, statErr := os.Stat(defaultRemoteTokenFile(dir, "work"))
+					if (paired || stage == 2) && statErr != nil {
+						t.Fatal("durable credential disappeared before reconnect policy")
+					}
+					if !paired && stage != 2 && !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatal("initial rejected handshake persisted a credential")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestActiveErrorScopeAndReadyAck(t *testing.T) {
+	welcome := remoteFrame{AgentID: "agent", AccountID: 42, ProfileID: "work"}
+	for _, frame := range []remoteFrame{
+		{Type: "error", ErrorCode: CodeCredentialRejected},
+		{Type: "error", ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 43, ProfileID: "work"},
+		{Type: "error", ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 42, ProfileID: "other"},
+	} {
+		if errors.Is(remoteActiveError(frame, welcome), errRemoteCredentialRejected) {
+			t.Fatal("unbound error could delete credential")
+		}
+	}
+	welcome.ErrorCode = CodeCredentialRejected
+	if !errors.Is(remoteActiveError(welcome, welcome), errRemoteCredentialRejected) {
+		t.Fatal("scoped credential rejection not recognized")
+	}
+}

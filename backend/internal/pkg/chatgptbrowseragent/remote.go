@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,6 +30,7 @@ var (
 	errRemoteProtocol           = errors.New("browser agent protocol incompatible")
 	errRemoteUnknown            = errors.New("unclassified gateway failure")
 	errRemoteBrowserExited      = errors.New("local ChatGPT browser process exited")
+	errRemoteLocalCredential    = errors.New("local device credential could not be read or saved; check local storage before pairing again")
 	errRemoteCredentialRejected = errors.New("browser agent device credential or pairing was rejected")
 )
 
@@ -102,14 +104,8 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 	if len(remote.PairingCode) > 256 {
 		return errors.New("browser agent pairing code is invalid")
 	}
-	if remote.ReconnectMin <= 0 {
-		remote.ReconnectMin = time.Second
-	}
-	if remote.ReconnectMax <= 0 {
-		remote.ReconnectMax = 30 * time.Second
-	}
-	if remote.ReconnectMax < remote.ReconnectMin || remote.ReconnectMax > 2*time.Minute {
-		return errors.New("browser agent reconnect interval is invalid")
+	if err := normalizeReconnectConfig(&remote); err != nil {
+		return err
 	}
 	if remote.PairingCode == "" {
 		config, err = restoreProfile(config, remote)
@@ -172,11 +168,8 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 }
 
 func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {
-	if remote.ReconnectFailureBudget <= 0 {
-		remote.ReconnectFailureBudget = defaultFailureBudget
-	}
-	if remote.ReconnectCooldown <= 0 {
-		remote.ReconnectCooldown = defaultCooldown
+	if err := normalizeReconnectConfig(&remote); err != nil {
+		return err
 	}
 	policy := newReconnectPolicy(remote)
 	attempt := 0
@@ -185,13 +178,14 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 			return nil
 		}
 		attempt++
-		health := &remoteSessionHealth{}
+		slog.Info("browser agent reconnect attempt", "attempt", attempt, "half_open", policy.open)
+		health := &remoteSessionHealth{attempt: attempt}
 		err := runRemoteSession(ctx, agent, remote, credential, hasCredential, health)
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
 			remote.PairingCode = ""
 		}
-		if errors.Is(err, errIdle) {
+		if errors.Is(err, errIdle) || errors.Is(err, errRemoteLocalCredential) {
 			return err
 		}
 		if ctx.Err() != nil {
@@ -199,7 +193,7 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		}
 		classified := ClassifyConnectionError(err, CodeRetryable)
 		if classified.Code == CodeCredentialRejected {
-			log.Printf("browser_agent reconnect attempt=%d code=%s action=credential_rejected", attempt, classified.Code)
+			slog.Warn("browser agent credential rejected", "attempt", attempt, "code", classified.Code)
 			if !hasCredential && remote.PairingCode != "" {
 				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", classified)
 			}
@@ -211,11 +205,16 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		default:
 		}
 		if classified.Code == CodeProtocolIncompatible {
-			log.Printf("browser_agent reconnect attempt=%d code=%s action=upgrade_required", attempt, classified.Code)
+			slog.Warn("browser agent protocol incompatible", "attempt", attempt, "code", classified.Code)
 			return classified
 		}
-		delay, cooldown := policy.failure(classified, health.stable(time.Now()), boundedJitter)
-		log.Printf("browser_agent reconnect attempt=%d code=%s delay=%s cooldown=%t", attempt, classified.Code, delay, cooldown)
+		stable := health.stable(time.Now())
+		delay, cooldown := policy.failure(classified, stable, boundedJitter)
+		slog.Warn("browser agent reconnect scheduled", "attempt", attempt, "code", classified.Code,
+			"delay", delay, "retry_after", classified.RetryAfter, "cooldown", cooldown, "stable_reset", stable)
+		if cooldown {
+			slog.Info("browser agent cooldown entered", "attempt", attempt, "delay", delay)
+		}
 		if err := waitRemoteReconnect(ctx, agent.done, delay); err != nil {
 			if errors.Is(err, errRemoteBrowserExited) {
 				return err
@@ -223,13 +222,14 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 			return nil
 		}
 		if cooldown {
-			log.Printf("browser_agent reconnect attempt=%d action=cooldown_exit", attempt)
+			slog.Info("browser agent cooldown exited", "attempt", attempt)
 		}
 	}
 }
 
 type remoteSessionHealth struct {
 	readyAt atomic.Int64
+	attempt int
 }
 
 func (h *remoteSessionHealth) stable(now time.Time) bool {
@@ -412,6 +412,15 @@ func remoteHandshakeError(frame remoteFrame) error {
 	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
 
+// Once a session is bound, the error producer must identify that exact scope.
+// Missing or conflicting scope cannot trigger permanent credential deletion.
+func remoteActiveError(frame, welcome remoteFrame) error {
+	if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID {
+		return NewConnectionError(CodeUnknown, nil, 0)
+	}
+	return remoteHandshakeError(frame)
+}
+
 func eraseRemoteCredential(path, dir string, credential *remoteCredential) error {
 	defer func() { *credential = remoteCredential{} }()
 	if strings.TrimSpace(path) == "" {
@@ -429,9 +438,10 @@ func eraseRemoteCredential(path, dir string, credential *remoteCredential) error
 
 func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool, health *remoteSessionHealth) error {
 	agent.invalidateIdentityBinding()
+	defer agent.invalidateIdentityBinding()
 	pub, priv, err := decodeRemoteDeviceKeys(*credential)
 	if err != nil {
-		return err
+		return errors.Join(errRemoteLocalCredential, err)
 	}
 	defer clear(priv)
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second, Proxy: http.ProxyFromEnvironment}
@@ -499,19 +509,20 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		return errRemoteProtocol
 	}
 	if welcome.Type == "paired" {
-		if welcome.AgentToken == "" {
+		if welcome.AgentToken == "" || len(welcome.AgentToken) > 256 {
 			return errRemoteProtocol
 		}
-		*credential = remoteCredential{
+		issued := remoteCredential{
 			Gateway: remote.GatewayURL, Settings: agent.config.LaunchSettings(),
 			AgentID: welcome.AgentID, AgentToken: welcome.AgentToken, ProfileID: welcome.ProfileID,
 			DeviceID: agent.deviceID, PublicKey: base64.RawURLEncoding.EncodeToString(pub),
 			PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
 		}
-		if err := saveRemoteCredential(remote.TokenFile, agent.profileDir, *credential); err != nil {
-			return err
+		if err := saveRemoteCredential(remote.TokenFile, agent.profileDir, issued); err != nil {
+			return errors.Join(errRemoteLocalCredential, err)
 		}
-	} else if !hasCredential || credential.AgentID != welcome.AgentID {
+		*credential = issued
+	} else if !hasCredential || credential.AgentID != welcome.AgentID || welcome.AgentToken != "" {
 		return errRemoteProtocol
 	}
 	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(65 * time.Second)) }
@@ -630,8 +641,11 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			return err
 		}
 		var frame remoteFrame
-		if err := json.Unmarshal(payload, &frame); err != nil {
-			return NewConnectionError(CodeUnknown, err, 0)
+		if err := DecodeConnectionFrame(payload, &frame); err != nil {
+			return err
+		}
+		if frame.Type == "" {
+			return NewConnectionError(CodeUnknown, nil, 0)
 		}
 		switch frame.Type {
 		case "identity_challenge":
@@ -669,7 +683,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}
 			readyNonce = ""
 			health.readyAt.Store(time.Now().UnixNano())
-			log.Printf("browser_agent action=ready_confirmed")
+			slog.Info("browser agent ready confirmed", "attempt", health.attempt, "reconnected", health.attempt > 1)
 		case "identity_received":
 			// The profile is waiting for explicit confirmation in the Admin UI.
 		case "request":
@@ -764,7 +778,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				health.readyAt.Store(0)
 				agent.invalidateIdentityBinding()
 			}
-			return remoteHandshakeError(frame)
+			return remoteActiveError(frame, welcome)
 		case "revoke":
 			if frame.AgentID != welcome.AgentID || frame.ProfileID != welcome.ProfileID || frame.AccountID != welcome.AccountID {
 				return errRemoteProtocol
@@ -824,8 +838,11 @@ func readRemoteFrame(conn *websocket.Conn) (remoteFrame, error) {
 	if err != nil {
 		return frame, err
 	}
-	if err := json.Unmarshal(payload, &frame); err != nil {
-		return frame, NewConnectionError(CodeUnknown, err, 0)
+	if err := DecodeConnectionFrame(payload, &frame); err != nil {
+		return frame, err
+	}
+	if frame.Type == "" {
+		return frame, NewConnectionError(CodeUnknown, nil, 0)
 	}
 	return frame, nil
 }

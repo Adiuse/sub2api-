@@ -30,7 +30,7 @@ func TestMediaContract(t *testing.T) {
 		func(x *MediaManifest) { x.Scope.Account++ },
 		func(x *MediaManifest) { x.Scope.Profile = "other" },
 		func(x *MediaManifest) { x.Digest[0]++ },
-		func(x *MediaManifest) { x.Size = maxMediaBytes+1 },
+		func(x *MediaManifest) { x.Size = maxMediaBytes + 1 },
 		func(x *MediaManifest) { x.MIME = "image/png" },
 		func(x *MediaManifest) { x.Operation = ToolV2 },
 	} {

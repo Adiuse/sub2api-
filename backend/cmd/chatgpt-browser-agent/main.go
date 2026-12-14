@@ -40,6 +40,10 @@ func main() {
 	controls := flag.String("control-dir", "", "private directory for PROFILE.pause markers")
 	idle := flag.Duration("idle-timeout", 0, "stop idle remote profiles after this duration, zero keeps them online")
 	stopFile := flag.String("stop-file", "", "stop when this local service marker exists")
+	reconnectMin := flag.Duration("reconnect-min", time.Second, "minimum reconnect delay")
+	reconnectMax := flag.Duration("reconnect-max", 30*time.Second, "maximum exponential reconnect delay")
+	reconnectBudget := flag.Int("reconnect-failure-budget", 5, "consecutive failures before cooldown")
+	reconnectCooldown := flag.Duration("reconnect-cooldown", time.Minute, "cooldown before a recovery probe")
 	flag.Parse()
 	if *version {
 		fmt.Println("chatgpt-browser-agent", buildVersion)
@@ -95,9 +99,15 @@ func main() {
 
 	if gatewayURL != "" {
 		err := chatgptbrowseragent.RunRemoteProfiles(ctx, config, profiles, chatgptbrowseragent.RemoteConfig{
-			IdleTimeout: *idle,
-			ControlDir: *controls,
-			GatewayURL: gatewayURL, PairingCode: pairingCode, TokenFile: tokenFile,
+			IdleTimeout:            *idle,
+			ControlDir:             *controls,
+			GatewayURL:             gatewayURL,
+			PairingCode:            pairingCode,
+			TokenFile:              tokenFile,
+			ReconnectMin:           *reconnectMin,
+			ReconnectMax:           *reconnectMax,
+			ReconnectFailureBudget: *reconnectBudget,
+			ReconnectCooldown:      *reconnectCooldown,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ChatGPT Browser Agent stopped:", err)

@@ -10,28 +10,28 @@ import (
 // V2 is a staging contract. It must not be advertised in the V1 operation
 // registry until both peers and the upstream support the requested operation.
 const (
-	FileUploadV2 OperationID = "v2.file.upload"
-	ImageInputV2 OperationID = "v2.image.input"
+	FileUploadV2  OperationID = "v2.file.upload"
+	ImageInputV2  OperationID = "v2.image.input"
 	ImageOutputV2 OperationID = "v2.image.generate"
-	AudioV2 OperationID = "v2.audio"
-	VideoV2 OperationID = "v2.video"
-	ToolV2 OperationID = "v2.tool"
-	MultimodalV2 OperationID = "v2.multimodal"
-	maxMediaBytes = 8 << 20
-	maxMediaChunk = 64 << 10
+	AudioV2       OperationID = "v2.audio"
+	VideoV2       OperationID = "v2.video"
+	ToolV2        OperationID = "v2.tool"
+	MultimodalV2  OperationID = "v2.multimodal"
+	maxMediaBytes             = 8 << 20
+	maxMediaChunk             = 64 << 10
 )
 
 type MediaScope struct {
-	Account int64
+	Account                 int64
 	Agent, Profile, Request string
 }
 
 type MediaManifest struct {
-	Scope MediaScope
+	Scope     MediaScope
 	Operation OperationID
-	MIME string
-	Size int
-	Digest [32]byte
+	MIME      string
+	Size      int
+	Digest    [32]byte
 }
 
 // No paths, URLs or temporary files cross this interface. The input must be

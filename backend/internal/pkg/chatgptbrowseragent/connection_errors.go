@@ -1,6 +1,8 @@
 package chatgptbrowseragent
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -81,11 +83,67 @@ func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *Connectio
 		return NewConnectionError(CodeProtocolIncompatible, err, 0)
 	case errors.Is(err, errRemoteUnknown):
 		return NewConnectionError(CodeUnknown, err, 0)
-	case errors.As(err, &networkErr), errors.As(err, &closeErr), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.As(err, &closeErr):
+		switch closeErr.Code {
+		case websocket.CloseProtocolError, websocket.CloseUnsupportedData, websocket.CloseInvalidFramePayloadData, websocket.CloseMessageTooBig:
+			return NewConnectionError(CodeProtocolIncompatible, err, 0)
+		case websocket.ClosePolicyViolation:
+			return NewConnectionError(CodeUnknown, err, 0)
+		default:
+			return NewConnectionError(CodeRetryable, err, 0)
+		}
+	case errors.As(err, &networkErr), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return NewConnectionError(CodeRetryable, err, 0)
 	default:
 		return NewConnectionError(fallback, err, 0)
 	}
+}
+
+// DecodeConnectionFrame rejects duplicate (including case-folded) top-level
+// fields before JSON unmarshalling. Malformed input is never a credential error.
+func DecodeConnectionFrame(payload []byte, target any) error {
+	unknown := func(err error) error { return NewConnectionError(CodeUnknown, err, 0) }
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	token, err := decoder.Token()
+	if err != nil {
+		return unknown(err)
+	}
+	if token != json.Delim('{') {
+		return unknown(nil)
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err = decoder.Token()
+		if err != nil {
+			return unknown(err)
+		}
+		key, ok := token.(string)
+		if !ok {
+			return unknown(nil)
+		}
+		key = strings.ToLower(key)
+		if seen[key] {
+			return unknown(nil)
+		}
+		seen[key] = true
+		var field json.RawMessage
+		if err := decoder.Decode(&field); err != nil {
+			return unknown(err)
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return unknown(err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return unknown(err)
+	}
+	if !seen["type"] {
+		return unknown(nil)
+	}
+	if err := json.Unmarshal(payload, target); err != nil {
+		return unknown(err)
+	}
+	return nil
 }
 
 func parseRetryAfter(value string, now time.Time) time.Duration {

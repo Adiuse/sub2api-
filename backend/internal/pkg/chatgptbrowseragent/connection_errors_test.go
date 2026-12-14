@@ -62,8 +62,8 @@ func TestReconnectPolicyBoundsAndCooldown(t *testing.T) {
 		}
 	}
 	got, cooldown := p.failure(err, false, func(_, high time.Duration) time.Duration { return high })
-	if got != 4*time.Second || cooldown {
-		t.Fatal("half-open probe did not retain bounded backoff")
+	if got != 10*time.Second || !cooldown {
+		t.Fatal("failed half-open probe must reopen the circuit")
 	}
 	got, _ = p.failure(NewConnectionError(CodeRateLimited, nil, 50*time.Second), true, middle)
 	if got != 50*time.Second || p.failures != 1 || p.next != 2*time.Second {

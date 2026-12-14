@@ -1,6 +1,7 @@
 package chatgptbrowseragent
 
 import (
+	"errors"
 	"math/rand/v2"
 	"time"
 )
@@ -15,6 +16,29 @@ type reconnectPolicy struct {
 	minimum, maximum, cooldown time.Duration
 	budget, failures           int
 	next                       time.Duration
+	open                       bool
+}
+
+func normalizeReconnectConfig(config *RemoteConfig) error {
+	if config.ReconnectMin == 0 {
+		config.ReconnectMin = time.Second
+	}
+	if config.ReconnectMax == 0 {
+		config.ReconnectMax = 30 * time.Second
+	}
+	if config.ReconnectFailureBudget == 0 {
+		config.ReconnectFailureBudget = defaultFailureBudget
+	}
+	if config.ReconnectCooldown == 0 {
+		config.ReconnectCooldown = defaultCooldown
+	}
+	if config.ReconnectMin <= 0 || config.ReconnectMax < config.ReconnectMin ||
+		config.ReconnectMax > 2*time.Minute || config.ReconnectFailureBudget < 1 ||
+		config.ReconnectFailureBudget > 1000 || config.ReconnectCooldown <= 0 ||
+		config.ReconnectCooldown > 10*time.Minute {
+		return errors.New("invalid browser agent reconnect policy")
+	}
+	return nil
 }
 
 func newReconnectPolicy(config RemoteConfig) reconnectPolicy {
@@ -36,6 +60,7 @@ func boundedJitter(low, high time.Duration) time.Duration {
 func (p *reconnectPolicy) reset() {
 	p.failures = 0
 	p.next = p.minimum
+	p.open = false
 }
 
 // failure returns the next delay and whether the circuit is open. The next
@@ -49,12 +74,15 @@ func (p *reconnectPolicy) failure(err *ConnectionError, stable bool, jitter func
 	low := max(p.minimum, base-base/5)
 	high := min(p.maximum, base+base/5)
 	delay := min(high, max(low, jitter(low, high)))
-	if base >= p.maximum/2 {
+	if base >= p.maximum-base {
 		p.next = p.maximum
 	} else {
 		p.next = base * 2
 	}
-	circuit := p.failures >= p.budget
+	if err.Code == CodeRateLimited && err.RetryAfter == 0 {
+		delay = max(delay, p.maximum)
+	}
+	circuit := p.open || p.failures >= p.budget
 	if circuit {
 		p.failures = 0
 		delay = max(delay, p.cooldown)
@@ -65,5 +93,6 @@ func (p *reconnectPolicy) failure(err *ConnectionError, stable bool, jitter func
 		delay = max(delay, p.cooldown)
 		circuit = true
 	}
+	p.open = circuit
 	return max(delay, err.RetryAfter), circuit
 }

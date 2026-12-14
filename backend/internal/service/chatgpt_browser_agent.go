@@ -917,7 +917,9 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 	defer func() {
 		session.ready.Store(false)
 		if serveErr != nil && ctx.Err() == nil {
-			_ = session.write(browserAgentConnectionErrorFrame(serveErr))
+			frame := browserAgentConnectionErrorFrame(serveErr)
+			frame.AgentID, frame.AccountID, frame.ProfileID = session.agentID, session.accountID, session.profileID
+			_ = session.write(frame)
 		}
 		session.close()
 		s.mu.Lock()
@@ -925,17 +927,21 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 		if wasCurrent {
 			delete(s.sessions, accountID)
 		}
-		s.mu.Unlock()
 		if wasCurrent {
-			_, _ = s.db.ExecContext(context.Background(), `
+			// Hold the registry lock across the bounded cleanup: a new session
+			// must not be activated and then overwritten by an old disconnect.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = s.db.ExecContext(cleanupCtx, `
 UPDATE chatgpt_browser_agents
 SET status=CASE WHEN status IN ('active','pending_confirmation','identity_pending','paired') THEN 'agent_offline' ELSE status END,
     blocked_reason=CASE WHEN status IN ('active','pending_confirmation','identity_pending','paired') THEN 'agent_offline' ELSE blocked_reason END,
     state_changed_at=CASE WHEN status IN ('active','pending_confirmation','identity_pending','paired') THEN NOW() ELSE state_changed_at END,
     lease_expires_at=NOW(), updated_at=NOW()
 WHERE id=$1::uuid`, agentID)
-			_ = s.markAccountUnavailable(context.Background(), accountID, "browser_agent_offline")
+			_ = s.markAccountUnavailable(cleanupCtx, accountID, "browser_agent_offline")
 		}
+		s.mu.Unlock()
 	}()
 	frameType := "welcome"
 	if isPairing {
@@ -991,8 +997,11 @@ WHERE id=$1::uuid`, agentID)
 		session.lastBeat.Store(time.Now().UnixNano())
 		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
 		var frame browserAgentFrame
-		if err := json.Unmarshal(payload, &frame); err != nil {
-			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, err, 0)
+		if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
+			return err
+		}
+		if frame.Type == "" {
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, nil, 0)
 		}
 		switch frame.Type {
 		case "heartbeat":
@@ -1030,12 +1039,6 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			if err := s.activateIdentity(ctx, session, frame); err != nil {
 				return err
 			}
-			if err := session.write(browserAgentFrame{
-				Type: "ready_ack", AgentID: session.agentID, AccountID: session.accountID,
-				ProfileID: session.profileID, Nonce: frame.Nonce,
-			}); err != nil {
-				return err
-			}
 		case "response", "result":
 			if len(frame.Data) > 64<<10 || len(frame.Headers) > 8 || len(frame.Error) > 512 {
 				return errors.New("oversized browser response frame")
@@ -1066,8 +1069,11 @@ func readBrowserAgentFrame(conn *websocket.Conn) (browserAgentFrame, error) {
 	if err != nil {
 		return frame, err
 	}
-	if err := json.Unmarshal(payload, &frame); err != nil {
-		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, err, 0)
+	if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
+		return frame, err
+	}
+	if frame.Type == "" {
+		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, nil, 0)
 	}
 	return frame, nil
 }
@@ -1570,11 +1576,11 @@ WHERE id=$1::uuid`, session.agentID, state); err != nil {
 }
 
 func (s *BrowserAgentService) activateIdentity(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	session.stateMu.Lock()
 	defer session.stateMu.Unlock()
-	if s.sessions[session.accountID] != session || !session.consumeReady(frame) {
+	if s.ownerLost.Load() || s.sessions[session.accountID] != session || !session.consumeReady(frame) {
 		return errors.New("stale browser agent binding")
 	}
 	result, err := s.db.ExecContext(ctx, `
@@ -1590,6 +1596,12 @@ WHERE id=$1::uuid AND status='identity_pending' AND identity_confirmed_at IS NOT
 		return errors.New("browser agent binding expired or changed")
 	}
 	if err := s.clearAccountUnavailable(ctx, session.accountID); err != nil {
+		return err
+	}
+	if err := session.write(browserAgentFrame{
+		Type: "ready_ack", AgentID: session.agentID, AccountID: session.accountID,
+		ProfileID: session.profileID, Nonce: frame.Nonce,
+	}); err != nil {
 		return err
 	}
 	session.ready.Store(true)

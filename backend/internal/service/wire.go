@@ -878,7 +878,10 @@ func ProvideBrowserAgentService(db *sql.DB, accountRepo AccountRepository, cfg *
 	}
 	svc := NewBrowserAgentService(db, accountRepo, key)
 	svc.keyVersion = version
-	if err := svc.ReconcileStartup(context.Background()); err != nil {
+	if len(key) == 0 {
+		return svc, nil
+	}
+	if err := svc.startSingleGateway(context.Background()); err != nil {
 		return nil, err
 	}
 	return svc, nil

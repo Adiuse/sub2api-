@@ -32,6 +32,8 @@ var (
 )
 
 type RemoteConfig struct {
+	ControlDir string
+	IdleTimeout time.Duration
 	GatewayURL   string
 	PairingCode  string
 	TokenFile    string
@@ -40,6 +42,8 @@ type RemoteConfig struct {
 }
 
 type remoteCredential struct {
+	Gateway string `json:"gateway,omitempty"`
+	Settings LaunchSettings `json:"settings"`
 	AgentID    string `json:"agent_id"`
 	AgentToken string `json:"agent_token"`
 	ProfileID  string `json:"profile_id"`
@@ -49,7 +53,7 @@ type remoteCredential struct {
 }
 
 // BindingProtocol requires a scoped, single-use acknowledgement for every bind.
-const BindingProtocol = 2
+const BindingProtocol = 3
 
 type remoteFrame struct {
 	Settings       LaunchSettings    `json:"settings"`
@@ -103,6 +107,12 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 	if remote.ReconnectMax < remote.ReconnectMin || remote.ReconnectMax > 2*time.Minute {
 		return errors.New("browser agent reconnect interval is invalid")
 	}
+	if remote.PairingCode == "" {
+		config, err = restoreProfile(config, remote)
+		if err != nil {
+			return err
+		}
+	}
 	for {
 		agent, err := Start(ctx, config)
 		if err != nil {
@@ -111,6 +121,7 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			}
 			return err
 		}
+		log.Printf("profile %s browser started", agent.config.Profile)
 		var credential remoteCredential
 		hasCredential := false
 		if remote.PairingCode != "" {
@@ -130,6 +141,10 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			if err != nil {
 				_ = agent.Close()
 				return err
+			}
+			if credential.Gateway != remote.GatewayURL || credential.Settings != agent.config.LaunchSettings() {
+				_ = agent.Close()
+				return errors.New("profile changed before launch, check Gateway and settings")
 			}
 			agent.deviceID = credential.DeviceID
 			hasCredential = true
@@ -168,6 +183,9 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
 			remote.PairingCode = ""
+		}
+		if errors.Is(err, errIdle) {
+			return err
 		}
 		if errors.Is(err, errRemoteCredentialRejected) {
 			if !hasCredential && remote.PairingCode != "" {
@@ -259,10 +277,15 @@ func loadRemoteCredential(path, profileDir, profile string) (remoteCredential, e
 		}
 		return remoteCredential{}, fmt.Errorf("inspect Browser Agent credential file: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || !privateMode(info.Mode()) || info.Size() > 65536 {
 		return remoteCredential{}, errors.New("browser agent credential file must be a private regular file (0600)")
 	}
 	data, err := os.ReadFile(path)
+	if err != nil {
+		return remoteCredential{}, err
+	}
+	defer clear(data)
+	data, err = credentialBytes(data, false)
 	if err != nil {
 		return remoteCredential{}, err
 	}
@@ -315,6 +338,11 @@ func saveRemoteCredential(path, profileDir string, credential remoteCredential) 
 		return err
 	}
 	payload, err := json.Marshal(credential)
+	if err != nil {
+		return err
+	}
+	defer clear(payload)
+	payload, err = credentialBytes(payload, true)
 	if err != nil {
 		return err
 	}
@@ -461,6 +489,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			return errRemoteProtocol
 		}
 		*credential = remoteCredential{
+			Gateway: remote.GatewayURL, Settings: agent.config.LaunchSettings(),
 			AgentID: welcome.AgentID, AgentToken: welcome.AgentToken, ProfileID: welcome.ProfileID,
 			DeviceID: agent.deviceID, PublicKey: base64.RawURLEncoding.EncodeToString(pub),
 			PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
@@ -488,6 +517,8 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	requests := make(map[string]remoteRequestState)
 	var requestsMu sync.Mutex
 	var requestsWG sync.WaitGroup
+	last := time.Now()
+	stopping := false
 	var identityMu sync.Mutex
 	var identityCancel context.CancelFunc
 	var identityWG sync.WaitGroup
@@ -517,6 +548,15 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			case <-sessionCtx.Done():
 				return
 			case <-ticker.C:
+				requestsMu.Lock()
+				stop := idleDue(remote.IdleTimeout, last, len(requests)) || (len(requests) == 0 && profilePaused(remote.ControlDir, welcome.ProfileID))
+				stopping = stop
+				requestsMu.Unlock()
+				if stop {
+					_ = send(remoteFrame{Type: "profile_offline", AgentID: welcome.AgentID, AccountID: welcome.AccountID, ProfileID: welcome.ProfileID})
+					_ = conn.Close()
+					return
+				}
 				if send(remoteFrame{Type: "heartbeat"}) != nil {
 					_ = conn.Close()
 					return
@@ -557,6 +597,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 
 	for {
 		_, payload, err := conn.ReadMessage()
+		requestsMu.Lock()
+		stop := stopping
+		requestsMu.Unlock()
+		if stop {
+			return errIdle
+		}
 		if err != nil {
 			select {
 			case <-agent.done:
@@ -596,14 +642,26 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}); err != nil {
 				return err
 			}
+			log.Printf("profile %s identity verified, ready sent", welcome.ProfileID)
 		case "identity_received":
 			// The profile is waiting for explicit confirmation in the Admin UI.
 		case "request":
-			if frame.RequestID == "" {
+			if frame.RequestID == "" || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID || frame.AgentID != welcome.AgentID {
 				return errRemoteProtocol
 			}
 			requestCtx, requestCancel := context.WithTimeout(sessionCtx, 5*time.Minute)
 			requestsMu.Lock()
+			if stopping || profilePaused(remote.ControlDir, welcome.ProfileID) {
+				if !stopping && len(requests) != 0 {
+					requestsMu.Unlock()
+					requestCancel()
+					_ = send(remoteFrame{Type: "result", RequestID: frame.RequestID, Error: "profile draining"})
+					continue
+				}
+				requestsMu.Unlock()
+				requestCancel()
+				return errIdle
+			}
 			if _, duplicate := requests[frame.RequestID]; duplicate || len(requests) >= maxConcurrentBrowserRequests {
 				requestsMu.Unlock()
 				requestCancel()
@@ -616,7 +674,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			go func(request remoteFrame, requestCtx context.Context, requestCancel context.CancelFunc) {
 				defer requestsWG.Done()
 				defer requestCancel()
-				defer func() { requestsMu.Lock(); delete(requests, request.RequestID); requestsMu.Unlock() }()
+				defer func() {
+					requestsMu.Lock()
+					delete(requests, request.RequestID)
+					last = time.Now()
+					requestsMu.Unlock()
+				}()
 				body, decodeErr := base64.StdEncoding.DecodeString(request.BodyBase64)
 				if decodeErr != nil || len(body) > maxRequestBodyBytes {
 					_ = send(remoteFrame{Type: "result", RequestID: request.RequestID, Error: "invalid Browser Agent request body"})
@@ -659,6 +722,9 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				_ = send(result)
 			}(frame, requestCtx, requestCancel)
 		case "cancel":
+			if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID {
+				return errRemoteProtocol
+			}
 			requestsMu.Lock()
 			request := requests[frame.RequestID]
 			requestsMu.Unlock()

@@ -5,7 +5,7 @@ This document describes the local Browser Agent and its current integration with
 ## Architecture
 
 - The Admin UI creates a short-lived, single-use pairing intent for one Sub2API account and one local browser profile.
-- The standalone Linux Agent opens a dedicated persistent Chrome, Chromium or Edge profile and the genuine `https://chatgpt.com/` site. The user signs in directly at ChatGPT; no Codex OAuth flow is used.
+- The standalone Agent opens a dedicated persistent Chrome, Chromium or Edge profile and the genuine `https://chatgpt.com/` site. The user signs in directly at ChatGPT; no Codex OAuth flow is used.
 - The Agent initiates an outbound TLS-protected WSS connection to `/browser-agent/connect`. The Gateway does not connect to the user's machine.
 - The Agent proves possession of a device key, verifies the signed-in ChatGPT identity inside the browser profile and reports a sanitized identity projection.
 - An administrator explicitly confirms the detected identity before the account becomes routable.
@@ -39,7 +39,7 @@ For Gateway pairing, create a pairing intent in Admin UI, then run the command s
 
 The Agent prompts for the pairing code without echoing it. Use an interactive terminal. The CLI then opens the dedicated ChatGPT profile; sign in directly at `chatgpt.com`. Keep the Agent process and its background browser page running.
 
-Supported browser values are `chrome`, `chromium`, and `edge`. Profile names are limited to lowercase letters, digits, underscores, and hyphens. The current native launcher and Agent runtime support Linux only.
+Supported browser values are `chrome`, `chromium`, and `edge`. Profile names are limited to lowercase letters, digits, underscores, and hyphens. Native launch paths are defined for Linux, Windows and macOS. Platform acceptance is pending.
 
 Optional browser-context overrides:
 
@@ -108,7 +108,7 @@ Conversation payloads containing attachments or non-text parts are rejected by C
 ## Current deployment constraints
 
 - **One Gateway process only.** WSS sessions are held in a process-local map. The scheduler block is persisted, but distributed WSS relay and cross-replica dispatch are not implemented. Do not deploy Browser-Agent-backed accounts behind multiple Gateway replicas.
-- **Linux only.** Windows/macOS launchers, browser discovery and service packaging have not been implemented.
+- **Desktop login required.** A user session with a graphical browser is required on all three platforms.
 - **Text-only.** No upload or multimodal operation is registered.
 - **Live acceptance pending.** Repository code and CI do not prove that a real user can sign in, pair, list models and complete a streamed Open WebUI conversation. This must be tested with an explicitly authorized account before production use.
 - **Internal upstream API.** ChatGPT Web endpoints can change without notice. Changes must be validated and must fail closed if the contract no longer matches.
@@ -132,9 +132,9 @@ Before pairing, generate 32 random bytes once with `openssl rand -base64 32`. Pu
 
 A 403 blocks routing. Complete the challenge in the paired profile and explicitly confirm the newly observed account within two minutes. Reconnect to refresh an expired observation. Binding checks session, profile and catalog again. The catalog cannot prove a conversation-specific challenge is resolved. Another 403 blocks the account again. Internal endpoints have no stability guarantee. Test fixtures are synthetic and must be checked against authorized sanitized responses before rollout. Never store raw sessions, tokens or cookies in fixtures.
 
-## Binding protocol 2
+## Binding protocol 3
 
-Deploy the Gateway and Agent together. The typed operation contract stays at v1. The WSS hello and proof challenge now require protocol 2. A legacy peer must be upgraded before pairing. A mismatch does not revoke a stored credential. Each bind now requires a fresh, scoped ready response within two minutes. A missing, expired, cross-profile or replayed reply fails closed. A profile exit notification is best effort. Network loss without notification is reported as an offline Agent.
+Deploy the Gateway and Agent together. The typed operation contract stays at v1. The WSS hello and proof challenge now require protocol 3. A legacy peer must be upgraded before pairing. A mismatch does not revoke a stored credential. Each bind now requires a fresh, scoped ready response within two minutes. A missing, expired, cross-profile or replayed reply fails closed. A profile exit notification is best effort. Network loss without notification is reported as an offline Agent.
 
 The [phase 1 and 2 audit](pr4-phase12-audit-fa.md) lists the evidence and remaining live checks.
 
@@ -175,3 +175,29 @@ Source review of the OpenAI router in [0.6.18](https://github.com/open-webui/ope
 
 Use GET /v1/models and POST /v1/chat/completions with text, including SSE. POST /v1/responses uses a compatibility adapter with input validation. Limit this Agent acceptance to text. Do not assume native Responses state, attachments, hosted tools or full API parity.
 On staging set STAGING_BASE to the private proxy URL ending in /v1 and inject STAGING_KEY from a secret manager. Run `node docs/open-webui-smoke.mjs` with Node 24. Repeat in Open WebUI, check error rendering with an invalid test key, stop an active stream and verify upstream cancellation. With two approved accounts isolate each in turn and check the selected account ID and model list in Gateway telemetry. Then restore both and verify concurrent conversations stay separate. A client abort alone cannot establish upstream cancellation.
+
+## Phase 4 deployment and verification
+
+**Upgrade boundary.** Deploy Agent and Gateway together. Protocol 3 scopes request and cancel frames to Agent, account and profile. Before upgrading drain traffic and revoke legacy devices with the old Agent online. Pair again one at a time after upgrade. Credentials now persist the normalized Gateway URL and launch settings, checked before browser startup. Windows credentials use current-user DPAPI. Use a private, local user config directory and restrict it to the interactive user. Never share profiles or use a network drive.
+
+**S1.** Pair each profile separately using the panel prompt and the default credential location. Stop each foreground Agent before starting the supervisor. For profiles using the same browser and gateway:
+
+```sh
+./chatgpt-browser-agent --gateway-url https://gateway.example --browser chrome --profile work --profile home
+```
+
+Each has its own WSS connection, credential, browser and request map. The cap is eight profiles, four parallel browser calls per profile, five minutes per request. There is no hard CPU or RAM quota. Use separate processes for different browser families. Verify two simultaneous accounts with distinct messages, inspect account IDs, interrupt one browser and check the other stream. Check the restarted identity before routing. Use --idle-timeout 30m for opt-in shutdown after an idle heartbeat with no active requests. Idle shutdown needs manual restart. The default is always on. With --control-dir pointing to an existing private absolute directory, create work.pause inside it to drain work, remove it to resume. Monitor log events and the admin status separately. Ready requires explicit confirmation and a valid lease.
+
+**S2.** All replicas must share a direct, session-preserving PostgreSQL database and the same configured identity key. At least two pool connections are needed. Do not use transaction-pooling proxies. Start one configured Gateway, then a second against that database. The second must fail before reconciliation. Terminate the first, then restart the second and verify fresh readiness. Loss of the lock disables browser routing on the old process after the periodic check. Restart it manually. No cross-replica dispatch or automatic takeover is supported.
+
+**S3.** Use Python 3.10+ as the interactive user. Start the user service after pairing. Use the actual signed or locally verified binary path and a trusted Gateway. Linux uses systemd graphical-session.target, macOS a LaunchAgent, Windows an interactive per-user scheduled task. This starts at graphical login, not unattended boot. Use PowerShell on Windows and pass the executable path ending in .exe.
+
+```sh
+python3 scripts/browser-agent-service.py install --binary ./chatgpt-browser-agent --gateway https://gateway.example --browser chrome --profile work --profile home
+python3 scripts/browser-agent-service.py upgrade --binary ./agent-new --gateway https://gateway.example --browser chrome --profile work --profile home
+python3 scripts/browser-agent-service.py remove
+```
+
+Use a new binary path for controlled upgrades. Verify --version and both profiles after restarting the graphical session. Re-run upgrade with the previous version to roll back only if protocol and credentials match. Remove leaves profile data intact. Revoke separately before decommissioning. The service control directory is ~/.sub2api-agent. Check permissions, shutdown, revocation, crash recovery and browser discovery separately on each OS.
+
+**S4.** Contract V2 is a staging interface only. Each manifest binds the agent, account, profile, request, exact length, SHA-256 and MIME to one operation. Only bounded in-memory buffers (8 MiB, 64 KiB chunks) are staged. Consumers must discard partial output on cancellation. MIME sniffing cannot validate full media syntax. No file path or temporary file is accepted. No upstream media operation is enabled. Test a mixed text/image request and a tool request on both chat and Responses through the bound Gateway and Open WebUI. Require HTTP 400 before dispatch and verify no partial text reaches the browser. Confirm plain text still succeeds.

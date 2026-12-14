@@ -226,6 +226,9 @@ func (o *chatGPTWebResponseOutput) finish(text string, usage OpenAIUsage) error 
 // ForwardChatGPTWebResponses uses the same OAuth-only upstream and retry path
 // as Chat Completions. Scheduling, moderation and billing remain in Responses.
 func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c *gin.Context, account *Account, body []byte, clientModel string) (*OpenAIForwardResult, error) {
+	if err := s.checkAgentContent(ctx, c, account, body); err != nil {
+		return nil, err
+	}
 	ctx, release := httputil.WithRequestBodyMemoryScope(ctx)
 	defer release()
 	input, err := parseChatGPTWebResponsesContext(ctx, body)

@@ -14,6 +14,8 @@ import (
 	"golang.org/x/term"
 )
 
+var buildVersion = "dev"
+
 func main() {
 	var config chatgptbrowseragent.Config
 	flag.StringVar(&config.Browser, "browser", "chromium", "local browser: chrome, chromium, or edge")
@@ -34,7 +36,19 @@ func main() {
 	flag.StringVar(&config.Proxy, "browser-proxy", "", "HTTP or SOCKS5 endpoint without credentials")
 	flag.StringVar(&config.Timezone, "timezone", "", "optional IANA timezone override, for example Europe/Amsterdam")
 	flag.DurationVar(&config.StartupTimeout, "startup-timeout", 25*time.Second, "maximum time to start and attach to the browser")
+	version := flag.Bool("version", false, "show Agent build version")
+	controls := flag.String("control-dir", "", "private directory for PROFILE.pause markers")
+	idle := flag.Duration("idle-timeout", 0, "stop idle remote profiles after this duration, zero keeps them online")
+	stopFile := flag.String("stop-file", "", "stop when this local service marker exists")
 	flag.Parse()
+	if *version {
+		fmt.Println("chatgpt-browser-agent", buildVersion)
+		return
+	}
+	if len(profiles) > 1 && pairingCodePrompt {
+		fmt.Fprintln(os.Stderr, "pair one profile at a time")
+		os.Exit(2)
+	}
 
 	if pairingCodePrompt {
 		if gatewayURL == "" || pairingCode != "" {
@@ -61,16 +75,28 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *stopFile != "" {
+		go func() {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if _, err := os.Stat(*stopFile); err == nil {
+						stop()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	if gatewayURL != "" {
-		if len(profiles) > 1 {
-			fmt.Fprintln(os.Stderr, "Remote Browser Agent mode accepts one explicitly selected profile per process")
-			os.Exit(2)
-		}
-		if len(profiles) == 1 {
-			config.Profile = profiles[0]
-		}
-		err := chatgptbrowseragent.RunRemote(ctx, config, chatgptbrowseragent.RemoteConfig{
+		err := chatgptbrowseragent.RunRemoteProfiles(ctx, config, profiles, chatgptbrowseragent.RemoteConfig{
+			IdleTimeout: *idle,
+			ControlDir: *controls,
 			GatewayURL: gatewayURL, PairingCode: pairingCode, TokenFile: tokenFile,
 		})
 		if err != nil {

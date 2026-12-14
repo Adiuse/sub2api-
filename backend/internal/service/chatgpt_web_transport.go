@@ -228,6 +228,9 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	body []byte,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if err := s.checkAgentContent(ctx, c, account, body); err != nil {
+		return nil, err
+	}
 	var request chatGPTWebChatRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()

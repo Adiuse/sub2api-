@@ -156,6 +156,7 @@ const browserAgentUnavailableReasonPrefix = "browser_agent:"
 var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
 
 type BrowserAgentService struct {
+	ownerLost atomic.Bool
 	db              *sql.DB
 	accountRepo     browserAgentAccountRepository
 	identityHashKey []byte
@@ -369,7 +370,7 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if err != nil {
 		return nil, err
 	}
-	if s == nil || s.db == nil || s.accountRepo == nil {
+	if s == nil || s.ownerLost.Load() || s.db == nil || s.accountRepo == nil {
 		return nil, errors.New("browser agent service is not configured")
 	}
 	if len(s.identityHashKey) < 32 {
@@ -579,7 +580,7 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
 }
 
 func (s *BrowserAgentService) IsAvailable(accountID int64) bool {
-	if s == nil {
+	if s == nil || s.ownerLost.Load() {
 		return false
 	}
 	s.mu.RLock()
@@ -672,6 +673,9 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 }
 
 func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) error {
+	if s == nil || s.ownerLost.Load() {
+		return errors.New("Browser Agent gateway ownership unavailable")
+	}
 	if s == nil || s.db == nil || conn == nil || len(s.identityHashKey) < 32 {
 		return errors.New("browser agent WebSocket service is not configured")
 	}
@@ -885,6 +889,10 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 	session.lastBeat.Store(time.Now().UnixNano())
 	s.mu.Lock()
 	old := s.sessions[accountID]
+	if s.ownerLost.Load() {
+		s.mu.Unlock()
+		return errors.New("Browser Agent gateway ownership lost")
+	}
 	s.sessions[accountID] = session
 	s.mu.Unlock()
 	if old != nil {
@@ -1223,7 +1231,7 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s == nil || accountID <= 0 || emit == nil {
+	if s == nil || s.ownerLost.Load() || accountID <= 0 || emit == nil {
 		return errors.New("invalid Browser Agent execution request")
 	}
 	s.mu.RLock()
@@ -1438,7 +1446,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		delete(session.pending, requestID)
 		session.pendingMu.Unlock()
 	}()
-	frame := browserAgentFrame{Type: "request", RequestID: requestID, OperationID: string(operation)}
+	frame := browserAgentFrame{Type: "request", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID, OperationID: string(operation)}
 	if len(body) > 0 {
 		frame.BodyBase64 = base64.StdEncoding.EncodeToString(body)
 	}
@@ -1455,11 +1463,11 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 			case "response":
 				event := chatgptbrowseragent.ResponseEvent{Type: response.EventType, Status: response.Status, Headers: response.Headers, Data: response.Data}
 				if err := chatgptbrowseragent.ConsumeResponse(&remaining, event.Data); err != nil {
-					_ = session.write(browserAgentFrame{Type: "cancel", RequestID: requestID})
+					_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 					return err
 				}
 				if err := emit(event); err != nil {
-					_ = session.write(browserAgentFrame{Type: "cancel", RequestID: requestID})
+					_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 					return err
 				}
 			case "result":
@@ -1469,7 +1477,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				return nil
 			}
 		case <-ctx.Done():
-			_ = session.write(browserAgentFrame{Type: "cancel", RequestID: requestID})
+			_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 			return ctx.Err()
 		case <-session.closed:
 			return errors.New("browser agent connection closed during request")

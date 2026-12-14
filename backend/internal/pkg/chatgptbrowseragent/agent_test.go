@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"reflect"
 	"strings"
 	"testing"
@@ -42,6 +43,9 @@ func TestProfileLockRejectsSymlink(t *testing.T) {
 	}
 	path := filepath.Join(root, ".agent.lock")
 	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink privilege unavailable")
+		}
 		t.Fatal(err)
 	}
 	if f, err := acquireProfileLock(path); err == nil {
@@ -52,7 +56,7 @@ func TestProfileLockRejectsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0644 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0644 {
 		t.Fatal("symlink target permissions changed")
 	}
 }
@@ -106,11 +110,14 @@ func TestEnsureProfileDirIsPrivateAndIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
 		t.Fatalf("profile permissions = %o, want 700", info.Mode().Perm())
 	}
 	link := filepath.Join(filepath.Dir(first), "linked")
 	if err := os.Symlink(t.TempDir(), link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink privilege unavailable")
+		}
 		t.Fatal(err)
 	}
 	if _, err := ensureProfileDir(root, "chromium", "linked"); err == nil {

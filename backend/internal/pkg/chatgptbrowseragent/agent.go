@@ -145,8 +145,8 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS != "linux" {
-		return nil, errors.New("ChatGPT Browser Agent currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		return nil, errors.New("ChatGPT Browser Agent unsupported platform")
 	}
 	root := config.ConfigRoot
 	if root == "" {
@@ -329,6 +329,25 @@ func ensureProfileDir(configRoot, browser, profile string) (string, error) {
 }
 
 func findBrowser(browser string) (string, error) {
+	if runtime.GOOS == "darwin" {
+		name := map[string]string{"chrome": "Google Chrome", "edge": "Microsoft Edge", "chromium": "Chromium"}[browser]
+		home, _ := os.UserHomeDir()
+		for _, root := range []string{"/Applications", filepath.Join(home, "Applications")} {
+			if path, err := exec.LookPath(filepath.Join(root, name+".app", "Contents", "MacOS", name)); err == nil {
+				return path, nil
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		name := map[string]string{"chrome": "Google/Chrome/Application/chrome.exe", "edge": "Microsoft/Edge/Application/msedge.exe", "chromium": "Chromium/Application/chrome.exe"}[browser]
+		for _, key := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+			if root := os.Getenv(key); filepath.IsAbs(root) {
+				if path, err := exec.LookPath(filepath.Join(root, name)); err == nil {
+					return path, nil
+				}
+			}
+		}
+	}
 	for _, name := range browserCommands[browser] {
 		if executable, err := exec.LookPath(name); err == nil {
 			return executable, nil

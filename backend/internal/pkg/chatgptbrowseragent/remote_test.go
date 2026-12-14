@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -67,7 +68,7 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("credential file mode = %04o, want 0600", info.Mode().Perm())
 	}
 	got, err := loadRemoteCredential(path, profileDir, "work_1")
@@ -83,7 +84,7 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadRemoteCredential(path, profileDir, "work_1"); err == nil {
+	if _, err := loadRemoteCredential(path, profileDir, "work_1"); runtime.GOOS != "windows" && err == nil {
 		t.Fatal("world-readable credential file was accepted")
 	}
 	if err := os.Chmod(path, 0600); err != nil {
@@ -119,5 +120,35 @@ func TestRemoteHandshakeErrorClassification(t *testing.T) {
 	legacy := remoteHandshakeError(remoteFrame{Type: "error", Error: "legacy server rejection"})
 	if !errors.Is(legacy, errRemoteUnknown) {
 		t.Fatalf("unknown errors must preserve credentials: %v", legacy)
+	}
+}
+
+func TestRestoreBoundLaunchSettings(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{ConfigRoot: root, Browser: "chrome", Profile: "work"}
+	dir, err := ensureProfileDir(root, cfg.Browser, cfg.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := RemoteConfig{GatewayURL: "wss://gateway.invalid/browser-agent/connect"}
+	cred := remoteCredential{
+		AgentID: "one", AgentToken: "fixture", ProfileID: "work", DeviceID: "device",
+		PublicKey: base64.RawURLEncoding.EncodeToString(pub), PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
+		Gateway: remote.GatewayURL, Settings: LaunchSettings{Browser: "chrome", Proxy: "http://localhost:9000"},
+	}
+	if err := saveRemoteCredential("", dir, cred); err != nil {
+		t.Fatal(err)
+	}
+	got, err := restoreProfile(cfg, remote)
+	if err != nil || got.Proxy != cred.Settings.Proxy {
+		t.Fatal("proxy not restored")
+	}
+	remote.GatewayURL = "wss://other.invalid/browser-agent/connect"
+	if _, err := restoreProfile(cfg, remote); err == nil {
+		t.Fatal("cross-gateway credential accepted")
 	}
 }

@@ -265,3 +265,19 @@ func TestBrowserResultWithoutMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserAgentRejectsSecondGateway(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mock.ExpectQuery("SELECT pg_try_advisory_lock").WillReturnRows(sqlmock.NewRows([]string{"held"}).AddRow(false))
+	svc := NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{}, []byte(strings.Repeat("k", 32)))
+	if err := svc.startSingleGateway(t.Context()); err == nil || !strings.Contains(err.Error(), "one replica") {
+		t.Fatal("second gateway not rejected before reconciliation")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

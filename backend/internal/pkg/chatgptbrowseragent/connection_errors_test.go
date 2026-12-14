@@ -88,3 +88,38 @@ func TestReconnectPolicyBoundsAndCooldown(t *testing.T) {
 		t.Fatal("invalidated session treated as stable")
 	}
 }
+
+func TestReconnectPolicyFallbackAndJitter(t *testing.T) {
+	config := RemoteConfig{ReconnectMin: time.Second, ReconnectMax: 30 * time.Second}
+	if err := normalizeReconnectConfig(&config); err != nil {
+		t.Fatal(err)
+	}
+	p := newReconnectPolicy(config)
+	delay, cooldown := p.failure(NewConnectionError(CodeRateLimited, nil, 0), false, boundedJitter)
+	if delay != config.ReconnectMax || cooldown {
+		t.Fatal("rate limiting without a server floor did not slow reconnect")
+	}
+	for i := 0; i < 100; i++ {
+		got := boundedJitter(time.Second, 2*time.Second)
+		if got < time.Second || got > 2*time.Second {
+			t.Fatal("jitter outside configured bounds")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- waitRemoteReconnect(ctx, nil, time.Hour)
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("cancellation lost")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backoff did not stop on cancellation")
+	}
+}

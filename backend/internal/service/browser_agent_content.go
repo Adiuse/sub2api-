@@ -45,7 +45,7 @@ func agentTextOnly(body []byte) bool {
 		switch token {
 		case json.Delim('['):
 			for d.More() {
-				if !walk(depth+1) {
+				if !walk(depth + 1) {
 					return false
 				}
 			}
@@ -89,7 +89,7 @@ func agentTextOnly(body []byte) bool {
 						}
 					}
 				default:
-					if !walk(depth+1) {
+					if !walk(depth + 1) {
 						return false
 					}
 				}

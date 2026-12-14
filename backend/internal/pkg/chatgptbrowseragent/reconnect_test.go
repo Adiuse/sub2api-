@@ -32,6 +32,7 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var attempts atomic.Int32
+	var rateLimitedAt atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{}
 		socket, err := upgrader.Upgrade(w, r, nil)
@@ -65,8 +66,12 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 			return
 		}
 		if step == 3 {
-			_ = socket.WriteJSON(remoteFrame{Type: "error", ErrorCode: "rate_limited"})
+			rateLimitedAt.Store(time.Now().UnixNano())
+			_ = socket.WriteJSON(remoteFrame{Type: "error", ErrorCode: CodeRateLimited, RetryAfterMS: 50})
 			return
+		}
+		if step == 4 && time.Since(time.Unix(0, rateLimitedAt.Load())) < 50*time.Millisecond {
+			t.Error("reconnect attempted before Retry-After")
 		}
 		frame.Type = "welcome"
 		if err := socket.WriteJSON(frame); err != nil {

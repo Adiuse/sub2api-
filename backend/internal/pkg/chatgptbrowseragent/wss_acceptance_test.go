@@ -135,7 +135,12 @@ func TestWSSAllErrorStages(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 					defer cancel()
-					err = runRemoteSession(ctx, agent, remote, &credential, paired, &remoteSessionHealth{})
+					terminal := tc.want == CodeCredentialRejected
+					if terminal {
+						err = runRemoteReconnectLoop(ctx, agent, remote, &credential, paired)
+					} else {
+						err = runRemoteSession(ctx, agent, remote, &credential, paired, &remoteSessionHealth{})
+					}
 					got := ClassifyConnectionError(err, CodeRetryable)
 					if got.Code != tc.want || strings.Contains(got.Error(), "private diagnostic") {
 						t.Fatalf("want %s, got %v", tc.want, got)
@@ -144,11 +149,11 @@ func TestWSSAllErrorStages(t *testing.T) {
 						t.Fatal("retry floor lost across wire")
 					}
 					_, statErr := os.Stat(defaultRemoteTokenFile(dir, "work"))
-					if (paired || stage == 2) && statErr != nil {
-						t.Fatal("durable credential disappeared before reconnect policy")
+					if !terminal && (paired || stage == 2) && statErr != nil {
+						t.Fatal("non-terminal failure removed durable credential")
 					}
-					if !paired && stage != 2 && !errors.Is(statErr, os.ErrNotExist) {
-						t.Fatal("initial rejected handshake persisted a credential")
+					if (terminal || (!paired && stage != 2)) && !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatal("credential was persisted after terminal rejection")
 					}
 				})
 			}

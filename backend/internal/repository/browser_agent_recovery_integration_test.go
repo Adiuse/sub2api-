@@ -1,0 +1,368 @@
+//go:build integration
+
+package repository
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/gorilla/websocket"
+	"github.com/lib/pq"
+	"github.com/stretchr/testify/require"
+)
+
+// Cut real TCP connections to the integration PostgreSQL server, not a SQL
+// mock. Other integration tests use a separate pool and remain unaffected.
+type browserAgentFaultDialer struct {
+	mu      sync.Mutex
+	blocked bool
+	sockets []net.Conn
+}
+
+func (d *browserAgentFaultDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d *browserAgentFaultDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, address)
+}
+
+func (d *browserAgentFaultDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	blocked := d.blocked
+	d.mu.Unlock()
+	if blocked {
+		return nil, errors.New("fixture database disconnected")
+	}
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.blocked {
+		_ = conn.Close()
+		return nil, errors.New("fixture database disconnected")
+	}
+	d.sockets = append(d.sockets, conn)
+	return conn, nil
+}
+
+func (d *browserAgentFaultDialer) setBlocked(blocked bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.blocked = blocked
+	if blocked {
+		for _, conn := range d.sockets {
+			_ = conn.Close()
+		}
+		d.sockets = nil
+	}
+}
+
+type recoveryWireFrame struct {
+	Type           string `json:"type"`
+	Protocol       int    `json:"protocol"`
+	AgentID        string `json:"agent_id"`
+	AccountID      int64  `json:"account_id"`
+	ProfileID      string `json:"profile_id"`
+	AgentToken     string `json:"agent_token"`
+	Nonce          string `json:"nonce"`
+	ExpectedUserID string `json:"expected_user_id"`
+	ErrorCode      string `json:"error_code"`
+	RequestID      string `json:"request_id"`
+	OperationID    string `json:"operation_id"`
+}
+
+type browserAgentRecoveryPeer struct {
+	key       ed25519.PrivateKey
+	public    ed25519.PublicKey
+	agentID   string
+	token     string
+	accountID int64
+}
+
+func (p *browserAgentRecoveryPeer) connect(t *testing.T, ctx context.Context, serverURL, pairingCode string) (*websocket.Conn, recoveryWireFrame) {
+	t.Helper()
+	deadline := time.Now().Add(25 * time.Second)
+	for {
+		conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(serverURL, "http"), nil)
+		if err == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			hello := map[string]any{
+				"type": "hello", "protocol": chatgptbrowseragent.BindingProtocol,
+				"profile_id": "work", "device_id": "fixture",
+				"public_key": base64.RawURLEncoding.EncodeToString(p.public),
+				"settings":   chatgptbrowseragent.LaunchSettings{Browser: "chrome"},
+			}
+			if pairingCode != "" {
+				hello["pairing_code"] = pairingCode
+			} else {
+				hello["agent_id"], hello["agent_token"] = p.agentID, p.token
+			}
+			if err = conn.WriteJSON(hello); err == nil {
+				var challenge recoveryWireFrame
+				err = conn.ReadJSON(&challenge)
+				if err == nil && (challenge.Type == "pair_challenge" || challenge.Type == "agent_challenge") {
+					return conn, challenge
+				}
+				if err == nil && challenge.Type == "error" && challenge.ErrorCode != chatgptbrowseragent.CodeRetryable {
+					_ = conn.Close()
+					t.Fatalf("unexpected terminal handshake code %q", challenge.ErrorCode)
+				}
+			}
+			_ = conn.Close()
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			t.Fatal("gateway never recovered its authenticated WSS handshake")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func readRecoveryFrame(t *testing.T, conn *websocket.Conn, want string) recoveryWireFrame {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	var frame recoveryWireFrame
+	require.NoError(t, conn.ReadJSON(&frame))
+	require.Equal(t, want, frame.Type)
+	return frame
+}
+
+func (p *browserAgentRecoveryPeer) authenticate(t *testing.T, conn *websocket.Conn, challenge recoveryWireFrame, pairing bool) {
+	t.Helper()
+	require.Equal(t, chatgptbrowseragent.BindingProtocol, challenge.Protocol)
+	require.Equal(t, p.accountID, challenge.AccountID)
+	require.Equal(t, "work", challenge.ProfileID)
+	if !pairing {
+		require.Equal(t, p.agentID, challenge.AgentID)
+	}
+	timestamp := time.Now().Unix()
+	message := strings.Join([]string{
+		"sub2api-browser-agent-proof-v1", challenge.AgentID, strconv.FormatInt(challenge.AccountID, 10),
+		challenge.ProfileID, challenge.Nonce, strconv.FormatInt(timestamp, 10),
+	}, "\n")
+	proofType, welcomeType := "agent_proof", "welcome"
+	if pairing {
+		proofType, welcomeType = "pair_proof", "paired"
+	}
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": proofType, "agent_id": challenge.AgentID, "nonce": challenge.Nonce,
+		"timestamp": timestamp, "signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(message))),
+	}))
+	welcome := readRecoveryFrame(t, conn, welcomeType)
+	require.Equal(t, chatgptbrowseragent.BindingProtocol, welcome.Protocol)
+	require.Equal(t, challenge.AgentID, welcome.AgentID)
+	require.Equal(t, p.accountID, welcome.AccountID)
+	require.Equal(t, "work", welcome.ProfileID)
+	if pairing {
+		require.NotEmpty(t, welcome.AgentToken)
+		p.agentID, p.token = welcome.AgentID, welcome.AgentToken
+	} else {
+		require.Empty(t, welcome.AgentToken)
+	}
+}
+
+func (p *browserAgentRecoveryPeer) identity(t *testing.T, ctx context.Context, svc *service.BrowserAgentService, conn *websocket.Conn, adminID int64, initial bool) {
+	t.Helper()
+	challenge := readRecoveryFrame(t, conn, "identity_challenge")
+	require.False(t, svc.IsAvailable(p.accountID), "handshake alone is not ready")
+	require.Equal(t, p.agentID, challenge.AgentID)
+	require.Equal(t, p.accountID, challenge.AccountID)
+	require.Equal(t, "work", challenge.ProfileID)
+	identity := "fixture-identity"
+	timestamp := time.Now().Unix()
+	encoded := base64.RawURLEncoding.EncodeToString([]byte(identity))
+	message := strings.Join([]string{
+		"sub2api-browser-agent-identity-v1", p.agentID, strconv.FormatInt(p.accountID, 10), "work",
+		challenge.Nonce, strconv.FormatInt(timestamp, 10), encoded, "", "",
+	}, "\n")
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": "identity", "agent_id": p.agentID, "account_id": p.accountID,
+		"profile_id": "work", "nonce": challenge.Nonce, "timestamp": timestamp,
+		"identity":  map[string]string{"id": identity},
+		"signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(message))),
+	}))
+	if initial {
+		readRecoveryFrame(t, conn, "identity_received")
+		require.False(t, svc.IsAvailable(p.accountID))
+		status, err := svc.Status(ctx, p.accountID, adminID)
+		require.NoError(t, err)
+		require.NotNil(t, status)
+		require.NotEmpty(t, status.IdentityFingerprint)
+		require.NoError(t, svc.ConfirmIdentity(ctx, p.accountID, adminID, status.IdentityFingerprint))
+	}
+	bind := readRecoveryFrame(t, conn, "bind")
+	require.False(t, svc.IsAvailable(p.accountID), "bind is not a ready acknowledgement")
+	require.Equal(t, identity, bind.ExpectedUserID)
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": "ready", "agent_id": p.agentID, "account_id": p.accountID,
+		"profile_id": "work", "nonce": bind.Nonce, "expected_user_id": identity,
+	}))
+	ack := readRecoveryFrame(t, conn, "ready_ack")
+	require.Equal(t, bind.Nonce, ack.Nonce)
+	require.Equal(t, p.agentID, ack.AgentID)
+	require.Equal(t, p.accountID, ack.AccountID)
+	require.Equal(t, "work", ack.ProfileID)
+	require.Eventually(t, func() bool { return svc.IsAvailable(p.accountID) }, 2*time.Second, 10*time.Millisecond)
+}
+
+func startBrowserRecoveryGateway(t *testing.T, db *sql.DB, repo service.AccountRepository) (*service.BrowserAgentService, *httptest.Server) {
+	t.Helper()
+	svc, err := service.ProvideBrowserAgentService(db, repo, nil)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = svc.ServeConnection(req.Context(), conn)
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Stop(ctx))
+		server.Close()
+	})
+	return svc, server
+}
+
+func assertRecoveredBrowserOperation(t *testing.T, ctx context.Context, svc *service.BrowserAgentService, peer *browserAgentRecoveryPeer, conn *websocket.Conn) {
+	t.Helper()
+	type result struct {
+		events []chatgptbrowseragent.ResponseEvent
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var got result
+		got.err = svc.Execute(ctx, peer.accountID, chatgptbrowseragent.OperationModelsList, nil, func(event chatgptbrowseragent.ResponseEvent) error {
+			got.events = append(got.events, event)
+			return nil
+		})
+		done <- got
+	}()
+	request := readRecoveryFrame(t, conn, "request")
+	require.Equal(t, string(chatgptbrowseragent.OperationModelsList), request.OperationID)
+	require.Equal(t, peer.agentID, request.AgentID)
+	require.Equal(t, peer.accountID, request.AccountID)
+	require.Equal(t, "work", request.ProfileID)
+	require.NoError(t, conn.WriteJSON(map[string]any{"type": "response", "request_id": request.RequestID, "event_type": "headers", "status": 200}))
+	require.NoError(t, conn.WriteJSON(map[string]any{"type": "response", "request_id": request.RequestID, "event_type": "chunk", "data": "{}"}))
+	require.NoError(t, conn.WriteJSON(map[string]any{"type": "result", "request_id": request.RequestID}))
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.Len(t, got.events, 2)
+		require.Equal(t, 200, got.events[0].Status)
+		require.Equal(t, "{}", got.events[1].Data)
+	case <-time.After(5 * time.Second):
+		t.Fatal("operation did not complete after recovery")
+	}
+}
+
+func TestBrowserAgentPostgresTransportOutageAndGatewayRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)))
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION", "1")
+	client := testEntClient(t)
+	admin := mustCreateUser(t, client, &service.User{Role: service.RoleAdmin})
+	account := mustCreateAccount(t, client, &service.Account{Name: "browser-recovery-fixture", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, _ = integrationDB.ExecContext(cleanupCtx, "DELETE FROM chatgpt_browser_agents WHERE account_id=$1", account.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1", account.ID)
+		_ = client.Account.DeleteOneID(account.ID).Exec(cleanupCtx)
+		_ = client.User.DeleteOneID(admin.ID).Exec(cleanupCtx)
+	})
+	dialer := &browserAgentFaultDialer{}
+	connector, err := pq.NewConnector(integrationDSN)
+	require.NoError(t, err)
+	connector.Dialer(dialer)
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(8)
+	faultClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = faultClient.Close() })
+	repo := NewAccountRepository(faultClient, db, nil)
+	require.NoError(t, repo.SetTempUnschedulable(ctx, account.ID, time.Now().Add(time.Hour), "fixture-quota"))
+	svc, server := startBrowserRecoveryGateway(t, db, repo)
+	pair, err := svc.CreatePairing(ctx, account.ID, "work", admin.ID, chatgptbrowseragent.LaunchSettings{Browser: "chrome"})
+	require.NoError(t, err)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	peer := &browserAgentRecoveryPeer{key: priv, public: pub, accountID: account.ID}
+	conn, challenge := peer.connect(t, ctx, server.URL, pair.Code)
+	defer func() { _ = conn.Close() }()
+	peer.authenticate(t, conn, challenge, true)
+	peer.identity(t, ctx, svc, conn, admin.ID, true)
+	current, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "fixture-quota", current.TempUnschedulableReason, "prior scheduler block must be restored")
+	require.NoError(t, repo.ClearTempUnschedulable(ctx, account.ID))
+	assertRecoveredBrowserOperation(t, ctx, svc, peer, conn)
+
+	// A second service must not obtain the advisory lock.
+	other, err := service.ProvideBrowserAgentService(db, repo, nil)
+	if err == nil {
+		_ = other.Stop(ctx)
+		t.Fatal("two gateways acquired the registry")
+	}
+
+	dialer.setBlocked(true)
+	defer dialer.setBlocked(false)
+	pingCtx, pingCancel := context.WithTimeout(ctx, time.Second)
+	require.Error(t, db.PingContext(pingCtx))
+	pingCancel()
+	require.Eventually(t, func() bool { return !svc.IsAvailable(account.ID) }, 15*time.Second, 50*time.Millisecond)
+	require.Error(t, svc.Execute(ctx, account.ID, chatgptbrowseragent.OperationModelsList, nil, func(chatgptbrowseragent.ResponseEvent) error { return nil }))
+	_ = conn.Close()
+	dialer.setBlocked(false)
+	recovered, challenge := peer.connect(t, ctx, server.URL, "")
+	defer func() { _ = recovered.Close() }()
+	peer.authenticate(t, recovered, challenge, false)
+	peer.identity(t, ctx, svc, recovered, admin.ID, false)
+	assertRecoveredBrowserOperation(t, ctx, svc, peer, recovered)
+	current, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Empty(t, current.TempUnschedulableReason)
+
+	// Recreate the real Gateway service and SQL registry, keeping the persisted
+	// device binding. This is a service restart, not a full server binary restart.
+	require.NoError(t, svc.Stop(ctx))
+	server.Close()
+	restarted, restartedServer := startBrowserRecoveryGateway(t, db, repo)
+	require.False(t, restarted.IsAvailable(account.ID))
+	reconnected, challenge := peer.connect(t, ctx, restartedServer.URL, "")
+	defer func() { _ = reconnected.Close() }()
+	peer.authenticate(t, reconnected, challenge, false)
+	peer.identity(t, ctx, restarted, reconnected, admin.ID, false)
+	assertRecoveredBrowserOperation(t, ctx, restarted, peer, reconnected)
+	require.NoError(t, restarted.Revoke(ctx, account.ID, admin.ID))
+	revoke := readRecoveryFrame(t, reconnected, "revoke")
+	require.Equal(t, peer.agentID, revoke.AgentID)
+	require.False(t, restarted.IsAvailable(account.ID))
+}

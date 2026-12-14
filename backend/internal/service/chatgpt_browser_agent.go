@@ -460,7 +460,9 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb)`, accountID, profileID, adminID, hash[:],
 		old.revoke()
 	}
 	if err := s.markAccountUnavailableUntil(ctx, accountID, "pairing_pending", expiresAt); err != nil {
-		_, _ = s.db.ExecContext(context.Background(), `
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.db.ExecContext(cleanupCtx, `
 DELETE FROM chatgpt_browser_agent_pairings
 WHERE account_id=$1 AND created_by_admin_id=$2
 `, accountID, adminID)

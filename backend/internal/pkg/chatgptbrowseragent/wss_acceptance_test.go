@@ -171,4 +171,23 @@ func TestActiveErrorScopeAndReadyAck(t *testing.T) {
 	if !errors.Is(remoteActiveError(welcome, welcome), errRemoteCredentialRejected) {
 		t.Fatal("scoped credential rejection not recognized")
 	}
+	ack := remoteFrame{Type: "ready_ack", AgentID: "agent", AccountID: 42, ProfileID: "work", Nonce: "nonce"}
+	if err := validateReadyAck(ack, welcome, "nonce"); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*remoteFrame){
+		func(f *remoteFrame) { f.AgentID = "other" },
+		func(f *remoteFrame) { f.AccountID++ },
+		func(f *remoteFrame) { f.ProfileID = "other" },
+		func(f *remoteFrame) { f.Nonce = "other" },
+	} {
+		bad := ack
+		mutate(&bad)
+		if !errors.Is(validateReadyAck(bad, welcome, "nonce"), errRemoteProtocol) {
+			t.Fatal("unbound ready acknowledgement accepted")
+		}
+	}
+	if !errors.Is(validateReadyAck(ack, welcome, ""), errRemoteProtocol) {
+		t.Fatal("replayed ready acknowledgement accepted")
+	}
 }

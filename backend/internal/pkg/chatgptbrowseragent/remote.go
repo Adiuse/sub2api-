@@ -415,10 +415,21 @@ func remoteHandshakeError(frame remoteFrame) error {
 // Once a session is bound, the error producer must identify that exact scope.
 // Missing or conflicting scope cannot trigger permanent credential deletion.
 func remoteActiveError(frame, welcome remoteFrame) error {
-	if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID {
+	if !remoteFrameMatchesScope(frame, welcome) {
 		return NewConnectionError(CodeUnknown, nil, 0)
 	}
 	return remoteHandshakeError(frame)
+}
+
+func remoteFrameMatchesScope(frame, welcome remoteFrame) bool {
+	return frame.AgentID == welcome.AgentID && frame.AccountID == welcome.AccountID && frame.ProfileID == welcome.ProfileID
+}
+
+func validateReadyAck(frame, welcome remoteFrame, nonce string) error {
+	if nonce == "" || frame.Nonce != nonce || !remoteFrameMatchesScope(frame, welcome) {
+		return errRemoteProtocol
+	}
+	return nil
 }
 
 func eraseRemoteCredential(path, dir string, credential *remoteCredential) error {
@@ -677,9 +688,8 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}
 			readyNonce = frame.Nonce
 		case "ready_ack":
-			if readyNonce == "" || frame.Nonce != readyNonce || frame.AgentID != welcome.AgentID ||
-				frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID {
-				return errRemoteProtocol
+			if err := validateReadyAck(frame, welcome, readyNonce); err != nil {
+				return err
 			}
 			readyNonce = ""
 			health.readyAt.Store(time.Now().UnixNano())

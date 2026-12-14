@@ -158,6 +158,12 @@ var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59
 
 type BrowserAgentService struct {
 	ownerLost       atomic.Bool
+	ownerMu         sync.Mutex
+	ownerUsers      sync.WaitGroup
+	ownerContext    context.Context
+	ownerCancel     context.CancelFunc
+	monitorCancel   context.CancelFunc
+	monitorDone     chan struct{}
 	db              *sql.DB
 	accountRepo     browserAgentAccountRepository
 	identityHashKey []byte
@@ -374,6 +380,12 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if s == nil || s.ownerLost.Load() || s.db == nil || s.accountRepo == nil {
 		return nil, errors.New("browser agent service is not configured")
 	}
+	ownedCtx, release, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx = ownedCtx
 	if len(s.identityHashKey) < 32 {
 		return nil, errors.New("configure BROWSER_AGENT_IDENTITY_HASH_KEY before pairing")
 	}
@@ -533,7 +545,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID,
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
-	live := status.Online && session != nil && session.adminID == adminID && session.agentID == status.AgentID && session.profileID == status.ProfileID
+	live := !s.ownerLost.Load() && status.Online && session != nil && session.adminID == adminID && session.agentID == status.AgentID && session.profileID == status.ProfileID
 	if live {
 		session.stateMu.Lock()
 		if time.Now().Before(session.confirmUntil) && len(identityHash) == sha256.Size &&
@@ -594,6 +606,12 @@ func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int
 	if s == nil || s.db == nil {
 		return errors.New("browser agent service is not configured")
 	}
+	ownedCtx, release, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = ownedCtx
 	identityFingerprint = strings.TrimSpace(identityFingerprint)
 	providedHash, decodeErr := hex.DecodeString(identityFingerprint)
 	if accountID <= 0 || adminID <= 0 || decodeErr != nil || len(providedHash) != sha256.Size {
@@ -632,6 +650,12 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	if s == nil || s.db == nil || accountID <= 0 || adminID <= 0 {
 		return errors.New("invalid Browser Agent revoke request")
 	}
+	ownedCtx, release, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = ownedCtx
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -682,18 +706,32 @@ func browserAgentConnectionErrorFrame(err error) browserAgentFrame {
 }
 
 func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) (serveErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var activeSession *browserAgentSession
+	var release func()
+	var stopClose func() bool
 	defer func() {
 		if serveErr != nil && activeSession == nil && conn != nil && ctx.Err() == nil {
 			_ = writeBrowserAgentFrame(conn, browserAgentConnectionErrorFrame(serveErr))
 		}
+		if stopClose != nil {
+			stopClose()
+		}
+		if release != nil {
+			release()
+		}
 	}()
-	if s == nil || s.ownerLost.Load() {
-		return errors.New("browser agent gateway ownership unavailable")
-	}
 	if s == nil || s.db == nil || conn == nil || len(s.identityHashKey) < 32 {
 		return errors.New("browser agent WebSocket service is not configured")
 	}
+	ownedCtx, done, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		return err
+	}
+	ctx, release = ownedCtx, done
+	stopClose = context.AfterFunc(ctx, func() { _ = conn.Close() })
 	conn.SetReadLimit(browserAgentMaxFrame)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	hello, err := readBrowserAgentFrame(conn)

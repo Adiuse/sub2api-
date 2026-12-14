@@ -57,41 +57,41 @@ func agentTextOnly(body []byte) bool {
 					return false
 				}
 				switch strings.ToLower(key) {
-			case "tools", "functions", "tool_calls", "attachments":
-				var entries []json.RawMessage
-				if d.Decode(&entries) != nil || len(entries) != 0 {
-					return false
-				}
-			case "response_format", "text":
-				// Schema metadata is validated by the compatibility parser.
-				var raw json.RawMessage
-				if d.Decode(&raw) != nil {
-					return false
-				}
-			case "function_call", "tool_choice", "tool_call_id", "parallel_tool_calls", "file", "files", "file_id", "file_data", "image_url", "image", "images", "audio", "video", "input_audio", "modalities":
-				return false
-			case "type", "role":
-				value, err := d.Token()
-				if err != nil {
-					return false
-				}
-				if strings.EqualFold(key, "role") {
-					switch value {
-					case "system", "developer", "user", "assistant":
-					default:
+				case "tools", "functions", "tool_calls", "attachments":
+					var entries []json.RawMessage
+					if d.Decode(&entries) != nil || len(entries) != 0 {
 						return false
 					}
-				} else {
-					switch value {
-					case "text", "message", "input_text", "output_text", "json_object", "json_schema":
-					default:
+				case "response_format", "text":
+					// Schema metadata is validated by the compatibility parser.
+					var raw json.RawMessage
+					if d.Decode(&raw) != nil {
 						return false
 					}
-				}
-			default:
-				if !walk(depth+1) {
+				case "function_call", "tool_choice", "tool_call_id", "parallel_tool_calls", "file", "files", "file_id", "file_data", "image_url", "image", "images", "audio", "video", "input_audio", "modalities":
 					return false
-				}
+				case "type", "role":
+					value, err := d.Token()
+					if err != nil {
+						return false
+					}
+					if strings.EqualFold(key, "role") {
+						switch value {
+						case "system", "developer", "user", "assistant":
+						default:
+							return false
+						}
+					} else {
+						switch value {
+						case "text", "message", "input_text", "output_text", "json_object", "json_schema":
+						default:
+							return false
+						}
+					}
+				default:
+					if !walk(depth+1) {
+						return false
+					}
 				}
 			}
 		default:

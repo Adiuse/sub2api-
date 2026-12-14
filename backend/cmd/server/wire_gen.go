@@ -695,6 +695,9 @@ func provideCleanup(
 			{"OpenAIWSPool", func() error {
 				if openAIGateway != nil {
 					openAIGateway.CloseOpenAIWSPool()
+					if agent := openAIGateway.BrowserAgent(); agent != nil {
+						return agent.Stop(ctx)
+					}
 				}
 				return nil
 			}},

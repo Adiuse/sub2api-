@@ -5,57 +5,185 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"log/slog"
 	"time"
 )
 
+const browserRegistryProbeInterval = 3 * time.Second
+
+// beginOwnershipUse registers a mutation/connection under the current owner
+// generation. Once ownership is lost, new mutations are refused and existing
+// contexts are canceled. WaitGroup.Add is serialized with the ownership fence.
+func (s *BrowserAgentService) beginOwnershipUse(ctx context.Context) (context.Context, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.ownerLost.Load() {
+		return nil, nil, errors.New("browser agent gateway ownership unavailable")
+	}
+	ownedCtx, cancel := context.WithCancel(ctx)
+	var stop func() bool
+	if s.ownerContext != nil {
+		stop = context.AfterFunc(s.ownerContext, cancel)
+	}
+	s.ownerUsers.Add(1)
+	return ownedCtx, func() {
+		if stop != nil {
+			stop()
+		}
+		cancel()
+		s.ownerUsers.Done()
+	}, nil
+}
+
+func (s *BrowserAgentService) fenceOwnership() {
+	s.ownerMu.Lock()
+	s.ownerLost.Store(true)
+	if s.ownerCancel != nil {
+		s.ownerCancel()
+	}
+	s.ownerMu.Unlock()
+	// Do not publish a new owner until all old WSS handshakes, active
+	// sessions and tracked admin mutations have completed their cleanup.
+	s.ownerUsers.Wait()
+}
+
+func discardBrowserRegistry(conn *sql.Conn) {
+	// Never return a session with an advisory lock to the shared pool.
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
+func (s *BrowserAgentService) acquireBrowserRegistry(ctx context.Context) (*sql.Conn, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(1937072741, 42004)").Scan(&acquired); err != nil {
+		discardBrowserRegistry(conn)
+		return nil, err
+	}
+	if !acquired {
+		discardBrowserRegistry(conn)
+		return nil, errors.New("another Browser Agent gateway owns this database, deploy exactly one replica")
+	}
+	if err := s.ReconcileStartup(ctx); err != nil {
+		discardBrowserRegistry(conn)
+		return nil, err
+	}
+	if !ownsBrowserRegistry(ctx, conn) {
+		discardBrowserRegistry(conn)
+		return nil, errors.New("browser agent ownership lost during reconciliation")
+	}
+	return conn, nil
+}
+
+func (s *BrowserAgentService) publishOwnership(ctx context.Context) bool {
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	s.ownerContext, s.ownerCancel = context.WithCancel(ctx)
+	s.ownerLost.Store(false)
+	return true
+}
+
 // The gateway is single-owner until cross-replica dispatch is implemented.
-// Never return a session with an advisory lock to the shared pool.
+// Initial startup rejects another owner; recovery waits for the same exclusive
+// PostgreSQL lock and never dispatches while it is absent.
 func (s *BrowserAgentService) startSingleGateway(ctx context.Context) error {
 	if s.db.Stats().MaxOpenConnections == 1 {
 		return errors.New("browser agent requires a second database connection for the gateway lock")
 	}
-	conn, err := s.db.Conn(ctx)
+	s.ownerLost.Store(true)
+	conn, err := s.acquireBrowserRegistry(ctx)
 	if err != nil {
 		return err
 	}
-	discard := func() {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		_ = conn.Close()
+	monitorCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.ownerMu.Lock()
+	s.monitorCancel, s.monitorDone = cancel, done
+	s.ownerMu.Unlock()
+	if !s.publishOwnership(monitorCtx) {
+		discardBrowserRegistry(conn)
+		cancel()
+		close(done)
+		return errors.New("browser agent ownership startup canceled")
 	}
-	var acquired bool
-	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(1937072741, 42004)").Scan(&acquired); err != nil {
-		discard()
-		return err
-	}
-	if !acquired {
-		discard()
-		return errors.New("another Browser Agent gateway owns this database, deploy exactly one replica")
-	}
-	if err := s.ReconcileStartup(ctx); err != nil {
-		discard()
-		return err
-	}
-	go func() {
-		defer discard()
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			if !ownsBrowserRegistry(conn) {
-				s.ownerLost.Store(true)
-				s.mu.RLock()
-				for _, session := range s.sessions {
-					session.close()
-				}
-				s.mu.RUnlock()
-				return
-			}
-		}
-	}()
+	go s.monitorBrowserRegistry(monitorCtx, conn, done)
 	return nil
 }
 
-func ownsBrowserRegistry(conn *sql.Conn) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *sql.Conn, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(browserRegistryProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.fenceOwnership()
+			if conn != nil {
+				discardBrowserRegistry(conn)
+			}
+			return
+		case <-ticker.C:
+		}
+		if conn != nil {
+			if ownsBrowserRegistry(ctx, conn) {
+				continue
+			}
+			slog.Warn("browser agent gateway ownership lost")
+			s.fenceOwnership()
+			discardBrowserRegistry(conn)
+			conn = nil
+		}
+		// A temporary outage is not permanent loss of the device credentials.
+		// Each recovery attempt has a deadline and performs startup reconciliation
+		// before enabling any connection.
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		recovered, err := s.acquireBrowserRegistry(attemptCtx)
+		cancel()
+		if err != nil {
+			slog.Info("browser agent gateway ownership recovery deferred")
+			continue
+		}
+		if !s.publishOwnership(ctx) {
+			discardBrowserRegistry(recovered)
+			continue
+		}
+		conn = recovered
+		slog.Info("browser agent gateway ownership recovered")
+	}
+}
+
+// Stop shuts down ownership monitoring and releases the dedicated SQL
+// connection before the application's SQL pool is closed.
+func (s *BrowserAgentService) Stop(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.ownerMu.Lock()
+	cancel, done := s.monitorCancel, s.monitorDone
+	s.ownerMu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func ownsBrowserRegistry(parent context.Context, conn *sql.Conn) bool {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	var held bool
 	err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks

@@ -150,7 +150,7 @@ func readRecoveryFrame(t *testing.T, conn *websocket.Conn, want string) recovery
 	return frame
 }
 
-func (p *browserAgentRecoveryPeer) authenticate(t *testing.T, conn *websocket.Conn, challenge recoveryWireFrame, pairing bool) {
+func (p *browserAgentRecoveryPeer) sendProof(t *testing.T, conn *websocket.Conn, challenge recoveryWireFrame, pairing bool) {
 	t.Helper()
 	require.Equal(t, chatgptbrowseragent.BindingProtocol, challenge.Protocol)
 	require.Equal(t, p.accountID, challenge.AccountID)
@@ -163,31 +163,48 @@ func (p *browserAgentRecoveryPeer) authenticate(t *testing.T, conn *websocket.Co
 		"sub2api-browser-agent-proof-v1", challenge.AgentID, strconv.FormatInt(challenge.AccountID, 10),
 		challenge.ProfileID, challenge.Nonce, strconv.FormatInt(timestamp, 10),
 	}, "\n")
-	proofType, welcomeType := "agent_proof", "welcome"
+	proofType := "agent_proof"
 	if pairing {
-		proofType, welcomeType = "pair_proof", "paired"
+		proofType = "pair_proof"
 	}
 	require.NoError(t, conn.WriteJSON(map[string]any{
 		"type": proofType, "agent_id": challenge.AgentID, "nonce": challenge.Nonce,
 		"timestamp": timestamp, "signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(message))),
 	}))
+}
+
+func (p *browserAgentRecoveryPeer) receiveOffer(t *testing.T, conn *websocket.Conn, challenge recoveryWireFrame) recoveryWireFrame {
+	t.Helper()
+	offer := readRecoveryFrame(t, conn, "credential_offer")
+	require.Equal(t, challenge.AgentID, offer.AgentID)
+	require.Equal(t, challenge.Nonce, offer.Nonce)
+	require.NotEmpty(t, offer.AgentToken)
+	return offer
+}
+
+func (p *browserAgentRecoveryPeer) sendReceipt(t *testing.T, conn *websocket.Conn, offer recoveryWireFrame) {
+	t.Helper()
+	p.agentID, p.token = offer.AgentID, offer.AgentToken
+	timestamp := time.Now().Unix()
+	message := strings.Join([]string{
+		"sub2api-browser-agent-proof-v1", offer.AgentID, strconv.FormatInt(offer.AccountID, 10),
+		offer.ProfileID, chatgptbrowseragent.CredentialReceiptNonce(offer.Nonce, offer.AgentToken), strconv.FormatInt(timestamp, 10),
+	}, "\n")
+	require.NoError(t, conn.WriteJSON(map[string]any{
+		"type": "credential_saved", "protocol": chatgptbrowseragent.BindingProtocol,
+		"agent_id": offer.AgentID, "account_id": offer.AccountID, "profile_id": offer.ProfileID,
+		"nonce": offer.Nonce, "timestamp": timestamp,
+		"signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(message))),
+	}))
+}
+
+func (p *browserAgentRecoveryPeer) authenticate(t *testing.T, conn *websocket.Conn, challenge recoveryWireFrame, pairing bool) {
+	t.Helper()
+	p.sendProof(t, conn, challenge, pairing)
+	welcomeType := "welcome"
 	if pairing {
-		offer := readRecoveryFrame(t, conn, "credential_offer")
-		require.Equal(t, challenge.AgentID, offer.AgentID)
-		require.Equal(t, challenge.Nonce, offer.Nonce)
-		require.NotEmpty(t, offer.AgentToken)
-		p.agentID, p.token = offer.AgentID, offer.AgentToken
-		timestamp = time.Now().Unix()
-		receiptMessage := strings.Join([]string{
-			"sub2api-browser-agent-proof-v1", offer.AgentID, strconv.FormatInt(offer.AccountID, 10),
-			offer.ProfileID, chatgptbrowseragent.CredentialReceiptNonce(offer.Nonce, offer.AgentToken), strconv.FormatInt(timestamp, 10),
-		}, "\n")
-		require.NoError(t, conn.WriteJSON(map[string]any{
-			"type": "credential_saved", "protocol": chatgptbrowseragent.BindingProtocol,
-			"agent_id": offer.AgentID, "account_id": offer.AccountID, "profile_id": offer.ProfileID,
-			"nonce": offer.Nonce, "timestamp": timestamp,
-			"signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(p.key, []byte(receiptMessage))),
-		}))
+		p.sendReceipt(t, conn, p.receiveOffer(t, conn, challenge))
+		welcomeType = "paired"
 	}
 	welcome := readRecoveryFrame(t, conn, welcomeType)
 	require.Equal(t, chatgptbrowseragent.BindingProtocol, welcome.Protocol)
@@ -328,9 +345,36 @@ func TestBrowserAgentPostgresTransportOutageAndGatewayRestart(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	peer := &browserAgentRecoveryPeer{key: priv, public: pub, accountID: account.ID}
-	conn, challenge := peer.connect(t, ctx, server.URL, pair.Code)
+	// Disconnect after the offer, before the durable receipt. Neither the
+	// device row nor intent consumption is allowed to occur.
+	abandoned, challenge := peer.connect(t, ctx, server.URL, pair.Code)
+	peer.sendProof(t, abandoned, challenge, true)
+	_ = peer.receiveOffer(t, abandoned, challenge)
+	require.NoError(t, abandoned.Close())
+	var registered, pending bool
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
+       EXISTS(SELECT 1 FROM chatgpt_browser_agent_pairings WHERE account_id=$1)
+`, account.ID).Scan(&registered, &pending))
+	require.False(t, registered)
+	require.True(t, pending)
+
+	// A successful receipt commits both SQL changes. Simulate losing the
+	// commit acknowledgement by reconnecting without reading it.
+	unacknowledged, challenge := peer.connect(t, ctx, server.URL, pair.Code)
+	peer.sendProof(t, unacknowledged, challenge, true)
+	peer.sendReceipt(t, unacknowledged, peer.receiveOffer(t, unacknowledged, challenge))
+	require.Eventually(t, func() bool {
+		err := db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
+       EXISTS(SELECT 1 FROM chatgpt_browser_agent_pairings WHERE account_id=$1)
+`, account.ID).Scan(&registered, &pending)
+		return err == nil && registered && !pending
+	}, 5*time.Second, 25*time.Millisecond)
+	require.NoError(t, unacknowledged.Close())
+	conn, challenge := peer.connect(t, ctx, server.URL, "")
 	defer func() { _ = conn.Close() }()
-	peer.authenticate(t, conn, challenge, true)
+	peer.authenticate(t, conn, challenge, false)
 	peer.identity(t, ctx, svc, conn, admin.ID, true)
 	current, err := repo.GetByID(ctx, account.ID)
 	require.NoError(t, err)
@@ -374,8 +418,33 @@ func TestBrowserAgentPostgresTransportOutageAndGatewayRestart(t *testing.T) {
 	peer.authenticate(t, reconnected, challenge, false)
 	peer.identity(t, ctx, restarted, reconnected, admin.ID, false)
 	assertRecoveredBrowserOperation(t, ctx, restarted, peer, reconnected)
+	// A revoke must fence an in-flight reconnect proof and terminate a
+	// request already admitted by the old session.
+	stale, staleChallenge := peer.connect(t, ctx, restartedServer.URL, "")
+	defer func() { _ = stale.Close() }()
+	activeDone := make(chan error, 1)
+	go func() {
+		activeDone <- restarted.Execute(ctx, account.ID, chatgptbrowseragent.OperationModelsList, nil, func(chatgptbrowseragent.ResponseEvent) error {
+			return errors.New("unexpected event during revocation")
+		})
+	}()
+	_ = readRecoveryFrame(t, reconnected, "request")
 	require.NoError(t, restarted.Revoke(ctx, account.ID, admin.ID))
 	revoke := readRecoveryFrame(t, reconnected, "revoke")
 	require.Equal(t, peer.agentID, revoke.AgentID)
 	require.False(t, restarted.IsAvailable(account.ID))
+	select {
+	case err := <-activeDone:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("revocation did not terminate active request")
+	}
+	peer.sendProof(t, stale, staleChallenge, false)
+	rejected := readRecoveryFrame(t, stale, "error")
+	require.Equal(t, chatgptbrowseragent.CodeCredentialRejected, rejected.ErrorCode)
+	require.False(t, restarted.IsAvailable(account.ID))
+	require.Error(t, restarted.Execute(ctx, account.ID, chatgptbrowseragent.OperationModelsList, nil, func(chatgptbrowseragent.ResponseEvent) error { return nil }))
+	current, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Empty(t, current.TempUnschedulableReason, "stale execution must not restore a revoked block")
 }

@@ -138,6 +138,7 @@ type browserAgentSession struct {
 	closed              chan struct{}
 	closeOnce           sync.Once
 	ready               atomic.Bool
+	revoked             atomic.Bool
 	lastBeat            atomic.Int64
 }
 
@@ -573,16 +574,23 @@ func (s *BrowserAgentService) HasBinding(ctx context.Context, accountID int64) (
 	if s == nil || s.db == nil || accountID <= 0 {
 		return false, nil
 	}
+	ownedCtx, release, ownershipErr := s.beginOwnershipUse(ctx)
+	if ownershipErr == nil {
+		defer release()
+		ctx = ownedCtx
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var exists bool
+	var registered bool
+	var pairingExpiry sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
-    OR EXISTS(SELECT 1 FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND expires_at>NOW())`, accountID).Scan(&exists)
+SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
+       (SELECT expires_at FROM chatgpt_browser_agent_pairings WHERE account_id=$1 AND expires_at>NOW())`, accountID).Scan(&registered, &pairingExpiry)
 	if err != nil {
 		return false, err
 	}
-	if s.ownerLost.Load() {
+	exists := registered || pairingExpiry.Valid
+	if ownershipErr != nil || s.ownerLost.Load() {
 		return exists, nil
 	}
 	if !exists {
@@ -590,6 +598,12 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
 			return false, fmt.Errorf("restore account scheduling after an expired or revoked Browser Agent pairing: %w", err)
 		}
 		return false, nil
+	}
+	if !registered {
+		if err := s.markAccountUnavailableUntil(ctx, accountID, "pairing_pending", pairingExpiry.Time); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if !browserSessionAvailable(s.sessions[accountID]) {
 		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline_or_not_ready"); err != nil {
@@ -698,6 +712,7 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	}
 	session := s.sessions[accountID]
 	if session != nil && session.adminID == adminID {
+		session.revoked.Store(true)
 		session.ready.Store(false)
 		delete(s.sessions, accountID)
 	} else {
@@ -1391,11 +1406,9 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 		return errors.New("browser agent gateway ownership lost")
 	}
 	if !browserSessionAvailable(session) {
-		err := s.markAccountUnavailable(ctx, accountID, "agent_offline")
+		// HasBinding and the session lifecycle own scheduler mutations.
+		// A stale dispatch after Revoke must not recreate a removed block.
 		s.mu.RUnlock()
-		if err != nil {
-			return fmt.Errorf("exclude offline Browser Agent account from scheduling: %w", err)
-		}
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
 	s.mu.RUnlock()
@@ -1617,7 +1630,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				return errors.New("browser agent connection closed during request")
 			default:
 			}
-			if !ok {
+			if !ok || session.revoked.Load() {
 				return errors.New("browser agent connection closed during request")
 			}
 			switch response.Type {
@@ -1672,6 +1685,7 @@ func (session *browserAgentSession) observe(id string, hash []byte, nonce string
 }
 
 func (session *browserAgentSession) revoke() {
+	session.revoked.Store(true)
 	session.ready.Store(false)
 	_ = session.write(browserAgentFrame{Type: "revoke", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID})
 	session.close()

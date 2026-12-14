@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,5 +290,101 @@ func TestActiveErrorValidationPrecedesMutation(t *testing.T) {
 		if got := ClassifyConnectionError(applyRemoteActiveError(bad, welcome, health, func() { invalidations++ }), CodeUnknown); string(got.Code) != code || invalidations != 1 || health.readyAt.Load() != 0 {
 			t.Fatal("valid identity error did not suspend readiness")
 		}
+	}
+}
+
+func TestRemotePairingReceiptRecovery(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	credential := remoteCredential{ProfileID: "work", DeviceID: "fixture", PublicKey: base64.RawURLEncoding.EncodeToString(pub), PrivateKey: base64.RawURLEncoding.EncodeToString(priv)}
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var hello remoteFrame
+		if err := conn.ReadJSON(&hello); err != nil {
+			t.Error(err)
+			return
+		}
+		step := attempts.Add(1)
+		if step == 2 {
+			if hello.AgentID != "first" || hello.AgentToken != "token-one" || hello.PairingCode != "" {
+				t.Error("pending credential not retried first")
+			}
+			_ = conn.WriteJSON(remoteFrame{Type: "error", ErrorCode: CodeCredentialRejected})
+			return
+		}
+		challenge := remoteFrame{Type: "pair_challenge", Protocol: BindingProtocol, AgentID: "first", AccountID: 42, ProfileID: "work", Nonce: "nonce", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+		token := "token-one"
+		if step >= 3 {
+			challenge.AgentID, token = "second", "token-two"
+		}
+		if step == 4 {
+			challenge.Type = "agent_challenge"
+			if hello.AgentID != challenge.AgentID || hello.AgentToken != token || hello.PairingCode != "" {
+				t.Error("committed credential not recovered")
+			}
+		} else if (step != 1 && step != 3) || hello.PairingCode != "pair-code" || hello.AgentToken != "" {
+			t.Error("unexpected pairing attempt")
+			return
+		}
+		if err := conn.WriteJSON(challenge); err != nil {
+			t.Error(err)
+			return
+		}
+		var proof remoteFrame
+		if err := conn.ReadJSON(&proof); err != nil {
+			t.Error(err)
+			return
+		}
+		if step == 4 {
+			challenge.Type = "welcome"
+			if err := conn.WriteJSON(challenge); err != nil {
+				t.Error(err)
+				return
+			}
+			challenge.Type = "revoke"
+			_ = conn.WriteJSON(challenge)
+			return
+		}
+		offer := challenge
+		offer.Type, offer.AgentToken = "credential_offer", token
+		if err := conn.WriteJSON(offer); err != nil {
+			t.Error(err)
+			return
+		}
+		var receipt remoteFrame
+		if err := conn.ReadJSON(&receipt); err != nil {
+			t.Error(err)
+			return
+		}
+		saved, err := loadRemoteCredential("", dir, "work")
+		sig, sigErr := base64.RawURLEncoding.DecodeString(receipt.Signature)
+		if err != nil || !saved.Pending || saved.AgentToken != token || saved.AgentID != offer.AgentID || sigErr != nil || receipt.Type != "credential_saved" ||
+			!ed25519.Verify(pub, remoteProofMessage(offer.AgentID, offer.AccountID, offer.ProfileID, CredentialReceiptNonce(offer.Nonce, token), receipt.Timestamp), sig) {
+			t.Error("receipt preceded durable save or was not bound to offer")
+		}
+		// First attempt is not committed; third is committed but loses its ack.
+	}))
+	defer server.Close()
+	agent := &Agent{config: Config{Profile: "work"}, deviceID: "fixture", profileDir: dir, done: make(chan struct{})}
+	remote := RemoteConfig{GatewayURL: "ws" + strings.TrimPrefix(server.URL, "http"), PairingCode: "pair-code", ReconnectMin: time.Millisecond, ReconnectMax: 10 * time.Millisecond, ReconnectCooldown: 10 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = runRemoteReconnectLoop(ctx, agent, remote, &credential, false)
+	if !errors.Is(err, errRemoteCredentialRejected) || attempts.Load() != 4 || credential != (remoteCredential{}) {
+		t.Fatalf("pairing recovery failed after %d attempts: %v", attempts.Load(), err)
+	}
+	if _, err := os.Stat(defaultRemoteTokenFile(dir, "work")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("revocation retained credential")
 	}
 }

@@ -132,9 +132,9 @@ Before pairing, generate 32 random bytes once with `openssl rand -base64 32`. Pu
 
 A 403 blocks routing. Complete the challenge in the paired profile and explicitly confirm the newly observed account within two minutes. Reconnect to refresh an expired observation. Binding checks session, profile and catalog again. The catalog cannot prove a conversation-specific challenge is resolved. Another 403 blocks the account again. Internal endpoints have no stability guarantee. Test fixtures are synthetic and must be checked against authorized sanitized responses before rollout. Never store raw sessions, tokens or cookies in fixtures.
 
-## Binding protocol 3
+## Binding protocol 5
 
-Deploy the Gateway and Agent together. The typed operation contract stays at v1. The WSS hello and proof challenge now require protocol 3. A legacy peer must be upgraded before pairing. A mismatch does not revoke a stored credential. Each bind now requires a fresh, scoped ready response within two minutes. A missing, expired, cross-profile or replayed reply fails closed. A profile exit notification is best effort. Network loss without notification is reported as an offline Agent.
+Deploy the Gateway and Agent together. The typed operation contract stays at v1. The WSS hello and proof challenge now require protocol 5. A legacy peer must be upgraded before pairing. A mismatch does not revoke a stored credential. Each bind now requires a fresh, scoped ready response within two minutes. A missing, expired, cross-profile or replayed reply fails closed. A profile exit notification is best effort. Network loss without notification is reported as an offline Agent.
 
 The [phase 1 and 2 audit](pr4-phase12-audit-fa.md) lists the evidence and remaining live checks.
 
@@ -178,7 +178,7 @@ On staging set STAGING_BASE to the private proxy URL ending in /v1 and inject ST
 
 ## Phase 4 deployment and verification
 
-**Upgrade boundary.** Deploy Agent and Gateway together. Protocol 3 scopes request and cancel frames to Agent, account and profile. Before upgrading drain traffic and revoke legacy devices with the old Agent online. Pair again one at a time after upgrade. Credentials now persist the normalized Gateway URL and launch settings, checked before browser startup. Windows credentials use current-user DPAPI. Use a private, local user config directory and restrict it to the interactive user. Never share profiles or use a network drive.
+**Upgrade boundary.** Deploy Agent and Gateway together. Protocol 5 scopes request and cancel frames to Agent, account and profile. Before upgrading drain traffic and revoke legacy devices with the old Agent online. Pair again one at a time after upgrade. Credentials now persist the normalized Gateway URL and launch settings, checked before browser startup. Windows credentials use current-user DPAPI. Use a private, local user config directory and restrict it to the interactive user. Never share profiles or use a network drive.
 
 **S1.** Pair each profile separately using the panel prompt and the default credential location. Stop each foreground Agent before starting the supervisor. For profiles using the same browser and gateway:
 
@@ -201,3 +201,7 @@ python3 scripts/browser-agent-service.py remove
 Use a new binary path for controlled upgrades. Verify --version and both profiles after restarting the graphical session. Re-run upgrade with the previous version to roll back only if protocol and credentials match. Remove leaves profile data intact. Revoke separately before decommissioning. The service control directory is ~/.sub2api-agent. Check permissions, shutdown, revocation, crash recovery and browser discovery separately on each OS.
 
 **S4.** Contract V2 is a staging interface only. Each manifest binds the agent, account, profile, request, exact length, SHA-256 and MIME to one operation. Only bounded in-memory buffers (8 MiB, 64 KiB chunks) are staged. Consumers must discard partial output on cancellation. MIME sniffing cannot validate full media syntax. No file path or temporary file is accepted. No upstream media operation is enabled. Test a mixed text/image request and a tool request on both chat and Responses through the bound Gateway and Open WebUI. Require HTTP 400 before dispatch and verify no partial text reaches the browser. Confirm plain text still succeeds.
+
+### Durable pairing receipt (protocol 5)
+
+After device proof, the Gateway sends a credential offer scoped to the handshake. The Agent stores the private device credential, synchronizes the file and performs a durable replacement before signing the receipt. The Gateway verifies the receipt and commits the token hash and one-time intent consumption in the same transaction. The final paired acknowledgement contains no token. If the acknowledgement is lost after commit, reconnect uses the saved credential. If the receipt or transaction fails before commit, no registered orphan is created; a running Agent can retry the still-valid original pairing intent after definitive rejection of the pending token. After process exit, an uncommitted intent may require entering a valid pairing code again. A revoked or expired intent is never reused successfully. Upgrade both peers together; keep the existing private credential and browser profile unless explicitly revoking. The receipt confirms the trusted Agent's durable-write path, not physical storage hardware behavior.

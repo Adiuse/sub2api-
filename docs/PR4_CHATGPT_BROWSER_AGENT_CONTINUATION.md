@@ -275,7 +275,7 @@ The selected account's transport mode must be checked before dispatch. Do not fa
 Define a versioned protocol over outbound WSS. At minimum it must include:
 
 - authenticated Agent registration and device identity;
-- explicit pairing and revocation;
+- explicit pairing and revocation; protocol 5 commits pairing only after a scoped signed receipt for the durable local credential write, and does not persist raw device tokens;
 - Agent and profile capability/status reporting;
 - account/profile binding identifiers that are not credentials;
 - request ID and account/profile routing;

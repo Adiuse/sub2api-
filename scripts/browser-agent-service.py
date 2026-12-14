@@ -77,7 +77,10 @@ def main():
         args.extend(['--profile', p])
     path, data, start, end = service(sys.platform, args)
     if opts.action == 'preview':
-        print(data.decode())
+        # UTF-8 output must not depend on the Windows pipe code page.
+        sys.stdout.buffer.write(data)
+        if not data.endswith(b'\n'):
+            sys.stdout.buffer.write(b'\n')
         return
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if opts.action in ('remove', 'upgrade'):

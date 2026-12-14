@@ -89,7 +89,7 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 	}))
 	defer server.Close()
 	agent := &Agent{config: Config{Profile: "work"}, deviceID: "fixture", profileDir: dir, done: make(chan struct{})}
-	remote := RemoteConfig{GatewayURL: "ws" + strings.TrimPrefix(server.URL, "http"), ReconnectMin: time.Millisecond, ReconnectMax: 10 * time.Millisecond}
+	remote := RemoteConfig{GatewayURL: "ws" + strings.TrimPrefix(server.URL, "http"), ReconnectMin: time.Millisecond, ReconnectMax: 10 * time.Millisecond, ReconnectCooldown: 10 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	err = runRemoteReconnectLoop(ctx, agent, remote, &credential, true)

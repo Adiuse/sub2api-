@@ -21,7 +21,7 @@ export function validLaunch(profile: string, s: LaunchSettings): boolean {
 
 export function launchCommand(origin: string, profile: string, s: LaunchSettings, pair: boolean): string {
   if (!validLaunch(profile, s)) return ''
-  const quote = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'"
+  const quote = (v: string) => "'" + v.replace(/'/g, "'\\''") + "'"
   const args = ['./chatgpt-browser-agent', '--gateway-url', quote(origin), '--browser', s.browser, '--profile', profile]
   for (const [flag, value] of [['user-agent', s.user_agent], ['locale', s.locale], ['timezone', s.timezone], ['browser-proxy', s.proxy]]) {
     if (value) args.push('--' + flag, quote(value))

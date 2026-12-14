@@ -1,0 +1,124 @@
+package chatgptbrowseragent
+
+import (
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// ConnectionErrorCode is the shared Gateway/Agent WSS error contract.
+type ConnectionErrorCode string
+
+const (
+	CodeCredentialRejected   = "credential_rejected"
+	CodeRetryable            = "retryable"
+	CodeIdentityMismatch     = "identity_mismatch"
+	CodeInteractionRequired  = "interaction_required"
+	CodeProtocolIncompatible = "protocol_incompatible"
+	CodeRateLimited          = "rate_limited"
+	CodeUnknown              = "unknown"
+)
+
+// ConnectionError retains the cause without exposing its text on the wire.
+type ConnectionError struct {
+	Code       ConnectionErrorCode
+	RetryAfter time.Duration
+	Cause      error
+}
+
+func (e *ConnectionError) Error() string { return "browser agent connection: " + string(e.Code) }
+func (e *ConnectionError) Unwrap() error { return e.Cause }
+
+func (e *ConnectionError) Is(target error) bool {
+	switch e.Code {
+	case CodeCredentialRejected:
+		return target == errRemoteCredentialRejected
+	case CodeIdentityMismatch:
+		return target == ErrIdentityMismatch
+	case CodeInteractionRequired:
+		return target == ErrUpstreamInteractionRequired
+	case CodeProtocolIncompatible:
+		return target == errRemoteProtocol
+	case CodeUnknown:
+		return target == errRemoteUnknown
+	default:
+		return false
+	}
+}
+
+func NewConnectionError(code ConnectionErrorCode, cause error, retryAfter time.Duration) *ConnectionError {
+	switch code {
+	case CodeCredentialRejected, CodeRetryable, CodeIdentityMismatch, CodeInteractionRequired, CodeProtocolIncompatible, CodeRateLimited, CodeUnknown:
+	default:
+		code = CodeUnknown
+	}
+	return &ConnectionError{Code: code, Cause: cause, RetryAfter: max(0, retryAfter)}
+}
+
+// ClassifyConnectionError never infers credential rejection from transport
+// failures, remote text, HTTP status or an unknown error code.
+func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *ConnectionError {
+	var typed *ConnectionError
+	if errors.As(err, &typed) {
+		return NewConnectionError(typed.Code, err, typed.RetryAfter)
+	}
+	var networkErr net.Error
+	var closeErr *websocket.CloseError
+	switch {
+	case errors.Is(err, errRemoteCredentialRejected):
+		return NewConnectionError(CodeCredentialRejected, err, 0)
+	case errors.Is(err, ErrIdentityMismatch):
+		return NewConnectionError(CodeIdentityMismatch, err, 0)
+	case errors.Is(err, ErrUpstreamInteractionRequired):
+		return NewConnectionError(CodeInteractionRequired, err, 0)
+	case errors.Is(err, errRemoteProtocol):
+		return NewConnectionError(CodeProtocolIncompatible, err, 0)
+	case errors.Is(err, errRemoteUnknown):
+		return NewConnectionError(CodeUnknown, err, 0)
+	case errors.As(err, &networkErr), errors.As(err, &closeErr), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return NewConnectionError(CodeRetryable, err, 0)
+	default:
+		return NewConnectionError(fallback, err, 0)
+	}
+}
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		const limit = int64((1<<63 - 1) / int64(time.Second))
+		return time.Duration(min(max(seconds, 0), limit)) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
+}
+
+func retryAfterFromMillis(ms int64) time.Duration {
+	const limit = int64((1<<63 - 1) / int64(time.Millisecond))
+	return time.Duration(min(max(ms, 0), limit)) * time.Millisecond
+}
+
+func classifyDialError(response *http.Response, cause error, now time.Time) *ConnectionError {
+	if response == nil {
+		return ClassifyConnectionError(cause, CodeRetryable)
+	}
+	delay := parseRetryAfter(response.Header.Get("Retry-After"), now)
+	switch {
+	case response.StatusCode == http.StatusTooManyRequests:
+		return NewConnectionError(CodeRateLimited, cause, delay)
+	case response.StatusCode == http.StatusUpgradeRequired:
+		return NewConnectionError(CodeProtocolIncompatible, cause, 0)
+	case response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500:
+		return NewConnectionError(CodeRetryable, cause, delay)
+	default:
+		// An intermediary can return 401/403 without verifying a device token.
+		return NewConnectionError(CodeUnknown, cause, delay)
+	}
+}

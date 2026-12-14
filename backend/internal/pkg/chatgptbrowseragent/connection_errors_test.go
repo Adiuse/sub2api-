@@ -1,0 +1,90 @@
+package chatgptbrowseragent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestSharedConnectionClassification(t *testing.T) {
+	cause := errors.New("private diagnostic")
+	for _, code := range []string{CodeCredentialRejected, CodeRetryable, CodeIdentityMismatch, CodeInteractionRequired, CodeProtocolIncompatible, CodeRateLimited, CodeUnknown, "", "future"} {
+		want := code
+		if want == "" || want == "future" {
+			want = CodeUnknown
+		}
+		err := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: code, Error: cause.Error(), RetryAfterMS: 2000})
+		got := ClassifyConnectionError(fmt.Errorf("wrapped: %w", err), CodeRetryable)
+		if string(got.Code) != want || got.RetryAfter != 2*time.Second || got.Error() == cause.Error() {
+			t.Fatalf("code %q: %v", code, got)
+		}
+	}
+	for _, cause := range []error{&net.DNSError{IsTimeout: true}, &websocket.CloseError{Code: websocket.CloseAbnormalClosure}, context.DeadlineExceeded} {
+		got := ClassifyConnectionError(cause, CodeUnknown)
+		if got.Code != CodeRetryable || !errors.Is(got, cause) {
+			t.Fatalf("transport cause lost: %v", got)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, status := range []int{401, 403, 429, 503, 426} {
+		res := &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"15"}}}
+		got := classifyDialError(res, cause, now)
+		want := map[int]ConnectionErrorCode{401: CodeUnknown, 403: CodeUnknown, 429: CodeRateLimited, 503: CodeRetryable, 426: CodeProtocolIncompatible}[status]
+		if got.Code != want || !errors.Is(got, cause) {
+			t.Fatalf("HTTP %d: %v", status, got)
+		}
+		if status == 429 && got.RetryAfter != 15*time.Second {
+			t.Fatal("missing HTTP retry floor")
+		}
+	}
+	if parseRetryAfter(now.Add(30*time.Second).Format(http.TimeFormat), now) != 30*time.Second || parseRetryAfter("-5", now) != 0 {
+		t.Fatal("invalid Retry-After parsing")
+	}
+}
+
+func TestReconnectPolicyBoundsAndCooldown(t *testing.T) {
+	p := newReconnectPolicy(RemoteConfig{
+		ReconnectMin: time.Second, ReconnectMax: 4 * time.Second,
+		ReconnectFailureBudget: 3, ReconnectCooldown: 10 * time.Second,
+	})
+	middle := func(low, high time.Duration) time.Duration { return (low + high) / 2 }
+	err := NewConnectionError(CodeRetryable, nil, 0)
+	for i, want := range []time.Duration{1100 * time.Millisecond, 2 * time.Second, 10 * time.Second} {
+		got, cooldown := p.failure(err, false, middle)
+		if got != want || cooldown != (i == 2) {
+			t.Fatalf("attempt %d: %s cooldown=%t", i, got, cooldown)
+		}
+	}
+	got, cooldown := p.failure(err, false, func(_, high time.Duration) time.Duration { return high })
+	if got != 4*time.Second || cooldown {
+		t.Fatal("half-open probe did not retain bounded backoff")
+	}
+	got, _ = p.failure(NewConnectionError(CodeRateLimited, nil, 50*time.Second), true, middle)
+	if got != 50*time.Second || p.failures != 1 || p.next != 2*time.Second {
+		t.Fatal("retry floor or stable reset not honored")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !errors.Is(waitRemoteReconnect(ctx, nil, time.Hour), context.Canceled) {
+		t.Fatal("wait did not respect cancellation")
+	}
+	health := &remoteSessionHealth{}
+	now := time.Now()
+	if health.stable(now) {
+		t.Fatal("unverified session treated as stable")
+	}
+	health.readyAt.Store(now.Add(-stableReadyDuration).UnixNano())
+	if !health.stable(now) {
+		t.Fatal("confirmed stable session not recognized")
+	}
+	health.readyAt.Store(0)
+	if health.stable(now) {
+		t.Fatal("invalidated session treated as stable")
+	}
+}

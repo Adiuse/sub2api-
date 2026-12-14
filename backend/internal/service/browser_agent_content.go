@@ -25,7 +25,7 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 	if bound && !agentTextOnly(body) {
 		const message = "Browser Agent v1 accepts text only. Files, images, audio, video and tools are unsupported."
 		writeChatGPTWebClientError(c, http.StatusBadRequest, message)
-		return errors.New(message)
+		return errors.New(strings.TrimSuffix(message, "."))
 	}
 	return nil
 }

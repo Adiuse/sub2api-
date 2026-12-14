@@ -38,8 +38,8 @@ var browserAgentUpgrader = websocket.Upgrader{
 }
 
 type createBrowserAgentPairingRequest struct {
-	ProfileID string `json:"profile_id" binding:"required"`
-	Settings chatgptbrowseragent.LaunchSettings `json:"settings"`
+	ProfileID string                             `json:"profile_id" binding:"required"`
+	Settings  chatgptbrowseragent.LaunchSettings `json:"settings"`
 }
 
 type confirmBrowserAgentIdentityRequest struct {
@@ -211,14 +211,8 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
-	if err := h.gatewayService.BrowserAgent().ServeConnection(ctx, conn); err != nil {
-		message := "browser agent connection unavailable"
-		errorCode := "retryable"
-		if service.IsBrowserAgentCredentialError(err) {
-			errorCode = "credential_rejected"
-		}
-		_ = conn.WriteJSON(gin.H{"type": "error", "error_code": errorCode, "error": message})
-	}
+	// ServeConnection owns error framing and serializes active writes before closing.
+	_ = h.gatewayService.BrowserAgent().ServeConnection(ctx, conn)
 }
 
 func browserAgentTrustedProxy(request *http.Request, cfg *config.Config) bool {

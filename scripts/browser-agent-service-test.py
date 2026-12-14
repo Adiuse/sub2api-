@@ -28,7 +28,8 @@ class AgentService(unittest.TestCase):
             cmd = [sys.executable, str(script), 'preview', '--gateway', 'https://gateway.invalid']
             for name in names:
                 cmd.extend(['--profile', name])
-            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, status)
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr.decode('utf-8', errors='replace'))
 
 
 if __name__ == '__main__':

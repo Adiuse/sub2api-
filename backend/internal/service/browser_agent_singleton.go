@@ -12,7 +12,7 @@ import (
 // Never return a session with an advisory lock to the shared pool.
 func (s *BrowserAgentService) startSingleGateway(ctx context.Context) error {
 	if s.db.Stats().MaxOpenConnections == 1 {
-		return errors.New("Browser Agent requires a second database connection for the gateway lock")
+		return errors.New("browser agent requires a second database connection for the gateway lock")
 	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {

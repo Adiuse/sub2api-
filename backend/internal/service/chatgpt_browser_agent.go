@@ -42,19 +42,19 @@ type BrowserAgentPairing struct {
 }
 
 type BrowserAgentStatus struct {
-	Settings json.RawMessage `json:"settings,omitempty"`
-	AgentID             string     `json:"agent_id"`
-	AccountID           int64      `json:"account_id"`
-	ProfileID           string     `json:"profile_id"`
-	Status              string     `json:"status"`
-	StateChangedAt      time.Time  `json:"state_changed_at"`
-	BlockedReason       string     `json:"blocked_reason,omitempty"`
-	IdentityFingerprint string     `json:"identity_fingerprint,omitempty"`
-	Email               string     `json:"email,omitempty"`
-	Name                string     `json:"name,omitempty"`
-	LastSeenAt          *time.Time `json:"last_seen_at,omitempty"`
-	LeaseExpires        *time.Time `json:"lease_expires_at,omitempty"`
-	Online              bool       `json:"online"`
+	Settings            json.RawMessage `json:"settings,omitempty"`
+	AgentID             string          `json:"agent_id"`
+	AccountID           int64           `json:"account_id"`
+	ProfileID           string          `json:"profile_id"`
+	Status              string          `json:"status"`
+	StateChangedAt      time.Time       `json:"state_changed_at"`
+	BlockedReason       string          `json:"blocked_reason,omitempty"`
+	IdentityFingerprint string          `json:"identity_fingerprint,omitempty"`
+	Email               string          `json:"email,omitempty"`
+	Name                string          `json:"name,omitempty"`
+	LastSeenAt          *time.Time      `json:"last_seen_at,omitempty"`
+	LeaseExpires        *time.Time      `json:"lease_expires_at,omitempty"`
+	Online              bool            `json:"online"`
 }
 
 // BrowserAgentCredentialError marks terminal handshake failures that require
@@ -72,7 +72,7 @@ func (e *BrowserAgentCredentialError) Error() string {
 }
 
 func browserAgentCredentialError(message string) error {
-	return &BrowserAgentCredentialError{message: message}
+	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeCredentialRejected, &BrowserAgentCredentialError{message: message}, 0)
 }
 
 // IsBrowserAgentCredentialError reports whether a handshake failure requires
@@ -83,31 +83,32 @@ func IsBrowserAgentCredentialError(err error) bool {
 }
 
 type browserAgentFrame struct {
-	Settings chatgptbrowseragent.LaunchSettings `json:"settings"`
-	Protocol       int                   `json:"protocol,omitempty"`
-	Type           string                `json:"type"`
-	PairingCode    string                `json:"pairing_code,omitempty"`
-	AgentID        string                `json:"agent_id,omitempty"`
-	AgentToken     string                `json:"agent_token,omitempty"`
-	ProfileID      string                `json:"profile_id,omitempty"`
-	DeviceID       string                `json:"device_id,omitempty"`
-	PublicKey      string                `json:"public_key,omitempty"`
-	Nonce          string                `json:"nonce,omitempty"`
-	Timestamp      int64                 `json:"timestamp,omitempty"`
-	Signature      string                `json:"signature,omitempty"`
-	ExpiresAt      int64                 `json:"expires_at,omitempty"`
-	AccountID      int64                 `json:"account_id,omitempty"`
-	ExpectedUserID string                `json:"expected_user_id,omitempty"`
-	Identity       *browserAgentIdentity `json:"identity,omitempty"`
-	RequestID      string                `json:"request_id,omitempty"`
-	OperationID    string                `json:"operation_id,omitempty"`
-	BodyBase64     string                `json:"body_base64,omitempty"`
-	EventType      string                `json:"event_type,omitempty"`
-	Status         int                   `json:"status,omitempty"`
-	Headers        map[string]string     `json:"headers,omitempty"`
-	Data           string                `json:"data,omitempty"`
-	Error          string                `json:"error,omitempty"`
-	ErrorCode      string                `json:"error_code,omitempty"`
+	Settings       chatgptbrowseragent.LaunchSettings `json:"settings"`
+	Protocol       int                                `json:"protocol,omitempty"`
+	Type           string                             `json:"type"`
+	PairingCode    string                             `json:"pairing_code,omitempty"`
+	AgentID        string                             `json:"agent_id,omitempty"`
+	AgentToken     string                             `json:"agent_token,omitempty"`
+	ProfileID      string                             `json:"profile_id,omitempty"`
+	DeviceID       string                             `json:"device_id,omitempty"`
+	PublicKey      string                             `json:"public_key,omitempty"`
+	Nonce          string                             `json:"nonce,omitempty"`
+	Timestamp      int64                              `json:"timestamp,omitempty"`
+	Signature      string                             `json:"signature,omitempty"`
+	ExpiresAt      int64                              `json:"expires_at,omitempty"`
+	AccountID      int64                              `json:"account_id,omitempty"`
+	ExpectedUserID string                             `json:"expected_user_id,omitempty"`
+	Identity       *browserAgentIdentity              `json:"identity,omitempty"`
+	RequestID      string                             `json:"request_id,omitempty"`
+	OperationID    string                             `json:"operation_id,omitempty"`
+	BodyBase64     string                             `json:"body_base64,omitempty"`
+	EventType      string                             `json:"event_type,omitempty"`
+	Status         int                                `json:"status,omitempty"`
+	Headers        map[string]string                  `json:"headers,omitempty"`
+	Data           string                             `json:"data,omitempty"`
+	Error          string                             `json:"error,omitempty"`
+	ErrorCode      string                             `json:"error_code,omitempty"`
+	RetryAfterMS   int64                              `json:"retry_after_ms,omitempty"`
 }
 
 type browserAgentIdentity struct {
@@ -156,7 +157,7 @@ const browserAgentUnavailableReasonPrefix = "browser_agent:"
 var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
 
 type BrowserAgentService struct {
-	ownerLost atomic.Bool
+	ownerLost       atomic.Bool
 	db              *sql.DB
 	accountRepo     browserAgentAccountRepository
 	identityHashKey []byte
@@ -536,7 +537,7 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID,
 	if live {
 		session.stateMu.Lock()
 		if time.Now().Before(session.confirmUntil) && len(identityHash) == sha256.Size &&
-			(status.Status == "pending_confirmation" || status.Status == "interaction_required") {
+			(status.Status == "pending_confirmation" || status.Status == chatgptbrowseragent.CodeInteractionRequired) {
 			status.IdentityFingerprint = session.confirmation
 		}
 		session.stateMu.Unlock()
@@ -672,9 +673,23 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	return s.clearAccountUnavailable(ctx, accountID)
 }
 
-func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) error {
+func browserAgentConnectionErrorFrame(err error) browserAgentFrame {
+	classified := chatgptbrowseragent.ClassifyConnectionError(err, chatgptbrowseragent.CodeRetryable)
+	return browserAgentFrame{
+		Type: "error", ErrorCode: string(classified.Code), Error: "browser agent connection unavailable",
+		RetryAfterMS: classified.RetryAfter.Milliseconds(),
+	}
+}
+
+func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) (serveErr error) {
+	var activeSession *browserAgentSession
+	defer func() {
+		if serveErr != nil && activeSession == nil && conn != nil && ctx.Err() == nil {
+			_ = writeBrowserAgentFrame(conn, browserAgentConnectionErrorFrame(serveErr))
+		}
+	}()
 	if s == nil || s.ownerLost.Load() {
-		return errors.New("Browser Agent gateway ownership unavailable")
+		return errors.New("browser agent gateway ownership unavailable")
 	}
 	if s == nil || s.db == nil || conn == nil || len(s.identityHashKey) < 32 {
 		return errors.New("browser agent WebSocket service is not configured")
@@ -686,16 +701,16 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 		return fmt.Errorf("read Browser Agent handshake: %w", err)
 	}
 	if hello.Protocol != chatgptbrowseragent.BindingProtocol {
-		return writeBrowserAgentFrame(conn, browserAgentFrame{Type: "error", ErrorCode: "protocol_incompatible", Error: "update browser agent"})
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 	if hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
 		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 ||
 		strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
-		return browserAgentCredentialError("invalid Browser Agent handshake")
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(hello.PublicKey)
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return browserAgentCredentialError("Browser Agent did not provide a valid Ed25519 device public key")
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 
 	var agentID string
@@ -847,7 +862,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 			return fmt.Errorf("look up Browser Agent device credential: %w", err)
 		}
 		if !matches {
-			return errors.New("browser launch settings mismatch")
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
 		actualTokenHash := sha256.Sum256([]byte(rawToken))
 		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||
@@ -891,14 +906,19 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 	old := s.sessions[accountID]
 	if s.ownerLost.Load() {
 		s.mu.Unlock()
-		return errors.New("Browser Agent gateway ownership lost")
+		return errors.New("browser agent gateway ownership lost")
 	}
 	s.sessions[accountID] = session
+	activeSession = session
 	s.mu.Unlock()
 	if old != nil {
 		old.close()
 	}
 	defer func() {
+		session.ready.Store(false)
+		if serveErr != nil && ctx.Err() == nil {
+			_ = session.write(browserAgentConnectionErrorFrame(serveErr))
+		}
 		session.close()
 		s.mu.Lock()
 		wasCurrent := s.sessions[accountID] == session
@@ -922,7 +942,7 @@ WHERE id=$1::uuid`, agentID)
 		frameType = "paired"
 	}
 	if err := session.write(browserAgentFrame{
-		Type: frameType, AgentID: agentID, AccountID: accountID, ProfileID: profileID,
+		Type: frameType, Protocol: chatgptbrowseragent.BindingProtocol, AgentID: agentID, AccountID: accountID, ProfileID: profileID,
 		AgentToken: func() string {
 			if isPairing {
 				return rawToken
@@ -972,7 +992,7 @@ WHERE id=$1::uuid`, agentID)
 		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
 		var frame browserAgentFrame
 		if err := json.Unmarshal(payload, &frame); err != nil {
-			return errors.New("browser agent sent an invalid frame")
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, err, 0)
 		}
 		switch frame.Type {
 		case "heartbeat":
@@ -994,11 +1014,6 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			err := s.acceptIdentity(ctx, session, frame)
 			session.stateMu.Unlock()
 			if err != nil {
-				code := "retryable"
-				if errors.Is(err, chatgptbrowseragent.ErrIdentityMismatch) {
-					code = "identity_mismatch"
-				}
-				_ = session.write(browserAgentFrame{Type: "error", ErrorCode: code, Error: "identity verification failed"})
 				return err
 			}
 		case "profile_offline":
@@ -1015,6 +1030,12 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			if err := s.activateIdentity(ctx, session, frame); err != nil {
 				return err
 			}
+			if err := session.write(browserAgentFrame{
+				Type: "ready_ack", AgentID: session.agentID, AccountID: session.accountID,
+				ProfileID: session.profileID, Nonce: frame.Nonce,
+			}); err != nil {
+				return err
+			}
 		case "response", "result":
 			if len(frame.Data) > 64<<10 || len(frame.Headers) > 8 || len(frame.Error) > 512 {
 				return errors.New("oversized browser response frame")
@@ -1024,7 +1045,7 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			// A JSON heartbeat acknowledgement is accepted for clients that do not
 			// expose WebSocket control-frame handlers.
 		default:
-			return fmt.Errorf("unsupported Browser Agent frame type %q", frame.Type)
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
 	}
 }
@@ -1046,7 +1067,7 @@ func readBrowserAgentFrame(conn *websocket.Conn) (browserAgentFrame, error) {
 		return frame, err
 	}
 	if err := json.Unmarshal(payload, &frame); err != nil {
-		return frame, errors.New("browser agent sent an invalid JSON frame")
+		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, err, 0)
 	}
 	return frame, nil
 }
@@ -1154,13 +1175,13 @@ WHERE id=$1::uuid AND chatgpt_user_id_hash IS NULL`,
 			return fmt.Errorf("persist Browser Agent identity mismatch: %w", err)
 		}
 		session.ready.Store(false)
-		if err := s.markAccountUnavailable(ctx, session.accountID, "identity_mismatch"); err != nil {
+		if err := s.markAccountUnavailable(ctx, session.accountID, chatgptbrowseragent.CodeIdentityMismatch); err != nil {
 			return fmt.Errorf("exclude Browser Agent account after identity mismatch: %w", err)
 		}
 		return chatgptbrowseragent.ErrIdentityMismatch
 	}
 	session.observe(identity.ID, identityHash, frame.Nonce)
-	if !identityConfirmedAt.Valid || status == "interaction_required" {
+	if !identityConfirmedAt.Valid || status == chatgptbrowseragent.CodeInteractionRequired {
 		_, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents
 SET chatgpt_email=$2, chatgpt_name=$3, state_changed_at=NOW(), status=CASE WHEN status='interaction_required' THEN status ELSE 'pending_confirmation' END, last_seen_at=NOW(),
@@ -1331,7 +1352,7 @@ func browserAgentResultError(response browserAgentFrame) error {
 		return &chatgptweb.UpstreamError{StatusCode: response.Status, Message: response.Error}
 	}
 	switch response.ErrorCode {
-	case "rate_limited":
+	case chatgptbrowseragent.CodeRateLimited:
 		return &chatgptweb.UpstreamError{StatusCode: http.StatusTooManyRequests, Message: response.Error}
 	case "response_too_large":
 		return chatgptbrowseragent.ErrResponseTooLarge
@@ -1339,9 +1360,9 @@ func browserAgentResultError(response browserAgentFrame) error {
 		return chatgptbrowseragent.ErrUnsupportedUpstream
 	case "reauth_required":
 		return &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized, Message: response.Error}
-	case "interaction_required":
+	case chatgptbrowseragent.CodeInteractionRequired:
 		return &chatgptweb.UpstreamError{StatusCode: http.StatusForbidden, Message: response.Error}
-	case "identity_mismatch":
+	case chatgptbrowseragent.CodeIdentityMismatch:
 		return chatgptbrowseragent.ErrIdentityMismatch
 	case "identity_not_bound":
 		return chatgptbrowseragent.ErrIdentityNotBound
@@ -1526,7 +1547,7 @@ func (s *BrowserAgentService) suspendIdentity(ctx context.Context, session *brow
 	session.identityID, session.confirmation, session.bindNonce = "", "", ""
 	state := frame.ErrorCode
 	switch state {
-	case "interaction_required", "reauth_required", "identity_mismatch", "profile_offline", "protocol_incompatible", "unsupported_upstream_version":
+	case chatgptbrowseragent.CodeInteractionRequired, "reauth_required", chatgptbrowseragent.CodeIdentityMismatch, "profile_offline", chatgptbrowseragent.CodeProtocolIncompatible, "unsupported_upstream_version":
 	default:
 		state = "identity_pending"
 	}

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -32,28 +33,30 @@ var (
 )
 
 type RemoteConfig struct {
-	ControlDir string
-	IdleTimeout time.Duration
-	GatewayURL   string
-	PairingCode  string
-	TokenFile    string
-	ReconnectMin time.Duration
-	ReconnectMax time.Duration
+	ControlDir             string
+	IdleTimeout            time.Duration
+	GatewayURL             string
+	PairingCode            string
+	TokenFile              string
+	ReconnectMin           time.Duration
+	ReconnectMax           time.Duration
+	ReconnectFailureBudget int
+	ReconnectCooldown      time.Duration
 }
 
 type remoteCredential struct {
-	Gateway string `json:"gateway,omitempty"`
-	Settings LaunchSettings `json:"settings"`
-	AgentID    string `json:"agent_id"`
-	AgentToken string `json:"agent_token"`
-	ProfileID  string `json:"profile_id"`
-	DeviceID   string `json:"device_id"`
-	PublicKey  string `json:"public_key"`
-	PrivateKey string `json:"private_key"`
+	Gateway    string         `json:"gateway,omitempty"`
+	Settings   LaunchSettings `json:"settings"`
+	AgentID    string         `json:"agent_id"`
+	AgentToken string         `json:"agent_token"`
+	ProfileID  string         `json:"profile_id"`
+	DeviceID   string         `json:"device_id"`
+	PublicKey  string         `json:"public_key"`
+	PrivateKey string         `json:"private_key"`
 }
 
 // BindingProtocol requires a scoped, single-use acknowledgement for every bind.
-const BindingProtocol = 3
+const BindingProtocol = 4
 
 type remoteFrame struct {
 	Settings       LaunchSettings    `json:"settings"`
@@ -81,6 +84,7 @@ type remoteFrame struct {
 	Data           string            `json:"data,omitempty"`
 	Error          string            `json:"error,omitempty"`
 	ErrorCode      string            `json:"error_code,omitempty"`
+	RetryAfterMS   int64             `json:"retry_after_ms,omitempty"`
 }
 
 type remoteRequestState struct{ cancel context.CancelFunc }
@@ -168,18 +172,21 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 }
 
 func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {
-	unknown := 0
-	backoff := remote.ReconnectMin
+	if remote.ReconnectFailureBudget <= 0 {
+		remote.ReconnectFailureBudget = defaultFailureBudget
+	}
+	if remote.ReconnectCooldown <= 0 {
+		remote.ReconnectCooldown = defaultCooldown
+	}
+	policy := newReconnectPolicy(remote)
+	attempt := 0
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		started := time.Now()
-		err := runRemoteSession(ctx, agent, remote, credential, hasCredential)
-		if time.Since(started) >= time.Minute && !errors.Is(err, errRemoteUnknown) {
-			backoff = remote.ReconnectMin
-			unknown = 0
-		}
+		attempt++
+		health := &remoteSessionHealth{}
+		err := runRemoteSession(ctx, agent, remote, credential, hasCredential, health)
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
 			remote.PairingCode = ""
@@ -187,42 +194,59 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		if errors.Is(err, errIdle) {
 			return err
 		}
-		if errors.Is(err, errRemoteCredentialRejected) {
-			if !hasCredential && remote.PairingCode != "" {
-				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", err)
-			}
-			return errors.Join(fmt.Errorf("create a new pairing in the admin panel: %w", err), eraseRemoteCredential(remote.TokenFile, agent.profileDir, credential))
-		}
 		if ctx.Err() != nil {
 			return nil
+		}
+		classified := ClassifyConnectionError(err, CodeRetryable)
+		if classified.Code == CodeCredentialRejected {
+			log.Printf("browser_agent reconnect attempt=%d code=%s action=credential_rejected", attempt, classified.Code)
+			if !hasCredential && remote.PairingCode != "" {
+				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", classified)
+			}
+			return errors.Join(fmt.Errorf("create a new pairing in the admin panel: %w", classified), eraseRemoteCredential(remote.TokenFile, agent.profileDir, credential))
 		}
 		select {
 		case <-agent.done:
 			return errRemoteBrowserExited
 		default:
 		}
-		if errors.Is(err, errRemoteProtocol) || errors.Is(err, ErrIdentityMismatch) || errors.Is(err, ErrUpstreamInteractionRequired) {
-			return err
+		if classified.Code == CodeProtocolIncompatible {
+			log.Printf("browser_agent reconnect attempt=%d code=%s action=upgrade_required", attempt, classified.Code)
+			return classified
 		}
-		if errors.Is(err, errRemoteUnknown) {
-			unknown++
-			log.Printf("browser agent: unclassified gateway failure (%d/5)", unknown)
-			if unknown >= 5 {
+		delay, cooldown := policy.failure(classified, health.stable(time.Now()), boundedJitter)
+		log.Printf("browser_agent reconnect attempt=%d code=%s delay=%s cooldown=%t", attempt, classified.Code, delay, cooldown)
+		if err := waitRemoteReconnect(ctx, agent.done, delay); err != nil {
+			if errors.Is(err, errRemoteBrowserExited) {
 				return err
 			}
-		} else {
-			unknown = 0
-		}
-		if err == nil {
-			backoff = remote.ReconnectMin
-		}
-		if sleepContext(ctx, backoff) != nil {
 			return nil
 		}
-		backoff *= 2
-		if backoff > remote.ReconnectMax {
-			backoff = remote.ReconnectMax
+		if cooldown {
+			log.Printf("browser_agent reconnect attempt=%d action=cooldown_exit", attempt)
 		}
+	}
+}
+
+type remoteSessionHealth struct {
+	readyAt atomic.Int64
+}
+
+func (h *remoteSessionHealth) stable(now time.Time) bool {
+	ready := h.readyAt.Load()
+	return ready != 0 && now.Sub(time.Unix(0, ready)) >= stableReadyDuration
+}
+
+func waitRemoteReconnect(ctx context.Context, browserDone <-chan struct{}, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-browserDone:
+		return errRemoteBrowserExited
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -385,20 +409,7 @@ func randomHex(count int) (string, error) {
 }
 
 func remoteHandshakeError(frame remoteFrame) error {
-	switch frame.ErrorCode {
-	case "credential_rejected":
-		return errRemoteCredentialRejected
-	case "retryable", "rate_limited":
-		return errors.New("temporary browser agent gateway failure: " + frame.ErrorCode)
-	case "identity_mismatch":
-		return ErrIdentityMismatch
-	case "interaction_required":
-		return ErrUpstreamInteractionRequired
-	case "protocol_incompatible":
-		return errRemoteProtocol
-	default:
-		return errRemoteUnknown
-	}
+	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
 
 func eraseRemoteCredential(path, dir string, credential *remoteCredential) error {
@@ -416,7 +427,8 @@ func eraseRemoteCredential(path, dir string, credential *remoteCredential) error
 	return os.Remove(path)
 }
 
-func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {
+func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool, health *remoteSessionHealth) error {
+	agent.invalidateIdentityBinding()
 	pub, priv, err := decodeRemoteDeviceKeys(*credential)
 	if err != nil {
 		return err
@@ -425,12 +437,14 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second, Proxy: http.ProxyFromEnvironment}
 	conn, response, err := dialer.DialContext(ctx, remote.GatewayURL, http.Header{})
 	if err != nil {
-		if response != nil {
-			return fmt.Errorf("connect Browser Agent to Gateway (HTTP %d): %w", response.StatusCode, err)
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
 		}
-		return fmt.Errorf("connect Browser Agent to Gateway: %w", err)
+		return classifyDialError(response, err, time.Now())
 	}
 	defer func() { _ = conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 	conn.SetReadLimit(maxRemoteFrameBytes)
 	writeMu := &sync.Mutex{}
 	send := func(frame remoteFrame) error {
@@ -480,7 +494,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	if welcome.Type == "error" {
 		return remoteHandshakeError(welcome)
 	}
-	if (hasCredential && welcome.Type != "welcome") || (!hasCredential && welcome.Type != "paired") || welcome.AgentID != challenge.AgentID ||
+	if welcome.Protocol != BindingProtocol || (hasCredential && welcome.Type != "welcome") || (!hasCredential && welcome.Type != "paired") || welcome.AgentID != challenge.AgentID ||
 		welcome.AccountID != challenge.AccountID || welcome.ProfileID != challenge.ProfileID {
 		return errRemoteProtocol
 	}
@@ -595,6 +609,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		requestsWG.Wait()
 	}()
 
+	var readyNonce string
 	for {
 		_, payload, err := conn.ReadMessage()
 		requestsMu.Lock()
@@ -616,10 +631,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		}
 		var frame remoteFrame
 		if err := json.Unmarshal(payload, &frame); err != nil {
-			return errRemoteProtocol
+			return NewConnectionError(CodeUnknown, err, 0)
 		}
 		switch frame.Type {
 		case "identity_challenge":
+			health.readyAt.Store(0)
+			readyNonce = ""
 			agent.invalidateIdentityBinding()
 			if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID ||
 				frame.ProfileID != welcome.ProfileID || frame.Nonce == "" || frame.ExpiresAt <= time.Now().Unix() {
@@ -627,6 +644,8 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}
 			startIdentityMonitor(frame)
 		case "bind":
+			health.readyAt.Store(0)
+			readyNonce = ""
 			if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID ||
 				frame.Nonce == "" || frame.ExpiresAt <= time.Now().Unix() || frame.ExpectedUserID == "" {
 				return errRemoteProtocol
@@ -642,7 +661,15 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}); err != nil {
 				return err
 			}
-			log.Printf("profile %s identity verified, ready sent", welcome.ProfileID)
+			readyNonce = frame.Nonce
+		case "ready_ack":
+			if readyNonce == "" || frame.Nonce != readyNonce || frame.AgentID != welcome.AgentID ||
+				frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID {
+				return errRemoteProtocol
+			}
+			readyNonce = ""
+			health.readyAt.Store(time.Now().UnixNano())
+			log.Printf("browser_agent action=ready_confirmed")
 		case "identity_received":
 			// The profile is waiting for explicit confirmation in the Admin UI.
 		case "request":
@@ -698,7 +725,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					if errors.As(err, &upstreamErr) {
 						result.Status = upstreamErr.StatusCode
 						if result.Status == http.StatusTooManyRequests {
-							result.ErrorCode = "rate_limited"
+							result.ErrorCode = CodeRateLimited
 						}
 					}
 					switch {
@@ -709,13 +736,14 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					case errors.Is(err, ErrReauthenticationRequired):
 						result.ErrorCode = "reauth_required"
 					case errors.Is(err, ErrUpstreamInteractionRequired):
-						result.ErrorCode = "interaction_required"
+						result.ErrorCode = CodeInteractionRequired
 					case errors.Is(err, ErrIdentityMismatch):
-						result.ErrorCode = "identity_mismatch"
+						result.ErrorCode = CodeIdentityMismatch
 					case errors.Is(err, ErrIdentityNotBound):
 						result.ErrorCode = "identity_not_bound"
 					}
-					if result.ErrorCode != "" && result.ErrorCode != "response_too_large" && result.ErrorCode != "rate_limited" {
+					if result.ErrorCode != "" && result.ErrorCode != "response_too_large" && result.ErrorCode != CodeRateLimited {
+						health.readyAt.Store(0)
 						_ = send(remoteFrame{Type: "identity_required", Error: result.Error, ErrorCode: result.ErrorCode})
 					}
 				}
@@ -732,6 +760,10 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				request.cancel()
 			}
 		case "error":
+			if frame.ErrorCode == CodeIdentityMismatch || frame.ErrorCode == CodeInteractionRequired {
+				health.readyAt.Store(0)
+				agent.invalidateIdentityBinding()
+			}
 			return remoteHandshakeError(frame)
 		case "revoke":
 			if frame.AgentID != welcome.AgentID || frame.ProfileID != welcome.ProfileID || frame.AccountID != welcome.AccountID {
@@ -793,7 +825,7 @@ func readRemoteFrame(conn *websocket.Conn) (remoteFrame, error) {
 		return frame, err
 	}
 	if err := json.Unmarshal(payload, &frame); err != nil {
-		return frame, errRemoteProtocol
+		return frame, NewConnectionError(CodeUnknown, err, 0)
 	}
 	return frame, nil
 }

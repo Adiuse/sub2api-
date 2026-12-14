@@ -55,13 +55,13 @@ func parseWebMessage(ctx context.Context, role string, raw json.RawMessage) (cha
 				return m, errors.New("invalid Web text")
 			}
 			if p.Text == nil {
-				return m, errors.New("Web text is required")
+				return m, errors.New("web text is required")
 			}
-			text.WriteString(*p.Text)
+			_, _ = text.WriteString(*p.Text)
 			order = append(order, chatgptweb.MessagePart{Text: *p.Text, ImageIndex: -1})
 		case "image_url", "input_image", "file", "input_file":
 			if role != "user" || len(m.Attachments) >= chatgptweb.MaxAttachments {
-				return m, errors.New("Web attachments must belong to user messages")
+				return m, errors.New("web attachments must belong to user messages")
 			}
 			var data, name, detail string
 			picture := typ.Type == "image_url" || typ.Type == "input_image"
@@ -112,7 +112,7 @@ func parseWebMessage(ctx context.Context, role string, raw json.RawMessage) (cha
 				data, name = p.Data, p.Name
 			}
 			if detail != "" && detail != "auto" {
-				return m, errors.New("Web image detail controls are unsupported")
+				return m, errors.New("web image detail controls are unsupported")
 			}
 			a, err := chatgptweb.ParseAttachment(ctx, data, name, picture)
 			if err != nil {
@@ -120,7 +120,7 @@ func parseWebMessage(ctx context.Context, role string, raw json.RawMessage) (cha
 			}
 			total += len(a.Data)
 			if total > chatgptweb.MaxAttachmentBytes {
-				return m, errors.New("Web attachments exceed total byte limit")
+				return m, errors.New("web attachments exceed total byte limit")
 			}
 			if picture {
 				hasImage = true

@@ -265,7 +265,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 			firstToken = &elapsed
 		}
 		if input.compatibility.active() && len(event.Text) > webLocalMaxOutputBytes-text.Len() {
-			return errors.New("Web local output exceeded buffer limit")
+			return errors.New("web local output exceeded buffer limit")
 		}
 		_, _ = text.WriteString(event.Text)
 		if input.stream && !input.compatibility.active() {

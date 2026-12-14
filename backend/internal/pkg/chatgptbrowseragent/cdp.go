@@ -55,11 +55,11 @@ func dialCDP(ctx context.Context, endpoint string) (*cdpClient, error) {
 		}
 		return nil, fmt.Errorf("connect to local browser debugging endpoint: %w", err)
 	}
-	conn.SetReadLimit(32 << 20)
+	conn.SetReadLimit(256 << 10)
 	client := &cdpClient{
 		conn:    conn,
 		pending: make(map[uint64]chan cdpResult),
-		events:  make(chan cdpMessage, 2048),
+		events:  make(chan cdpMessage, 128),
 		done:    make(chan struct{}),
 	}
 	go client.readLoop()

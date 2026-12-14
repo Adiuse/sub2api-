@@ -511,7 +511,7 @@ func (a *Agent) waitForDocumentReady(ctx context.Context, session string) error 
 			} `json:"result"`
 		}
 		err := a.cdp.command(ctx, session, "Runtime.evaluate", map[string]any{
-			"expression": "location.href + '|' + document.readyState",
+			"expression":    "location.href + '|' + document.readyState",
 			"returnByValue": true,
 		}, &result)
 		if err == nil {
@@ -544,7 +544,7 @@ func (a *Agent) ensureChatGPTOrigin(ctx context.Context) error {
 		} `json:"result"`
 	}
 	if err := a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
-		"expression": "location.origin + '|' + document.readyState",
+		"expression":    "location.origin + '|' + document.readyState",
 		"returnByValue": true,
 	}, &result); err == nil {
 		parts := strings.SplitN(result.Result.Value, "|", 2)
@@ -564,7 +564,7 @@ func (a *Agent) ensureChatGPTOrigin(ctx context.Context) error {
 			} `json:"result"`
 		}
 		err := a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
-			"expression": "location.origin + '|' + document.readyState",
+			"expression":    "location.origin + '|' + document.readyState",
 			"returnByValue": true,
 		}, &current)
 		if err == nil {
@@ -589,7 +589,7 @@ func (a *Agent) dispatchEvents() {
 			continue
 		}
 		var params struct {
-			Name string `json:"name"`
+			Name    string `json:"name"`
 			Payload string `json:"payload"`
 		}
 		if err := json.Unmarshal(message.Params, &params); err != nil || params.Name != bindingName {
@@ -681,8 +681,10 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 			} `json:"exceptionDetails"`
 		}
 		err := a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
-			"expression": fetchExpression(string(quotedInput)),
-			"awaitPromise": true, "returnByValue": true, "userGesture": true,
+			"expression":    fetchExpression(string(quotedInput)),
+			"awaitPromise":  true,
+			"returnByValue": true,
+			"userGesture":   true,
 		}, &result)
 		if err == nil && result.ExceptionDetails != nil {
 			err = errors.New("browser fetch script failed")
@@ -820,7 +822,7 @@ try {
   }
   emit("done");
 } catch (error) {
-  emit("error", {error: error && typeof error.message === "string" ? error.message.slice(0, 256) : "request failed"});
+  emit("error", {error: ["response_too_large", "unsupported_upstream_version"].includes(error?.message) ? error.message : "request failed"});
 } finally {
   requests.delete(input.request_id);
 }
@@ -838,7 +840,7 @@ func (a *Agent) abortFetch(requestID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	_ = a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
-		"expression": `globalThis.__sub2apiAgentRequests?.get(` + string(encoded) + `)?.abort()`,
+		"expression":    `globalThis.__sub2apiAgentRequests?.get(` + string(encoded) + `)?.abort()`,
 		"returnByValue": true,
 	}, nil)
 }

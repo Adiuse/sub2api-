@@ -39,11 +39,11 @@ func ParseAttachment(ctx context.Context, dataURL, name string, picture bool) (A
 	var a Attachment
 	prefix, encoded, ok := strings.Cut(dataURL, ",")
 	if !ok || !strings.HasPrefix(prefix, "data:") || !strings.HasSuffix(prefix, ";base64") {
-		return a, errors.New("Web attachments require inline base64 data URLs")
+		return a, errors.New("web attachments require inline base64 data URLs")
 	}
 	mime := strings.TrimSuffix(strings.TrimPrefix(prefix, "data:"), ";base64")
 	if len(encoded) == 0 || len(encoded) > base64.StdEncoding.EncodedLen(MaxAttachmentBytes) {
-		return a, errors.New("Web attachment exceeds size limit")
+		return a, errors.New("web attachment exceeds size limit")
 	}
 	if err := httputil.ReserveRequestBodyMemory(ctx, int64(base64.StdEncoding.DecodedLen(len(encoded)))); err != nil {
 		return a, err
@@ -74,7 +74,7 @@ func (a *Attachment) validate(ctx context.Context, picture bool) error {
 		}
 		mimes := map[string]string{"png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 		if mimes[format] != a.MIMEType || mimes[format] == "" {
-			return errors.New("Web image MIME mismatch")
+			return errors.New("web image MIME mismatch")
 		}
 		decodeCtx, release := httputil.WithRequestBodyMemoryScope(ctx)
 		defer release()
@@ -91,7 +91,7 @@ func (a *Attachment) validate(ctx context.Context, picture bool) error {
 		}
 	} else {
 		if !httputil.IsInlineTextMediaType(a.MIMEType) || !utf8.Valid(a.Data) || bytes.ContainsRune(a.Data, 0) {
-			return errors.New("Web file attachments require a supported UTF-8 text media type")
+			return errors.New("web file attachments require a supported UTF-8 text media type")
 		}
 		if a.Name == "" {
 			a.Name = "attachment.txt"
@@ -119,7 +119,7 @@ func ValidateMessages(ctx context.Context, messages []Message) error {
 			count++
 			total += len(a.Data)
 			if i != lastUser || i != len(messages)-1 || m.Role != "user" || count > MaxAttachments || total > MaxAttachmentBytes {
-				return errors.New("Web attachments require the final user message and at most 10 files / 25 MiB")
+				return errors.New("web attachments require the final user message and at most 10 files / 25 MiB")
 			}
 			if err := a.validate(ctx, strings.HasPrefix(a.MIMEType, "image/")); err != nil {
 				return err
@@ -240,11 +240,11 @@ func (c *Client) uploadAttachment(ctx context.Context, a Attachment) (string, er
 	req.Header.Set("x-ms-blob-type", "BlockBlob")
 	resp, err := c.upstream.Do(req, c.proxyURL, c.accountID, c.accountConcurrency)
 	if err != nil || resp == nil || resp.Body == nil {
-		return "", errors.New("Web blob upload failed")
+		return "", errors.New("web blob upload failed")
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("Web blob upload HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("web blob upload HTTP %d", resp.StatusCode)
 	}
 	var state struct {
 		Status string `json:"status"`
@@ -269,7 +269,7 @@ func (c *Client) uploadAttachment(ctx context.Context, a Attachment) (string, er
 				return "", err
 			}
 		default:
-			return "", errors.New("Web attachment processing failed or returned unknown status")
+			return "", errors.New("web attachment processing failed or returned unknown status")
 		}
 	}
 }
@@ -288,11 +288,11 @@ func (c *Client) attachmentJSON(ctx context.Context, method, path string, body [
 	}
 	resp, err := c.upstream.Do(req, c.proxyURL, c.accountID, c.accountConcurrency)
 	if err != nil || resp == nil || resp.Body == nil {
-		return errors.New("Web attachment API request failed")
+		return errors.New("web attachment API request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Web attachment API HTTP %d", resp.StatusCode)
+		return fmt.Errorf("web attachment API HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
 	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, out) != nil {

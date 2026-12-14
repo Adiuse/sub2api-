@@ -1,0 +1,208 @@
+package service
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/gorilla/websocket"
+)
+
+func TestBrowserAgentSecurePairing(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	svc := NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{}, []byte(strings.Repeat("k", 32)))
+	results := make(chan error, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		socket, upgradeErr := upgrader.Upgrade(w, r, nil)
+		if upgradeErr != nil {
+			results <- upgradeErr
+			return
+		}
+		defer func() { _ = socket.Close() }()
+		results <- svc.ServeConnection(r.Context(), socket)
+	}))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := browserAgentFrame{
+		Type: "hello", ProfileID: "work", DeviceID: "fixture", PairingCode: "fixture-code",
+		PublicKey: base64.RawURLEncoding.EncodeToString(pub),
+	}
+	digest := sha256.Sum256([]byte(hello.PairingCode))
+	for _, scenario := range []string{"database outage", "expired", "wrong profile", "stale proof", "already consumed", "replay"} {
+		t.Run(scenario, func(t *testing.T) {
+			conn, resp, dialErr := dialer.DialContext(t.Context(), "wss"+strings.TrimPrefix(server.URL, "https"), nil)
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			if dialErr != nil {
+				t.Fatal(dialErr)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			query := mock.ExpectQuery("SELECT account_id, profile_id, created_by_admin_id").WithArgs(digest[:])
+			rows := sqlmock.NewRows([]string{"account", "profile", "admin", "hash", "expiry", "attempts"})
+			expiry := time.Now().Add(time.Minute)
+			profile := "work"
+			switch scenario {
+			case "database outage":
+				query.WillReturnError(errors.New("transient database outage"))
+			case "replay":
+				query.WillReturnRows(rows)
+			default:
+				if scenario == "expired" {
+					expiry = time.Now().Add(-time.Minute)
+				}
+				if scenario == "wrong profile" {
+					profile = "other"
+				}
+				query.WillReturnRows(rows.AddRow(42, profile, 1, digest[:], expiry, 0))
+			}
+			if err := conn.WriteJSON(hello); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "stale proof" || scenario == "already consumed" {
+				var ch browserAgentFrame
+				if err := conn.ReadJSON(&ch); err != nil {
+					t.Fatal(err)
+				}
+				ts := time.Now().Unix()
+				if scenario == "stale proof" {
+					ts -= 120
+					mock.ExpectExec("UPDATE chatgpt_browser_agent_pairings").WillReturnResult(sqlmock.NewResult(0, 1))
+					mock.ExpectExec("DELETE FROM chatgpt_browser_agent_pairings").WillReturnResult(sqlmock.NewResult(0, 0))
+				} else {
+					mock.ExpectBegin()
+					mock.ExpectQuery("SELECT created_by_admin_id, profile_id, pairing_code_hash").WillReturnRows(sqlmock.NewRows([]string{"owner", "profile", "hash", "expiry", "attempts"}))
+					mock.ExpectRollback()
+				}
+				sig := ed25519.Sign(key, browserAgentProofMessage(ch.AgentID, 42, "work", ch.Nonce, ts))
+				if err := conn.WriteJSON(browserAgentFrame{
+					Type: "pair_proof", AgentID: ch.AgentID, Nonce: ch.Nonce, Timestamp: ts,
+					Signature: base64.RawURLEncoding.EncodeToString(sig),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case result := <-results:
+				if result == nil || IsBrowserAgentCredentialError(result) == (scenario == "database outage") {
+					t.Fatalf("unexpected pairing outcome: %v", result)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("pairing did not terminate")
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestBrowserAgentPendingAndChallengeStates(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Status: StatusActive, Schedulable: true}}
+	svc := NewBrowserAgentService(db, repo, []byte(strings.Repeat("k", 32)))
+	session := &browserAgentSession{agentID: "fixture", accountID: 42, adminID: 7, profileID: "work", identityNonce: "fresh", identityNonceExpiry: time.Now().Add(time.Minute)}
+	svc.sessions[42] = session
+	for _, state := range []string{"identity_pending", "interaction_required", "reauth_required", "identity_mismatch"} {
+		session.ready.Store(true)
+		session.observe("fixture", []byte("hash"), "stale")
+		old := session.confirmation
+		mock.ExpectExec("UPDATE chatgpt_browser_agents SET").WithArgs("fixture", state).WillReturnResult(sqlmock.NewResult(0, 1))
+		frame := browserAgentFrame{Type: "identity_unavailable", Nonce: "fresh", ErrorCode: state}
+		if err := svc.suspendIdentity(context.Background(), session, frame); err != nil {
+			t.Fatal(err)
+		}
+		if session.ready.Load() || session.confirmation != "" || svc.ConfirmIdentity(t.Context(), 42, 7, old) == nil {
+			t.Fatal("stale confirmation survived suspension")
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGatewayCancelsOversizedStream(t *testing.T) {
+	received := make(chan browserAgentFrame, 1)
+	opened := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		socket, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		opened <- socket
+	}))
+	defer server.Close()
+	client, resp, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	session := &browserAgentSession{conn: <-opened, closed: make(chan struct{}), pending: make(map[string]chan browserAgentFrame)}
+	defer session.close()
+	session.ready.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		var request browserAgentFrame
+		if err := client.ReadJSON(&request); err != nil {
+			return
+		}
+		data := strings.Repeat("x", 64<<10)
+		for i := 0; i <= 64; i++ {
+			session.deliver(browserAgentFrame{Type: "response", EventType: "chunk", RequestID: request.RequestID, Data: data})
+		}
+		var stop browserAgentFrame
+		if err := client.ReadJSON(&stop); err == nil && stop.RequestID == request.RequestID {
+			received <- stop
+		}
+	}()
+	count := 0
+	err = session.execute(ctx, chatgptbrowseragent.OperationModelsList, nil, func(event chatgptbrowseragent.ResponseEvent) error {
+		count += len(event.Data)
+		return nil
+	})
+	if !errors.Is(err, chatgptbrowseragent.ErrResponseTooLarge) || count != 4<<20 {
+		t.Fatalf("unexpected stream result %d, %v", count, err)
+	}
+	select {
+	case frame := <-received:
+		if frame.Type != "cancel" || len(session.pending) != 0 {
+			t.Fatal("cancellation did not release request")
+		}
+	case <-ctx.Done():
+		t.Fatal("missing cancellation")
+	}
+}

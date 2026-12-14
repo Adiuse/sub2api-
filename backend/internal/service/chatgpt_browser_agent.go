@@ -358,7 +358,10 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if s == nil || s.db == nil || s.accountRepo == nil {
 		return nil, errors.New("Browser Agent service is not configured")
 	}
-	if accountID <= 0 || adminID <= 0 || !validBrowserAgentProfile(profileID) || len(s.identityHashKey) < 32 {
+	if len(s.identityHashKey) < 32 {
+		return nil, errors.New("configure BROWSER_AGENT_IDENTITY_HASH_KEY before pairing")
+	}
+	if accountID <= 0 || adminID <= 0 || !validBrowserAgentProfile(profileID) {
 		return nil, errors.New("a valid account ID and browser profile are required")
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
@@ -515,9 +518,12 @@ WHERE account_id=$1 AND created_by_admin_id=$2 AND expires_at>NOW()`, accountID,
 		}
 		session.stateMu.Unlock()
 	}
-	status.Online = live && session.ready.Load()
+	status.Online = live && session.ready.Load() && status.Status == "active"
 	if status.Status == "pending_confirmation" && status.IdentityFingerprint == "" {
 		status.Status = "identity_pending"
+		if !live {
+			status.Status = "agent_offline"
+		}
 	}
 	if !status.Online && status.Status == "active" {
 		status.Status = "agent_offline"
@@ -841,6 +847,24 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(
 	if old != nil {
 		old.close()
 	}
+	defer func() {
+		session.close()
+		s.mu.Lock()
+		wasCurrent := s.sessions[accountID] == session
+		if wasCurrent {
+			delete(s.sessions, accountID)
+		}
+		s.mu.Unlock()
+		if wasCurrent {
+			_, _ = s.db.ExecContext(context.Background(), `
+UPDATE chatgpt_browser_agents
+SET status=CASE WHEN status IN ('active','pending_confirmation','identity_pending') THEN 'agent_offline' ELSE status END,
+    state_changed_at=NOW(),
+    lease_expires_at=NOW(), updated_at=NOW()
+WHERE id=$1::uuid`, agentID)
+			_ = s.markAccountUnavailable(context.Background(), accountID, "browser_agent_offline")
+		}
+	}()
 	frameType := "welcome"
 	if isPairing {
 		frameType = "paired"
@@ -863,24 +887,6 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID).Scan(
 	pingDone := make(chan struct{})
 	go session.pingLoop(pingDone)
 	defer close(pingDone)
-	defer func() {
-		session.close()
-		s.mu.Lock()
-		wasCurrent := s.sessions[accountID] == session
-		if wasCurrent {
-			delete(s.sessions, accountID)
-		}
-		s.mu.Unlock()
-		if wasCurrent {
-			_, _ = s.db.ExecContext(context.Background(), `
-UPDATE chatgpt_browser_agents
-SET status=CASE WHEN status IN ('active','pending_confirmation','identity_pending') THEN 'agent_offline' ELSE status END,
-    state_changed_at=NOW(),
-    lease_expires_at=NOW(), updated_at=NOW()
-WHERE id=$1::uuid`, agentID)
-			_ = s.markAccountUnavailable(context.Background(), accountID, "browser_agent_offline")
-		}
-	}()
 
 	for {
 		select {
@@ -893,6 +899,12 @@ WHERE id=$1::uuid`, agentID)
 		_, payload, readErr := conn.ReadMessage()
 		if readErr != nil {
 			return readErr
+		}
+		s.mu.RLock()
+		current := s.sessions[accountID] == session
+		s.mu.RUnlock()
+		if !current {
+			return nil
 		}
 		session.lastBeat.Store(time.Now().UnixNano())
 		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
@@ -1013,8 +1025,9 @@ func validBrowserAgentIdentity(identity browserAgentIdentity) bool {
 }
 
 func (s *BrowserAgentService) acceptIdentity(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
-	if frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
-		return errors.New("Browser Agent identity projection is invalid")
+	if frame.AgentID != session.agentID || frame.AccountID != session.accountID || frame.ProfileID != session.profileID ||
+		frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
+		return errors.New("browser agent identity projection is invalid")
 	}
 	if frame.Nonce == "" || frame.Nonce != session.identityNonce || time.Now().After(session.identityNonceExpiry) {
 		return errors.New("Browser Agent identity assertion nonce is invalid or expired")

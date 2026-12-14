@@ -255,6 +255,12 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 		if err := ConsumeResponse(&remaining, event.Data); err != nil {
 			return err
 		}
+		if status == http.StatusForbidden {
+			return ErrUpstreamInteractionRequired
+		}
+		if status == http.StatusUnauthorized {
+			return ErrReauthenticationRequired
+		}
 		if event.Type == "headers" && status == http.StatusOK && request.ID == OperationConversationCreate &&
 			!strings.HasPrefix(strings.ToLower(event.Headers["content-type"]), "text/event-stream") {
 			return ErrUnsupportedUpstream
@@ -413,7 +419,7 @@ func (a *Agent) ensureBoundIdentity(ctx context.Context, accountID int64, profil
 	sessionIdentity, err := a.readIdentity(ctx, OperationIdentitySessionRead)
 	if err != nil {
 		a.clearIdentityBindingLocked()
-		if errors.Is(err, ErrUpstreamInteractionRequired) {
+		if errors.Is(err, ErrUpstreamInteractionRequired) || errors.Is(err, ErrUnsupportedUpstream) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", ErrReauthenticationRequired, err)
@@ -426,7 +432,7 @@ func (a *Agent) ensureBoundIdentity(ctx context.Context, accountID int64, profil
 		profileIdentity, profileErr := a.readIdentity(ctx, OperationIdentityProfileRead)
 		if profileErr != nil {
 			a.clearIdentityBindingLocked()
-			if errors.Is(profileErr, ErrUpstreamInteractionRequired) {
+			if errors.Is(profileErr, ErrUpstreamInteractionRequired) || errors.Is(profileErr, ErrUnsupportedUpstream) {
 				return profileErr
 			}
 			return fmt.Errorf("%w: %v", ErrReauthenticationRequired, profileErr)

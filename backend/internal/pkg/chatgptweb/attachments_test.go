@@ -83,7 +83,8 @@ func TestWebAttachmentUploadProtocol(t *testing.T) {
 			if m.Content.Type != "multimodal_text" || len(m.Content.Parts) != 2 || len(m.Metadata.Attachments) != 2 {
 				t.Fatal(body)
 			}
-			if m.Content.Parts[0].(map[string]any)["asset_pointer"] != "file-service://file-4" {
+			asset, ok := m.Content.Parts[0].(map[string]any)
+			if !ok || asset["asset_pointer"] != "file-service://file-4" {
 				t.Fatal(body)
 			}
 			reply = "data: {\"message\":{\"id\":\"msg\",\"author\":{\"role\":\"assistant\"},\"content\":{\"parts\":[\"ok\"]}}}\n\ndata: [DONE]\n\n"

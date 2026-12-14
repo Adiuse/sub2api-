@@ -104,6 +104,7 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 				PublicKey: base64.RawURLEncoding.EncodeToString(pub),
 				PrivateKey: base64.RawURLEncoding.EncodeToString(priv),
 			}
+			clear(priv)
 		} else {
 			credential, err = loadRemoteCredential(remote.TokenFile, agent.profileDir, agent.config.Profile)
 			if err != nil { _ = agent.Close(); return err }
@@ -127,7 +128,12 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 	backoff := remote.ReconnectMin
 	for {
 		if ctx.Err() != nil { return nil }
+		started := time.Now()
 		err := runRemoteSession(ctx, agent, remote, credential, hasCredential)
+		if time.Since(started) >= time.Minute {
+			backoff = remote.ReconnectMin
+			unknown = 0
+		}
 		if credential.AgentID != "" && credential.AgentToken != "" {
 			hasCredential = true
 			remote.PairingCode = ""
@@ -209,6 +215,7 @@ func loadRemoteCredential(path, profileDir, profile string) (remoteCredential, e
 	}
 	data, err := os.ReadFile(path)
 	if err != nil { return remoteCredential{}, err }
+	defer clear(data)
 	var credential remoteCredential
 	if err := json.Unmarshal(data, &credential); err != nil {
 		return remoteCredential{}, errors.New("browser agent credential file is invalid")
@@ -250,6 +257,7 @@ func saveRemoteCredential(path, profileDir string, credential remoteCredential) 
 	if err := os.Chmod(dir, 0700); err != nil { return err }
 	payload, err := json.Marshal(credential)
 	if err != nil { return err }
+	defer clear(payload)
 	suffix, err := randomHex(8)
 	if err != nil { return err }
 	temp := path + ".tmp-" + suffix
@@ -361,7 +369,17 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	} else if !hasCredential || credential.AgentID != welcome.AgentID {
 		return errRemoteProtocol
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(65 * time.Second)) }
+	if err := refreshRead(); err != nil {
+		return err
+	}
+	ping := conn.PingHandler()
+	conn.SetPingHandler(func(data string) error {
+		if err := refreshRead(); err != nil {
+			return err
+		}
+		return ping(data)
+	})
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
@@ -423,10 +441,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			select { case <-agent.done: return errRemoteBrowserExited; default: }
 			return fmt.Errorf("browser agent Gateway connection closed: %w", err)
 		}
+		if err := refreshRead(); err != nil { return err }
 		var frame remoteFrame
 		if err := json.Unmarshal(payload, &frame); err != nil { return errors.New("gateway sent an invalid Browser Agent frame") }
 		switch frame.Type {
 		case "identity_challenge":
+			agent.invalidateIdentityBinding()
 			if frame.AgentID != welcome.AgentID || frame.AccountID != welcome.AccountID ||
 				frame.ProfileID != welcome.ProfileID || frame.Nonce == "" || frame.ExpiresAt <= time.Now().Unix() {
 				return errors.New("gateway sent an invalid identity challenge")
@@ -514,7 +534,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 }
 
 func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey ed25519.PrivateKey, challenge remoteFrame, send func(remoteFrame) error) {
-	reportedUnavailable := false
+	lastCode := ""
 	for time.Now().Unix() < challenge.ExpiresAt {
 		identity, err := agent.VerifyIdentity(ctx)
 		if err == nil {
@@ -528,9 +548,9 @@ func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey
 			})
 			return
 		}
-		if !reportedUnavailable {
+		if code := identityFailureCode(err); code != lastCode {
 			_ = send(remoteFrame{Type:"identity_unavailable", Nonce:challenge.Nonce, ErrorCode:identityFailureCode(err), Error:"identity unavailable"})
-			reportedUnavailable = true
+			lastCode = code
 		}
 		if sleepContext(ctx, 5*time.Second) != nil { return }
 	}

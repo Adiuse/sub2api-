@@ -79,7 +79,11 @@ func TestReconnectPolicyBoundsAndCooldown(t *testing.T) {
 	if health.stable(now) {
 		t.Fatal("unverified session treated as stable")
 	}
-	health.readyAt.Store(now.Add(-stableReadyDuration).UnixNano())
+	health.confirmReady(now.Add(-stableReadyDuration))
+	if health.stable(now) {
+		t.Fatal("elapsed time without heartbeat evidence was treated as stable")
+	}
+	health.observe(now)
 	if !health.stable(now) {
 		t.Fatal("confirmed stable session not recognized")
 	}

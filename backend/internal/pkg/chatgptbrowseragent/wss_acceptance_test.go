@@ -196,3 +196,60 @@ func TestActiveErrorScopeAndReadyAck(t *testing.T) {
 		t.Fatal("replayed ready acknowledgement accepted")
 	}
 }
+
+func TestRemoteProtocolValidators(t *testing.T) {
+	now := time.Now()
+	challenge := remoteFrame{
+		Type: "agent_challenge", Protocol: BindingProtocol, AgentID: "agent", AccountID: 42,
+		ProfileID: "work", Nonce: "nonce", ExpiresAt: now.Add(time.Minute).Unix(),
+	}
+	if err := validateRemoteChallenge(challenge, "work", "agent", true, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*remoteFrame){
+		func(f *remoteFrame) { f.Protocol-- },
+		func(f *remoteFrame) { f.AgentID = "other" },
+		func(f *remoteFrame) { f.AccountID = 0 },
+		func(f *remoteFrame) { f.ProfileID = "other" },
+		func(f *remoteFrame) { f.Nonce = "" },
+		func(f *remoteFrame) { f.ExpiresAt = now.Unix() },
+		func(f *remoteFrame) { f.Type = "pair_challenge" },
+	} {
+		bad := challenge
+		mutate(&bad)
+		if !errors.Is(validateRemoteChallenge(bad, "work", "agent", true, now), errRemoteProtocol) {
+			t.Fatal("invalid challenge accepted")
+		}
+	}
+	welcome := challenge
+	welcome.Type = "welcome"
+	if err := validateRemoteWelcome(welcome, challenge, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*remoteFrame){
+		func(f *remoteFrame) { f.Protocol-- },
+		func(f *remoteFrame) { f.AgentID = "other" },
+		func(f *remoteFrame) { f.AccountID++ },
+		func(f *remoteFrame) { f.ProfileID = "other" },
+		func(f *remoteFrame) { f.AgentToken = "unexpected-token" },
+		func(f *remoteFrame) { f.Type = "paired" },
+	} {
+		bad := welcome
+		mutate(&bad)
+		if !errors.Is(validateRemoteWelcome(bad, challenge, true), errRemoteProtocol) {
+			t.Fatal("invalid welcome accepted")
+		}
+	}
+	challenge.Type = "pair_challenge"
+	if err := validateRemoteChallenge(challenge, "work", "", false, now); err != nil {
+		t.Fatal(err)
+	}
+	welcome.Type, welcome.AgentToken = "paired", "issued-token"
+	if err := validateRemoteWelcome(welcome, challenge, false); err != nil {
+		t.Fatal(err)
+	}
+	welcome.AgentToken = ""
+	if !errors.Is(validateRemoteWelcome(welcome, challenge, false), errRemoteProtocol) {
+		t.Fatal("pairing without device credential accepted")
+	}
+}

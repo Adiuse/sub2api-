@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/gorilla/websocket"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"

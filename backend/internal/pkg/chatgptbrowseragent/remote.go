@@ -228,13 +228,26 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 }
 
 type remoteSessionHealth struct {
-	readyAt atomic.Int64
-	attempt int
+	readyAt       atomic.Int64
+	lastHealthyAt atomic.Int64
+	attempt       int
+}
+
+func (h *remoteSessionHealth) confirmReady(now time.Time) {
+	h.lastHealthyAt.Store(now.UnixNano())
+	h.readyAt.Store(now.UnixNano())
+}
+
+func (h *remoteSessionHealth) observe(now time.Time) {
+	if h.readyAt.Load() != 0 {
+		h.lastHealthyAt.Store(now.UnixNano())
+	}
 }
 
 func (h *remoteSessionHealth) stable(now time.Time) bool {
-	ready := h.readyAt.Load()
-	return ready != 0 && now.Sub(time.Unix(0, ready)) >= stableReadyDuration
+	ready, last := h.readyAt.Load(), h.lastHealthyAt.Load()
+	return ready != 0 && last <= now.UnixNano() && last >= ready &&
+		time.Duration(last-ready) >= stableReadyDuration
 }
 
 func waitRemoteReconnect(ctx context.Context, browserDone <-chan struct{}, delay time.Duration) error {
@@ -426,7 +439,34 @@ func remoteFrameMatchesScope(frame, welcome remoteFrame) bool {
 }
 
 func validateReadyAck(frame, welcome remoteFrame, nonce string) error {
-	if nonce == "" || frame.Nonce != nonce || !remoteFrameMatchesScope(frame, welcome) {
+	if frame.Type != "ready_ack" || nonce == "" || frame.Nonce != nonce || !remoteFrameMatchesScope(frame, welcome) {
+		return errRemoteProtocol
+	}
+	return nil
+}
+
+func validateRemoteChallenge(frame remoteFrame, profile, agentID string, hasCredential bool, now time.Time) error {
+	wantType := "pair_challenge"
+	if hasCredential {
+		wantType = "agent_challenge"
+	}
+	if frame.Protocol != BindingProtocol || frame.Type != wantType || frame.AgentID == "" || frame.AccountID <= 0 ||
+		frame.ProfileID != profile || frame.Nonce == "" || now.Unix() >= frame.ExpiresAt ||
+		(hasCredential && frame.AgentID != agentID) {
+		return errRemoteProtocol
+	}
+	return nil
+}
+
+func validateRemoteWelcome(frame, challenge remoteFrame, hasCredential bool) error {
+	if frame.Protocol != BindingProtocol || !remoteFrameMatchesScope(frame, challenge) {
+		return errRemoteProtocol
+	}
+	if hasCredential {
+		if frame.Type != "welcome" || frame.AgentToken != "" {
+			return errRemoteProtocol
+		}
+	} else if frame.Type != "paired" || frame.AgentToken == "" || len(frame.AgentToken) > 256 {
 		return errRemoteProtocol
 	}
 	return nil
@@ -492,16 +532,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	if challenge.Type == "error" {
 		return remoteHandshakeError(challenge)
 	}
-	challengeType, proofType := "agent_challenge", "agent_proof"
+	proofType := "agent_proof"
 	if !hasCredential {
-		challengeType, proofType = "pair_challenge", "pair_proof"
+		proofType = "pair_proof"
 	}
-	if challenge.Protocol != BindingProtocol || challenge.Type != challengeType || challenge.AgentID == "" || challenge.AccountID <= 0 ||
-		challenge.ProfileID != agent.config.Profile || challenge.Nonce == "" || time.Now().Unix() > challenge.ExpiresAt {
-		return errRemoteProtocol
-	}
-	if hasCredential && challenge.AgentID != credential.AgentID {
-		return errRemoteProtocol
+	if err := validateRemoteChallenge(challenge, agent.config.Profile, credential.AgentID, hasCredential, time.Now()); err != nil {
+		return err
 	}
 	proofTime := time.Now().Unix()
 	proof := ed25519.Sign(priv, remoteProofMessage(challenge.AgentID, challenge.AccountID, challenge.ProfileID, challenge.Nonce, proofTime))
@@ -515,14 +551,10 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	if welcome.Type == "error" {
 		return remoteHandshakeError(welcome)
 	}
-	if welcome.Protocol != BindingProtocol || (hasCredential && welcome.Type != "welcome") || (!hasCredential && welcome.Type != "paired") || welcome.AgentID != challenge.AgentID ||
-		welcome.AccountID != challenge.AccountID || welcome.ProfileID != challenge.ProfileID {
-		return errRemoteProtocol
+	if err := validateRemoteWelcome(welcome, challenge, hasCredential); err != nil {
+		return err
 	}
 	if welcome.Type == "paired" {
-		if welcome.AgentToken == "" || len(welcome.AgentToken) > 256 {
-			return errRemoteProtocol
-		}
 		issued := remoteCredential{
 			Gateway: remote.GatewayURL, Settings: agent.config.LaunchSettings(),
 			AgentID: welcome.AgentID, AgentToken: welcome.AgentToken, ProfileID: welcome.ProfileID,
@@ -533,8 +565,6 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			return errors.Join(errRemoteLocalCredential, err)
 		}
 		*credential = issued
-	} else if !hasCredential || credential.AgentID != welcome.AgentID || welcome.AgentToken != "" {
-		return errRemoteProtocol
 	}
 	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(65 * time.Second)) }
 	if err := refreshRead(); err != nil {
@@ -545,7 +575,11 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		if err := refreshRead(); err != nil {
 			return err
 		}
-		return ping(data)
+		if err := ping(data); err != nil {
+			return err
+		}
+		health.observe(time.Now())
+		return nil
 	})
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
@@ -692,7 +726,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				return err
 			}
 			readyNonce = ""
-			health.readyAt.Store(time.Now().UnixNano())
+			health.confirmReady(time.Now())
 			slog.Info("browser agent ready confirmed", "attempt", health.attempt, "reconnected", health.attempt > 1)
 		case "identity_received":
 			// The profile is waiting for explicit confirmation in the Admin UI.

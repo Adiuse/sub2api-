@@ -17,6 +17,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	"github.com/gorilla/websocket"
 )
 
@@ -63,7 +64,7 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 			defer func() { _ = conn.Close() }()
 			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 			query := mock.ExpectQuery("SELECT account_id, profile_id, created_by_admin_id").WithArgs(digest[:])
-			rows := sqlmock.NewRows([]string{"account", "profile", "admin", "hash", "expiry", "attempts"})
+			rows := sqlmock.NewRows([]string{"account", "profile", "admin", "hash", "attempts", "expiry"})
 			expiry := time.Now().Add(time.Minute)
 			profile := "work"
 			switch scenario {
@@ -78,7 +79,7 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 				if scenario == "wrong profile" {
 					profile = "other"
 				}
-				query.WillReturnRows(rows.AddRow(42, profile, 1, digest[:], expiry, 0))
+				query.WillReturnRows(rows.AddRow(42, profile, 1, digest[:], 0, expiry))
 			}
 			if err := conn.WriteJSON(hello); err != nil {
 				t.Fatal(err)
@@ -204,5 +205,18 @@ func TestGatewayCancelsOversizedStream(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("missing cancellation")
+	}
+}
+
+func TestBrowserConversationRejectsSchemaDrift(t *testing.T) {
+	for _, event := range []string{`{"renamed":"field"}`, `{}`, `[1]`, `invalid`} {
+		stream := strings.NewReader("data: " + event + "\n\ndata: [DONE]\n\n")
+		err := parseBrowserConversation(stream, func(chatgptweb.Event) error {
+			t.Fatal("incompatible event reached consumer")
+			return nil
+		})
+		if !errors.Is(err, chatgptbrowseragent.ErrUnsupportedUpstream) {
+			t.Fatalf("unexpected contract error: %v", err)
+		}
 	}
 }

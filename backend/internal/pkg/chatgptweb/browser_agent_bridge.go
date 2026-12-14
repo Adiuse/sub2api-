@@ -19,7 +19,7 @@ func BuildConversationPayload(model string, messages []Message, timezone string,
 	}
 	for _, message := range messages {
 		if len(message.Attachments) > 0 || len(message.Parts) > 0 {
-			return nil, errors.New("Browser Agent Contract v1 supports text-only messages")
+			return nil, errors.New("browser agent Contract v1 supports text-only messages")
 		}
 	}
 	return buildConversationPayloadWithTimezone(model, messages, timezone, timezoneOffsetMin), nil

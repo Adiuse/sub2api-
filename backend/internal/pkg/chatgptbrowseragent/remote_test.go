@@ -51,11 +51,13 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 	profileDir := t.TempDir()
 	path := filepath.Join(profileDir, "device.json")
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := remoteCredential{
 		AgentID: "agent-1", AgentToken: "high-entropy-token",
 		ProfileID: "work_1", DeviceID: "device-1",
-		PublicKey: base64.RawURLEncoding.EncodeToString(publicKey),
+		PublicKey:  base64.RawURLEncoding.EncodeToString(publicKey),
 		PrivateKey: base64.RawURLEncoding.EncodeToString(privateKey),
 	}
 	if err := saveRemoteCredential(path, profileDir, want); err != nil {
@@ -102,7 +104,6 @@ func TestGenericFetchIsDisabled(t *testing.T) {
 		t.Fatalf("Fetch error = %v, want generic tunnel rejection", err)
 	}
 }
-
 
 func TestRemoteHandshakeErrorClassification(t *testing.T) {
 	terminal := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: "credential_rejected", Error: "device credential rejected"})

@@ -3,8 +3,8 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -474,7 +474,6 @@ func (e *recordingSQLExecutor) ExecContext(ctx context.Context, query string, ar
 func (e *recordingSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	return nil, sql.ErrNoRows
 }
-
 
 func TestAccountRepository_BrowserAgentBlockRestoresPreviousTemporaryState(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))

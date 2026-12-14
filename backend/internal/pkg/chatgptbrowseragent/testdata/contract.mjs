@@ -64,3 +64,27 @@ test('reject excess raw identity and model bytes before emission', async () => {
     assert.ok(!events.some(event => event.type === 'chunk'))
   }
 })
+
+test('reject response crossing the stream limit across reads', async () => {
+  const block = new Uint8Array(1024 * 1024).fill(97)
+  let reads = 0
+  const body = new ReadableStream({
+    pull(controller) {
+      if (++reads <= 32) controller.enqueue(block)
+      else if (reads === 33) controller.enqueue(new Uint8Array([98]))
+      else controller.close()
+    }
+  })
+  const events = await execute('conversation.create_stream', body)
+  assert.equal(events.at(-1).error, 'response_too_large')
+  const count = events.reduce((n, event) => n + (event.data?.length ?? 0), 0)
+  assert.equal(count, 32 * 1024 * 1024)
+})
+
+test('login and challenge responses preserve HTTP status without emitting private HTML', async () => {
+  for (const status of [401, 403]) {
+    const events = await execute('identity.profile.read', '<html>private-value</html>', status)
+    assert.equal(events[0].status, status)
+    assert.ok(!events.some(event => event.type === 'chunk'))
+  }
+})

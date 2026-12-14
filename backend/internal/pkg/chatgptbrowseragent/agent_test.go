@@ -1,8 +1,8 @@
 package chatgptbrowseragent
 
 import (
-	"os"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -143,14 +143,18 @@ func TestBrowserArgsUseLoopbackDevToolsAndPersistentProfile(t *testing.T) {
 func TestBuildOperationRequestAllowsOnlyTypedContractV1(t *testing.T) {
 	body := []byte(`{"action":"next","messages":[]}`)
 	for _, request := range []Request{
-		{Method:"GET", Path:"/backend-api/me"},
-		{Method:"GET", Path:"/backend-api/files"},
-		{Method:"DELETE", Path:"/backend-api/me"},
-		{Method:"POST", Path:"/backend-api/f/conversation", Headers:map[string]string{"Authorization":"Bearer secret"}},
+		{Method: "GET", Path: "/backend-api/me"},
+		{Method: "GET", Path: "/backend-api/files"},
+		{Method: "DELETE", Path: "/backend-api/me"},
+		{Method: "POST", Path: "/backend-api/f/conversation", Headers: map[string]string{"Authorization": "Bearer secret"}},
 	} {
 		var op OperationID
-		if request.Method == "GET" && request.Path == "/backend-api/models" { op = OperationModelsList }
-		if request.Method == "POST" && request.Path == "/backend-api/f/conversation" { op = OperationConversationCreate }
+		if request.Method == "GET" && request.Path == "/backend-api/models" {
+			op = OperationModelsList
+		}
+		if request.Method == "POST" && request.Path == "/backend-api/f/conversation" {
+			op = OperationConversationCreate
+		}
 		if op == "" {
 			if _, _, err := buildOperationRequest(op, request.Body, "device"); err == nil {
 				t.Errorf("unregistered operation accepted: %#v", request)
@@ -167,13 +171,13 @@ func TestBuildOperationRequestAllowsOnlyTypedContractV1(t *testing.T) {
 
 func TestOperationHeaderValidationRejectsCallerControlledHeaders(t *testing.T) {
 	for _, headers := range []map[string]string{
-		{"authorization":"Bearer secret"},
-		{"cookie":"session=secret"},
-		{"origin":"https://evil.example"},
-		{"accept":"text/html"},
-		{"x-oai-sentinel-token":"forbidden"},
+		{"authorization": "Bearer secret"},
+		{"cookie": "session=secret"},
+		{"origin": "https://evil.example"},
+		{"accept": "text/html"},
+		{"x-oai-sentinel-token": "forbidden"},
 	} {
-		request := browserRequest{OperationID:OperationModelsList, Method:http.MethodGet, Path:"/backend-api/models", Headers:headers}
+		request := browserRequest{OperationID: OperationModelsList, Method: http.MethodGet, Path: "/backend-api/models", Headers: headers}
 		if _, err := validateOperationRequest(request); err == nil {
 			t.Errorf("unsafe operation headers accepted: %#v", headers)
 		}

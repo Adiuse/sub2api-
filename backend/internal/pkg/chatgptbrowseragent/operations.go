@@ -503,14 +503,14 @@ type conversationPayload struct {
 	TimezoneOffsetMin          int                   `json:"timezone_offset_min"`
 	Timezone                   string                `json:"timezone"`
 	HistoryAndTrainingDisabled bool                  `json:"history_and_training_disabled"`
-	ConversationMode struct {
+	ConversationMode           struct {
 		Kind string `json:"kind"`
 	} `json:"conversation_mode"`
 	EnableMessageFollowups bool              `json:"enable_message_followups"`
 	SystemHints            []json.RawMessage `json:"system_hints"`
 	SupportsBuffering      bool              `json:"supports_buffering"`
 	SupportedEncodings     []string          `json:"supported_encodings"`
-	ClientContextualInfo struct {
+	ClientContextualInfo   struct {
 		AppName string `json:"app_name"`
 	} `json:"client_contextual_info"`
 	ParagenCOTSummaryDisplay string `json:"paragen_cot_summary_display_override"`
@@ -529,7 +529,7 @@ type conversationMessage struct {
 	Metadata struct {
 		SelectedGitHubRepos    []json.RawMessage `json:"selected_github_repos"`
 		SelectedAllGitHubRepos bool              `json:"selected_all_github_repos"`
-		SerializationMetadata struct {
+		SerializationMetadata  struct {
 			CustomSymbolOffsets []json.RawMessage `json:"custom_symbol_offsets"`
 		} `json:"serialization_metadata"`
 	} `json:"metadata"`

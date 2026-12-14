@@ -38,11 +38,14 @@
       <div class="rounded-lg border border-gray-200 p-3 dark:border-dark-600">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-semibold">{{ t('admin.accounts.chatgptBrowserAgent.statusTitle') }}</span>
-          <button type="button" class="btn btn-secondary px-3 py-1.5" :disabled="loading" @click="refreshStatus">
+          <button type="button" class="btn btn-secondary px-3 py-1.5" :disabled="loading" @click="refreshStatus()">
             {{ loading ? t('common.loading') : t('admin.accounts.chatgptBrowserAgent.refresh') }}
           </button>
         </div>
-        <p class="mt-2">{{ statusLabel }}</p>
+        <p class="mt-2" role="status">{{ statusLabel }}</p>
+        <p v-if="status?.state_changed_at" class="mt-1 text-xs text-gray-500">
+          {{ new Date(status.state_changed_at).toLocaleString() }}
+        </p>
         <template v-if="status">
           <p v-if="status.email" class="mt-2">{{ t('admin.accounts.chatgptBrowserAgent.detectedEmail') }}: <strong>{{ status.email }}</strong></p>
           <p v-if="status.name" class="mt-1">{{ t('admin.accounts.chatgptBrowserAgent.detectedName') }}: <strong>{{ status.name }}</strong></p>
@@ -125,8 +128,8 @@ const copied = ref(false)
 const validProfile = computed(() => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(profileId.value))
 const statusLabel = computed(() => {
   if (!status.value) return t('admin.accounts.chatgptBrowserAgent.notPaired')
+  if (status.value.status === 'pairing_pending') return t('admin.accounts.chatgptBrowserAgent.pairingPending')
   const labels: Record<string, string> = {
-    pairing_pending: 'pairingPending',
     pending_identity: 'pendingIdentity',
     identity_pending: 'pendingIdentity',
     paired: 'pendingIdentity',
@@ -150,25 +153,39 @@ const command = computed(() => {
   return `./chatgpt-browser-agent --gateway-url "${gateway}" --browser ${browser.value} --profile ${profileId.value} --pairing-code-prompt`
 })
 
-watch(() => props.show, (visible) => {
+let revision = 0
+watch(() => [props.show, props.account?.id] as const, ([visible], _, onCleanup) => {
+  revision++
+  loading.value = false
+  status.value = null
   if (!visible || !props.account) return
   const selection = readBrowserSelection()
   browser.value = selection.browser
   profileId.value = selection.profile
   pairing.value = null
   void refreshStatus()
-})
+  const poll = window.setInterval(() => {
+    if (!document.hidden && !loading.value && !creating.value && !confirming.value && !revoking.value) {
+      void refreshStatus(true)
+    }
+  }, 10000)
+  onCleanup(() => window.clearInterval(poll))
+}, { immediate: true })
 
-async function refreshStatus() {
+async function refreshStatus(silent = false) {
   if (!props.account) return
+  const current = ++revision
   loading.value = true
   try {
     const result = await adminAPI.accounts.getBrowserAgentStatus(props.account.id)
-    status.value = result.agent
+    if (revision === current) status.value = result.agent
   } catch (error) {
-    appStore.showError(extractApiErrorMessage(error))
+    if (revision === current) {
+      status.value = null
+      if (!silent) appStore.showError(extractApiErrorMessage(error))
+    }
   } finally {
-    loading.value = false
+    if (revision === current) loading.value = false
   }
 }
 
@@ -203,6 +220,8 @@ async function confirmIdentity() {
 
 async function revoke() {
   if (!props.account || !window.confirm(t('admin.accounts.chatgptBrowserAgent.revokeConfirm'))) return
+  revision++
+  loading.value = false
   revoking.value = true
   try {
     await adminAPI.accounts.revokeBrowserAgent(props.account.id)

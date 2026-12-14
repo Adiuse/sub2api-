@@ -86,9 +86,13 @@ func TestBrowserAgentWireFrameDoesNotDefineCredentialResponseBody(t *testing.T) 
 
 func TestBrowserAgentNonceBoundProofAndIdentitySignatures(t *testing.T) {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	nonce, err := browserAgentRandomToken(32)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	timestamp := time.Now().Unix()
 	proof := ed25519.Sign(privateKey, browserAgentProofMessage("agent-1", 42, "work_1", nonce, timestamp))
 	if !verifyBrowserAgentProof(publicKey, "agent-1", 42, "work_1", nonce, timestamp, base64.RawURLEncoding.EncodeToString(proof)) {
@@ -123,7 +127,6 @@ func TestBrowserAgentIdentityIDIsKeyedAndNotStoredAsPlaintext(t *testing.T) {
 		t.Fatalf("unexpected identity fingerprint: %q", fingerprint)
 	}
 }
-
 
 type browserAgentAvailabilityRepoStub struct {
 	account    *Account
@@ -202,7 +205,6 @@ func TestBrowserAgentDoesNotBlockManuallyDisabledAccounts(t *testing.T) {
 	}
 }
 
-
 func TestBrowserAgentResultErrorPreservesUpstreamStatus(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway} {
 		err := browserAgentResultError(browserAgentFrame{Type: "result", Status: status, Error: "upstream rejected request"})
@@ -215,7 +217,6 @@ func TestBrowserAgentResultErrorPreservesUpstreamStatus(t *testing.T) {
 		t.Fatalf("identity mismatch was not preserved: %v", err)
 	}
 }
-
 
 func TestBrowserAgentCredentialErrorClassification(t *testing.T) {
 	if !IsBrowserAgentCredentialError(browserAgentCredentialError("invalid device token")) {

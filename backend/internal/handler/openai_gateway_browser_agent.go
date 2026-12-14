@@ -20,14 +20,19 @@ var browserAgentUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
 	CheckOrigin: func(request *http.Request) bool {
-		origin := strings.TrimSpace(request.Header.Get("Origin"))
-		if origin == "" {
+		origins := request.Header.Values("Origin")
+		if len(origins) == 0 {
 			// The native Agent does not send an Origin header. Pairing/device
 			// credentials, not browser cookies, authenticate this endpoint.
 			return true
 		}
-		parsed, err := url.Parse(origin)
-		return err == nil && parsed.Scheme == "https" && parsed.User == nil && parsed.Host != "" && strings.EqualFold(parsed.Host, request.Host)
+		if len(origins) != 1 {
+			return false
+		}
+		parsed, err := url.Parse(origins[0])
+		return err == nil && parsed.Scheme == "https" && parsed.User == nil && parsed.Host != "" &&
+			parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == "" && !parsed.ForceQuery &&
+			strings.EqualFold(parsed.Host, request.Host)
 	},
 }
 

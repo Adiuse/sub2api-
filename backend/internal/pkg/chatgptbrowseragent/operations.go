@@ -243,6 +243,7 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	var catalog strings.Builder
 	remaining := spec.maxResponseBytes
 	if err := a.ensureBoundIdentity(ctx, request.AccountID, request.ProfileID); err != nil {
 		return err
@@ -265,6 +266,9 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 			!strings.HasPrefix(strings.ToLower(event.Headers["content-type"]), "text/event-stream") {
 			return ErrUnsupportedUpstream
 		}
+		if request.ID == OperationModelsList && event.Type == "chunk" && status == http.StatusOK {
+			_, _ = catalog.WriteString(event.Data)
+		}
 		return emit(event)
 	})
 	if status == http.StatusUnauthorized {
@@ -277,6 +281,12 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	}
 	if status >= 400 {
 		return &UpstreamHTTPError{StatusCode: status}
+	}
+	if err == nil && (status != http.StatusOK || (request.ID == OperationModelsList && !validCatalog(catalog.String()))) {
+		err = ErrUnsupportedUpstream
+	}
+	if errors.Is(err, ErrUnsupportedUpstream) {
+		a.invalidateIdentityBinding()
 	}
 	return err
 }

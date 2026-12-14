@@ -48,7 +48,7 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	hello := browserAgentFrame{
-		Type: "hello", ProfileID: "work", DeviceID: "fixture", PairingCode: "fixture-code",
+		Type: "hello", Protocol: chatgptbrowseragent.BindingProtocol, ProfileID: "work", DeviceID: "fixture", PairingCode: "fixture-code",
 		PublicKey: base64.RawURLEncoding.EncodeToString(pub),
 	}
 	digest := sha256.Sum256([]byte(hello.PairingCode))
@@ -217,6 +217,51 @@ func TestBrowserConversationRejectsSchemaDrift(t *testing.T) {
 		})
 		if !errors.Is(err, chatgptbrowseragent.ErrUnsupportedUpstream) {
 			t.Fatalf("unexpected contract error: %v", err)
+		}
+	}
+}
+
+func TestReadyBoundToCurrentChallenge(t *testing.T) {
+	session := &browserAgentSession{
+		agentID: "device", accountID: 42, profileID: "work", identityID: "user",
+		bindNonce: "fresh", bindUntil: time.Now().Add(time.Minute),
+	}
+	valid := browserAgentFrame{Type: "ready", AgentID: "device", AccountID: 42, ProfileID: "work", ExpectedUserID: "user", Nonce: "fresh"}
+	for _, change := range []func(*browserAgentFrame){
+		func(f *browserAgentFrame) { f.AgentID = "other" },
+		func(f *browserAgentFrame) { f.AccountID++ },
+		func(f *browserAgentFrame) { f.ProfileID = "other" },
+		func(f *browserAgentFrame) { f.ExpectedUserID = "other" },
+		func(f *browserAgentFrame) { f.Nonce = "stale" },
+		func(f *browserAgentFrame) { f.Nonce = "" },
+	} {
+		frame := valid
+		change(&frame)
+		if session.consumeReady(frame) {
+			t.Fatal("foreign or stale readiness accepted")
+		}
+	}
+	session.bindUntil = time.Now().Add(-time.Second)
+	if session.consumeReady(valid) {
+		t.Fatal("expired readiness accepted")
+	}
+	session.bindUntil = time.Now().Add(time.Minute)
+	if !session.consumeReady(valid) || session.consumeReady(valid) {
+		t.Fatal("ready must be accepted exactly once")
+	}
+}
+
+func TestBrowserResultWithoutMessage(t *testing.T) {
+	for _, frame := range []browserAgentFrame{
+		{ErrorCode: "interaction_required"},
+		{ErrorCode: "response_too_large"},
+		{ErrorCode: "unknown"},
+		{Status: http.StatusForbidden},
+		{Error: "private-fixture"},
+	} {
+		err := browserAgentResultError(frame)
+		if err == nil || strings.Contains(err.Error(), "private-fixture") {
+			t.Fatal("silent success or leaked upstream detail")
 		}
 	}
 }

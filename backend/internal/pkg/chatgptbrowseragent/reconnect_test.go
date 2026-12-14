@@ -46,7 +46,7 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 			return
 		}
 		step := attempts.Add(1)
-		frame := remoteFrame{AgentID: "device", AccountID: 42, ProfileID: "work", Nonce: "nonce", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+		frame := remoteFrame{Protocol: BindingProtocol, AgentID: "device", AccountID: 42, ProfileID: "work", Nonce: "nonce", ExpiresAt: time.Now().Add(time.Minute).Unix()}
 		if step == 1 {
 			return // network interruption
 		}

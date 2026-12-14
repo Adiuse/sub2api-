@@ -130,7 +130,7 @@ func ValidateMessages(ctx context.Context, messages []Message) error {
 			var text strings.Builder
 			for _, part := range m.Parts {
 				if part.ImageIndex == -1 {
-					text.WriteString(part.Text)
+					_, _ = text.WriteString(part.Text)
 					continue
 				}
 				if part.ImageIndex < 0 || part.ImageIndex >= len(m.Attachments) || m.Attachments[part.ImageIndex].Width <= 0 || seen[part.ImageIndex] || part.Text != "" {
@@ -162,7 +162,10 @@ var safeFileID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 var safeBlobHost = regexp.MustCompile(`^[a-z0-9]{3,24}\.blob\.core\.windows\.net$`)
 
 func (c *Client) uploadAttachments(ctx context.Context, messages []Message, payload map[string]any) error {
-	wire := payload["messages"].([]map[string]any)
+	wire, ok := payload["messages"].([]map[string]any)
+	if !ok || len(wire) != len(messages) {
+		return errors.New("invalid attachment message list")
+	}
 	for i, m := range messages {
 		if len(m.Attachments) == 0 {
 			continue
@@ -182,7 +185,11 @@ func (c *Client) uploadAttachments(ctx context.Context, messages []Message, payl
 				parts = append(parts, pointer)
 			}
 		}
-		wire[i]["metadata"].(map[string]any)["attachments"] = metadata
+		fields, ok := wire[i]["metadata"].(map[string]any)
+		if !ok || fields == nil {
+			return errors.New("missing attachment metadata")
+		}
+		fields["attachments"] = metadata
 		if len(parts) > 0 {
 			if len(m.Parts) > 0 {
 				parts = parts[:0]

@@ -872,11 +872,12 @@ func ProvideAPIKeyService(
 // ProvideBrowserAgentService creates the durable pairing/session service using the
 // application SQL connection and the same account repository used by scheduling.
 func ProvideBrowserAgentService(db *sql.DB, accountRepo AccountRepository, cfg *config.Config) (*BrowserAgentService, error) {
-	var identityHashKey []byte
-	if cfg != nil {
-		identityHashKey = []byte(cfg.JWT.Secret)
+	key, version, err := browserIdentityConfig()
+	if err != nil {
+		return nil, err
 	}
-	svc := NewBrowserAgentService(db, accountRepo, identityHashKey)
+	svc := NewBrowserAgentService(db, accountRepo, key)
+	svc.keyVersion = version
 	if err := svc.ReconcileStartup(context.Background()); err != nil {
 		return nil, err
 	}

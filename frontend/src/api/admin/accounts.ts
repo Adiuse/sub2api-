@@ -1155,7 +1155,9 @@ export interface ChatGPTBrowserAgentStatus {
   agent_id: string
   account_id: number
   profile_id: string
-  status: 'pairing_pending' | 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
+  state_changed_at?: string
+  blocked_reason?: string
+  status: 'paired' | 'identity_pending' | 'agent_offline' | 'profile_offline' | 'interaction_required' | 'reauth_required' | 'protocol_incompatible' | 'unsupported_upstream_version' | 'revoked' | 'pairing_pending' | 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
   identity_fingerprint?: string
   email?: string
   name?: string

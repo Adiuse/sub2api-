@@ -85,7 +85,7 @@ func TestParseSSERequiresExplicitTerminalAndRejectsErrors(t *testing.T) {
 			var out strings.Builder
 			err := parseSSE(strings.NewReader(text+tt.suffix), func(e Event) error {
 				ended = ended || e.Done
-				out.WriteString(e.Text)
+				_, _ = out.WriteString(e.Text)
 				return nil
 			})
 			if (err == nil) != tt.ok || ended != tt.ok || out.String() != "partial" {

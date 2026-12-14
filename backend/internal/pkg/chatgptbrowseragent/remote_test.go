@@ -73,7 +73,7 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 		t.Fatalf("loadRemoteCredential: %v", err)
 	}
 	if got != want {
-		t.Fatalf("credential = %#v, want %#v", got, want)
+		t.Fatal("credential round trip failed")
 	}
 	if _, err := loadRemoteCredential(path, profileDir, "another_profile"); err == nil {
 		t.Fatal("credential was accepted for a different profile")
@@ -83,6 +83,15 @@ func TestRemoteCredentialIsPrivateAndProfileScoped(t *testing.T) {
 	}
 	if _, err := loadRemoteCredential(path, profileDir, "work_1"); err == nil {
 		t.Fatal("world-readable credential file was accepted")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := eraseRemoteCredential(path, profileDir, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || got != (remoteCredential{}) {
+		t.Fatal("revocation retained device material")
 	}
 }
 
@@ -107,7 +116,7 @@ func TestRemoteHandshakeErrorClassification(t *testing.T) {
 	}
 
 	legacy := remoteHandshakeError(remoteFrame{Type: "error", Error: "legacy server rejection"})
-	if !errors.Is(legacy, errRemoteCredentialRejected) {
-		t.Fatalf("legacy unclassified errors should preserve prior terminal behavior: %v", legacy)
+	if !errors.Is(legacy, errRemoteUnknown) {
+		t.Fatalf("unknown errors must preserve credentials: %v", legacy)
 	}
 }

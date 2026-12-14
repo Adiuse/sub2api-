@@ -27,7 +27,7 @@ var browserAgentUpgrader = websocket.Upgrader{
 			return true
 		}
 		parsed, err := url.Parse(origin)
-		return err == nil && parsed.Host != "" && strings.EqualFold(parsed.Host, request.Host)
+		return err == nil && parsed.Scheme == "https" && parsed.User == nil && parsed.Host != "" && strings.EqualFold(parsed.Host, request.Host)
 	},
 }
 
@@ -92,9 +92,9 @@ func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
 	}
 	c.JSON(http.StatusCreated, gin.H{
 		"pairing_code": pairing.Code,
-		"profile_id": pairing.ProfileID,
-		"expires_at": pairing.ExpiresAt,
-		"one_time": true,
+		"profile_id":   pairing.ProfileID,
+		"expires_at":   pairing.ExpiresAt,
+		"one_time":     true,
 	})
 }
 
@@ -191,7 +191,8 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 			host = parsedHost
 		}
 		ip := net.ParseIP(strings.Trim(host, "[]"))
-		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+		peer, _, splitErr := net.SplitHostPort(c.Request.RemoteAddr)
+		if splitErr != nil || !net.ParseIP(peer).IsLoopback() || (!strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback())) {
 			c.JSON(http.StatusUpgradeRequired, gin.H{"error": "Browser Agent connections require WSS"})
 			return
 		}
@@ -200,16 +201,11 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	if err := h.gatewayService.BrowserAgent().ServeConnection(ctx, conn); err != nil {
-		message := strings.TrimSpace(err.Error())
-		message = strings.Map(func(r rune) rune {
-			if r < 32 || r == 127 { return ' ' }
-			return r
-		}, message)
-		if len(message) > 256 { message = message[:256] }
+		message := "browser agent connection unavailable"
 		errorCode := "retryable"
 		if service.IsBrowserAgentCredentialError(err) {
 			errorCode = "credential_rejected"
@@ -232,10 +228,14 @@ func browserAgentTrustedProxy(request *http.Request, cfg *config.Config) bool {
 	}
 	for _, entry := range cfg.Server.TrustedProxies {
 		entry = strings.TrimSpace(entry)
-		if entry == "" { continue }
+		if entry == "" {
+			continue
+		}
 		if strings.Contains(entry, "/") {
 			_, network, parseErr := net.ParseCIDR(entry)
-			if parseErr == nil && network.Contains(remoteIP) { return true }
+			if parseErr == nil && network.Contains(remoteIP) {
+				return true
+			}
 			continue
 		}
 		if trustedIP := net.ParseIP(entry); trustedIP != nil && trustedIP.Equal(remoteIP) {

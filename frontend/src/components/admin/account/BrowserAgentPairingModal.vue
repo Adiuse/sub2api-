@@ -47,12 +47,12 @@
           <p v-if="status.email" class="mt-2">{{ t('admin.accounts.chatgptBrowserAgent.detectedEmail') }}: <strong>{{ status.email }}</strong></p>
           <p v-if="status.name" class="mt-1">{{ t('admin.accounts.chatgptBrowserAgent.detectedName') }}: <strong>{{ status.name }}</strong></p>
           <p v-if="status.identity_fingerprint" class="mt-1 break-all font-mono text-xs text-gray-500">{{ t('admin.accounts.chatgptBrowserAgent.identityFingerprint') }}: {{ status.identity_fingerprint }}</p>
-          <p v-if="status.status === 'pending_confirmation'" class="mt-3 rounded-md bg-amber-50 p-3 text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+          <p v-if="['pending_confirmation', 'interaction_required'].includes(status.status)" class="mt-3 rounded-md bg-amber-50 p-3 text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
             {{ t('admin.accounts.chatgptBrowserAgent.confirmWarning') }}
           </p>
           <div class="mt-3 flex flex-wrap gap-2">
             <button
-              v-if="status.status === 'pending_confirmation' && status.identity_fingerprint"
+              v-if="['pending_confirmation', 'interaction_required'].includes(status.status) && status.identity_fingerprint"
               type="button"
               class="btn btn-primary"
               :disabled="confirming"
@@ -128,6 +128,15 @@ const statusLabel = computed(() => {
   const labels: Record<string, string> = {
     pairing_pending: 'pairingPending',
     pending_identity: 'pendingIdentity',
+    identity_pending: 'pendingIdentity',
+    paired: 'pendingIdentity',
+    agent_offline: 'offline',
+    profile_offline: 'profileOffline',
+    interaction_required: 'interactionRequired',
+    reauth_required: 'reauthRequired',
+    protocol_incompatible: 'protocolIncompatible',
+    unsupported_upstream_version: 'unsupportedUpstream',
+    revoked: 'revoked',
     pending_confirmation: 'pendingConfirmation',
     active: 'active',
     offline: 'offline',

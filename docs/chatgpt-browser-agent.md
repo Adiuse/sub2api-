@@ -66,7 +66,7 @@ The Agent creates profile directories with owner-only permissions (0700), reject
 
 Do not point the Agent at an everyday personal browser profile. Use a dedicated Sub2API profile so the browser process and debugging endpoint are isolated from normal browsing.
 
-The durable Agent device credential is stored in a private local file (0600) under the profile configuration. The server stores only a hash of the device token and the public device key. Revoking the binding invalidates the server-side credential; the local credential file must be removed before re-pairing if the revoked credential is rejected.
+The durable Agent device credential is stored in a private local file (0600) under the profile configuration. The server stores only a hash of the device token and the public device key. Revoking the binding invalidates the server-side credential immediately. An online Agent removes its matching device file on revoke. Offline devices must reconnect for definitive rejection or have the file removed locally. Unlinking cannot guarantee physical erasure on SSDs, snapshots or backups.
 
 ## Identity and authorization
 
@@ -125,3 +125,9 @@ Conversation payloads containing attachments or non-text parts are rejected by C
 8. Test identity mismatch, expired pairing and revocation; each must fail closed without OAuth fallback.
 9. Verify restoration of a pre-existing temporary scheduler block.
 10. Keep the deployment single-instance until cross-replica dispatch is implemented and tested.
+
+## Identity key and recovery
+
+Before pairing, generate 32 random bytes once with `openssl rand -base64 32`. Put the result in the deployment secret manager as `BROWSER_AGENT_IDENTITY_HASH_KEY` and set `BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION` to 1. Inject the same values at every restart. Missing key disables pairing and connections. Invalid configured values fail startup. Never commit the secret. Migration 259 blocks legacy JWT-derived bindings. Revoke and re-pair them after checking the account in its local profile. For rotation drain Agents, replace the secret, increment the version, restart Gateway and re-pair. Old digests cannot be recovered from hashes alone.
+
+A 403 blocks routing. Complete the challenge in the paired profile and explicitly confirm the newly observed account within two minutes. Reconnect to refresh an expired observation. Binding checks session, profile and catalog again. The catalog cannot prove a conversation-specific challenge is resolved. Another 403 blocks the account again. Internal endpoints have no stability guarantee. Test fixtures are synthetic and must be checked against authorized sanitized responses before rollout. Never store raw sessions, tokens or cookies in fixtures.

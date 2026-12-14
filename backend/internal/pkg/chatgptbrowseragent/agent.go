@@ -89,12 +89,12 @@ type ResponseEvent struct {
 }
 
 type wireRequest struct {
-	RequestID	string			`json:"request_id"`
-	OperationID	OperationID		`json:"operation_id"`
-	Method		string			`json:"method"`
-	Path		string			`json:"path"`
-	Headers		map[string]string	`json:"headers"`
-	BodyBase64	string			`json:"body_base64,omitempty"`
+	RequestID   string            `json:"request_id"`
+	OperationID OperationID       `json:"operation_id"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	Headers     map[string]string `json:"headers"`
+	BodyBase64  string            `json:"body_base64,omitempty"`
 }
 
 type wireEvent struct {
@@ -112,28 +112,28 @@ type requestWaiter struct {
 }
 
 type Agent struct {
-	config         Config
-	profileDir     string
-	deviceID       string
-	identityMu     sync.Mutex
-	boundIdentityID string
-	bindingAccountID int64
-	bindingProfileID string
+	config            Config
+	profileDir        string
+	deviceID          string
+	identityMu        sync.Mutex
+	boundIdentityID   string
+	bindingAccountID  int64
+	bindingProfileID  string
 	profileVerifiedAt time.Time
-	process        *exec.Cmd
-	profileLock    *os.File
-	lockOnce       sync.Once
-	processDone    chan error
-	done           chan struct{}
-	cdp            *cdpClient
-	visibleSession string
-	hiddenSession  string
-	requestsMu     sync.RWMutex
-	originMu       sync.Mutex
-	requestSlots   chan struct{}
-	requests       map[string]*requestWaiter
-	closeOnce      sync.Once
-	closeErr       error
+	process           *exec.Cmd
+	profileLock       *os.File
+	lockOnce          sync.Once
+	processDone       chan error
+	done              chan struct{}
+	cdp               *cdpClient
+	visibleSession    string
+	hiddenSession     string
+	requestsMu        sync.RWMutex
+	originMu          sync.Mutex
+	requestSlots      chan struct{}
+	requests          map[string]*requestWaiter
+	closeOnce         sync.Once
+	closeErr          error
 }
 
 func Start(ctx context.Context, config Config) (*Agent, error) {
@@ -205,14 +205,14 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 		return nil, err
 	}
 	a := &Agent{
-		config:      config,
-		profileDir:  profileDir,
-		deviceID:    deviceID,
-		profileLock: profileLock,
-		process:     command,
-		processDone: make(chan error, 1),
-		done:        make(chan struct{}),
-		requests:    make(map[string]*requestWaiter),
+		config:       config,
+		profileDir:   profileDir,
+		deviceID:     deviceID,
+		profileLock:  profileLock,
+		process:      command,
+		processDone:  make(chan error, 1),
+		done:         make(chan struct{}),
+		requests:     make(map[string]*requestWaiter),
 		requestSlots: make(chan struct{}, maxConcurrentBrowserRequests),
 	}
 	go func() {
@@ -715,7 +715,13 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 			case "done":
 				doneEvent = true
 			case "error":
-				return fmt.Errorf("browser fetch failed: %s", sanitizeError(event.Error))
+				switch event.Error {
+				case "response_too_large":
+					return ErrResponseTooLarge
+				case "unsupported_upstream_version":
+					return ErrUnsupportedUpstream
+				}
+				return errors.New("browser fetch failed")
 			}
 		case err := <-evalDone:
 			evalFinished, evalErr = true, err
@@ -768,12 +774,26 @@ try {
   }
   emit("headers", {status: response.status, headers: responseHeaders});
   if (input.operation_id === "identity.session.read" || input.operation_id === "identity.profile.read") {
-    const raw = await response.text();
+    if (!response.body) throw new Error("unsupported_upstream_version");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", {fatal:true});
+    let raw = "", size = 0;
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > 65536) {
+        controller.abort();
+        throw new Error("response_too_large");
+      }
+      raw += decoder.decode(part.value, {stream:true});
+    }
+    raw += decoder.decode();
     let root;
-    try { root = JSON.parse(raw); } catch (_) { throw new Error("identity response is not valid JSON"); }
-    const user = root && (root.user || root.account || root.profile || root);
-    const id = user && (user.id || user.user_id || user.userId || user.account_id);
-    if (typeof id !== "string" || !id.trim() || id.length > 256) throw new Error("identity response has no stable user ID");
+    try { root = JSON.parse(raw); } catch (_) { throw new Error("unsupported_upstream_version"); }
+    const user = root && (input.operation_id === "identity.session.read" ? root.user : root);
+    const id = user && user.id;
+    if (typeof id !== "string" || !id.trim() || id.length > 256) throw new Error("unsupported_upstream_version");
     const email = user.email && typeof user.email === "string" && user.email.length <= 320 ? user.email : "";
     const name = user.name && typeof user.name === "string" && user.name.length <= 128 ? user.name : "";
     emitText(JSON.stringify({id: id.trim(), email, name}));
@@ -782,9 +802,16 @@ try {
   } else {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    const limit = input.operation_id === "models.list" ? 4194304 : 33554432;
+    let size = 0;
     while (true) {
       const part = await reader.read();
       if (part.done) break;
+      size += part.value.byteLength;
+      if (size > limit) {
+        controller.abort();
+        throw new Error("response_too_large");
+      }
       const text = decoder.decode(part.value, {stream: true});
       emitText(text);
     }
@@ -816,52 +843,6 @@ func (a *Agent) abortFetch(requestID string) {
 	}, nil)
 }
 
-func validateRequest(request Request) (Request, error) {
-	request.Method = strings.ToUpper(strings.TrimSpace(request.Method))
-	switch request.Method {
-	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-	default:
-		return Request{}, errors.New("browser agent supports only GET, POST, PUT, PATCH, and DELETE")
-	}
-	if len(request.Body) > maxRequestBodyBytes {
-		return Request{}, errors.New("browser request body exceeds the 16 MiB limit")
-	}
-	if len(request.Path) > 4096 {
-		return Request{}, errors.New("browser request path exceeds the 4 KiB limit")
-	}
-	parsed, err := url.ParseRequestURI(request.Path)
-	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" || strings.Contains(request.Path, "#") ||
-		!strings.HasPrefix(parsed.Path, "/backend-api/") || strings.ContainsRune(parsed.Path, 92) || containsForbiddenControl(parsed.Path) {
-		return Request{}, errors.New("browser request must target a ChatGPT backend-api path")
-	}
-	for _, segment := range strings.Split(parsed.Path, "/") {
-		if segment == "." || segment == ".." {
-			return Request{}, errors.New("browser request path contains an invalid segment")
-		}
-	}
-	if len(request.Headers) > 32 {
-		return Request{}, errors.New("browser request contains too many headers")
-	}
-	filtered := make(map[string]string, len(request.Headers))
-	total := 0
-	for rawName, value := range request.Headers {
-		name := strings.ToLower(strings.TrimSpace(rawName))
-		if _, ok := requestHeaderAllowlist[name]; !ok {
-			return Request{}, fmt.Errorf("browser request header %q is not allowed", rawName)
-		}
-		if containsForbiddenControl(value) || len(value) > 16<<10 {
-			return Request{}, fmt.Errorf("browser request header %q is invalid", rawName)
-		}
-		total += len(name) + len(value)
-		filtered[name] = value
-	}
-	if total > maxRequestHeader {
-		return Request{}, errors.New("browser request headers exceed the size limit")
-	}
-	request.Headers = filtered
-	return request, nil
-}
-
 func filterResponseHeaders(headers map[string]string) map[string]string {
 	filtered := make(map[string]string)
 	for name, value := range headers {
@@ -871,26 +852,6 @@ func filterResponseHeaders(headers map[string]string) map[string]string {
 		}
 	}
 	return filtered
-}
-
-func sanitizeError(value string) string {
-	var builder strings.Builder
-	for _, character := range strings.TrimSpace(value) {
-		if character < 32 || character == 127 {
-			_ = builder.WriteByte(' ')
-		} else {
-			_, _ = builder.WriteRune(character)
-		}
-	}
-	value = strings.TrimSpace(builder.String())
-	runes := []rune(value)
-	if len(runes) > 256 {
-		value = string(runes[:256])
-	}
-	if value == "" {
-		return "request failed"
-	}
-	return value
 }
 
 func containsForbiddenControl(value string) bool {

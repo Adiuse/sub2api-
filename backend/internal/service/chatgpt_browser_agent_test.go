@@ -225,3 +225,49 @@ func TestBrowserAgentCredentialErrorClassification(t *testing.T) {
 		t.Fatal("transient errors must not be classified as credential rejection")
 	}
 }
+
+func TestBrowserIdentityRestartAndRotation(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 32))))
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION", "1")
+	restart := func() string {
+		key, version, err := browserIdentityConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := NewBrowserAgentService(nil, nil, key)
+		svc.keyVersion = version
+		return hex.EncodeToString(svc.hashIdentityID("fixture-user"))
+	}
+	first := restart()
+	t.Setenv("JWT_SECRET", "changed")
+	if first == "" || restart() != first {
+		t.Fatal("identity did not survive JWT rotation")
+	}
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION", "2")
+	if restart() == first {
+		t.Fatal("key version did not domain-separate the digest")
+	}
+}
+
+func TestConfirmationBoundToObservation(t *testing.T) {
+	session := browserAgentSession{agentID: "device", accountID: 1, profileID: "profile"}
+	seen := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		nonce := "first"
+		switch i {
+		case 1:
+			session.agentID = "other"
+		case 2:
+			session.accountID++
+		case 3:
+			session.profileID = "another"
+		case 4:
+			nonce = "second"
+		}
+		session.observe("fixture", []byte("hash"), nonce)
+		if seen[session.confirmation] || session.confirmation == "" {
+			t.Fatal("confirmation replay across scopes")
+		}
+		seen[session.confirmation] = true
+	}
+}

@@ -148,8 +148,8 @@ func chunkResultText(endpoint string, line []byte) (string, error) {
 			if item.Type == "message" {
 				for _, p := range item.Content {
 					if p.Type == "output_text" {
-						text.WriteString(p.Text)
-						text.WriteByte('\n')
+						_, _ = text.WriteString(p.Text)
+						_ = text.WriteByte('\n')
 					}
 				}
 			}

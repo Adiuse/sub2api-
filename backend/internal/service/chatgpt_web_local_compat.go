@@ -672,7 +672,7 @@ func parseWebLocalChat(ctx context.Context, body []byte, r chatGPTWebChatRequest
 				return nil, nil, errors.New("Web function outputs must be text")
 			}
 			results = append(results, msg.Content)
-		} else if !(msg.Role == "assistant" && (len(msg.ToolCalls) > 0 || msg.FunctionCall != nil) && (len(msg.Content) == 0 || string(msg.Content) == "null")) {
+		} else if msg.Role != "assistant" || (len(msg.ToolCalls) == 0 && msg.FunctionCall == nil) || (len(msg.Content) != 0 && string(msg.Content) != "null") {
 			m, err := parseWebMessage(ctx, msg.Role, msg.Content)
 			if err != nil {
 				return nil, nil, err

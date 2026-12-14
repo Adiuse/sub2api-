@@ -33,6 +33,12 @@ export default {
         offline: '浏览器代理已配对，但当前离线。',
         identityMismatch: '当前 ChatGPT 身份与已确认账号不匹配，请求已被阻止。',
         status: {
+          interactionRequired: '请在已配对的浏览器中完成验证，然后在此确认同一账号。',
+          reauthRequired: '请在已配对的浏览器中重新登录。',
+          profileOffline: '浏览器配置离线。',
+          protocolIncompatible: '请更新客户端以匹配网关协议。',
+          unsupportedUpstream: '上游响应不兼容，已停止路由。',
+          revoked: '已撤销。',
           pendingIdentity: '等待登录 ChatGPT。',
           pendingConfirmation: '已检测到身份，等待管理员确认。',
           active: '已连接并就绪。',

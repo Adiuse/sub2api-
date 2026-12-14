@@ -17,18 +17,18 @@ import (
 type OperationID string
 
 const (
-	OperationIdentitySessionRead	OperationID = "identity.session.read"
-	OperationIdentityProfileRead	OperationID = "identity.profile.read"
-	OperationModelsList		OperationID = "models.list"
-	OperationConversationCreate	OperationID = "conversation.create_stream"
-	identityProfileRefreshInterval		= 5 * time.Minute
+	OperationIdentitySessionRead   OperationID = "identity.session.read"
+	OperationIdentityProfileRead   OperationID = "identity.profile.read"
+	OperationModelsList            OperationID = "models.list"
+	OperationConversationCreate    OperationID = "conversation.create_stream"
+	identityProfileRefreshInterval             = 5 * time.Minute
 )
 
 var (
-	ErrIdentityNotBound             = errors.New("browser profile has no confirmed ChatGPT account binding")
-	ErrIdentityMismatch             = errors.New("ChatGPT identity no longer matches the confirmed account binding")
-	ErrReauthenticationRequired     = errors.New("ChatGPT session requires reauthentication")
-	ErrUpstreamInteractionRequired  = errors.New("ChatGPT requires user interaction before this account can be used")
+	ErrIdentityNotBound            = errors.New("browser profile has no confirmed ChatGPT account binding")
+	ErrIdentityMismatch            = errors.New("ChatGPT identity no longer matches the confirmed account binding")
+	ErrReauthenticationRequired    = errors.New("ChatGPT session requires reauthentication")
+	ErrUpstreamInteractionRequired = errors.New("ChatGPT requires user interaction before this account can be used")
 )
 
 type OperationRequest struct {
@@ -237,10 +237,13 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	if a == nil || request.ProfileID != a.config.Profile {
 		return errors.New("browser operation profile does not match the local Agent profile")
 	}
-	browserRequest, _, err := buildOperationRequest(request.ID, request.Body, a.deviceID)
+	browserRequest, spec, err := buildOperationRequest(request.ID, request.Body, a.deviceID)
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	remaining := spec.maxResponseBytes
 	if err := a.ensureBoundIdentity(ctx, request.AccountID, request.ProfileID); err != nil {
 		return err
 	}
@@ -248,6 +251,13 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	err = a.fetch(ctx, browserRequest, func(event ResponseEvent) error {
 		if event.Type == "headers" {
 			status = event.Status
+		}
+		if err := ConsumeResponse(&remaining, event.Data); err != nil {
+			return err
+		}
+		if event.Type == "headers" && status == http.StatusOK && request.ID == OperationConversationCreate &&
+			!strings.HasPrefix(strings.ToLower(event.Headers["content-type"]), "text/event-stream") {
+			return ErrUnsupportedUpstream
 		}
 		return emit(event)
 	})
@@ -306,6 +316,10 @@ func (a *Agent) ConfirmIdentityBinding(ctx context.Context, accountID int64, pro
 	if identity.ID != expectedUserID {
 		return Identity{}, ErrIdentityMismatch
 	}
+	if err := a.checkCatalog(ctx); err != nil {
+		a.clearIdentityBindingLocked()
+		return Identity{}, err
+	}
 	a.boundIdentityID = identity.ID
 	a.bindingAccountID = accountID
 	a.bindingProfileID = profileID
@@ -335,6 +349,8 @@ func (a *Agent) verifyIdentityLocked(ctx context.Context) (Identity, error) {
 }
 
 func (a *Agent) readIdentity(ctx context.Context, operation OperationID) (Identity, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	request, _, err := buildOperationRequest(operation, nil, a.deviceID)
 	if err != nil {
 		return Identity{}, err
@@ -347,7 +363,7 @@ func (a *Agent) readIdentity(ctx context.Context, operation OperationID) (Identi
 			status = event.Status
 		case "chunk":
 			if body.Len()+len(event.Data) > 64<<10 {
-				return errors.New("sanitized identity response exceeds its size limit")
+				return ErrResponseTooLarge
 			}
 			_, _ = body.WriteString(event.Data)
 		}
@@ -473,35 +489,43 @@ func isCanonicalUUID(value string) bool {
 }
 
 type conversationPayload struct {
-	Action                       string                 `json:"action"`
-	Messages                     []conversationMessage  `json:"messages"`
-	ParentMessageID              string                 `json:"parent_message_id"`
-	Model                        string                 `json:"model"`
-	ClientPrepareState           string                 `json:"client_prepare_state"`
-	TimezoneOffsetMin            int                    `json:"timezone_offset_min"`
-	Timezone                     string                 `json:"timezone"`
-	HistoryAndTrainingDisabled   bool                   `json:"history_and_training_disabled"`
-	ConversationMode             struct { Kind string `json:"kind"` } `json:"conversation_mode"`
-	EnableMessageFollowups       bool                   `json:"enable_message_followups"`
-	SystemHints                  []json.RawMessage      `json:"system_hints"`
-	SupportsBuffering            bool                   `json:"supports_buffering"`
-	SupportedEncodings           []string               `json:"supported_encodings"`
-	ClientContextualInfo         struct { AppName string `json:"app_name"` } `json:"client_contextual_info"`
-	ParagenCOTSummaryDisplay     string                 `json:"paragen_cot_summary_display_override"`
-	ForceParallelSwitch          string                 `json:"force_parallel_switch"`
+	Action                     string                `json:"action"`
+	Messages                   []conversationMessage `json:"messages"`
+	ParentMessageID            string                `json:"parent_message_id"`
+	Model                      string                `json:"model"`
+	ClientPrepareState         string                `json:"client_prepare_state"`
+	TimezoneOffsetMin          int                   `json:"timezone_offset_min"`
+	Timezone                   string                `json:"timezone"`
+	HistoryAndTrainingDisabled bool                  `json:"history_and_training_disabled"`
+	ConversationMode struct {
+		Kind string `json:"kind"`
+	} `json:"conversation_mode"`
+	EnableMessageFollowups bool              `json:"enable_message_followups"`
+	SystemHints            []json.RawMessage `json:"system_hints"`
+	SupportsBuffering      bool              `json:"supports_buffering"`
+	SupportedEncodings     []string          `json:"supported_encodings"`
+	ClientContextualInfo struct {
+		AppName string `json:"app_name"`
+	} `json:"client_contextual_info"`
+	ParagenCOTSummaryDisplay string `json:"paragen_cot_summary_display_override"`
+	ForceParallelSwitch      string `json:"force_parallel_switch"`
 }
 
 type conversationMessage struct {
-	ID         string `json:"id"`
-	Author     struct { Role string `json:"role"` } `json:"author"`
-	Content    struct {
+	ID     string `json:"id"`
+	Author struct {
+		Role string `json:"role"`
+	} `json:"author"`
+	Content struct {
 		ContentType string   `json:"content_type"`
 		Parts       []string `json:"parts"`
 	} `json:"content"`
 	Metadata struct {
-		SelectedGitHubRepos     []json.RawMessage `json:"selected_github_repos"`
-		SelectedAllGitHubRepos  bool              `json:"selected_all_github_repos"`
-		SerializationMetadata   struct { CustomSymbolOffsets []json.RawMessage `json:"custom_symbol_offsets"` } `json:"serialization_metadata"`
+		SelectedGitHubRepos    []json.RawMessage `json:"selected_github_repos"`
+		SelectedAllGitHubRepos bool              `json:"selected_all_github_repos"`
+		SerializationMetadata struct {
+			CustomSymbolOffsets []json.RawMessage `json:"custom_symbol_offsets"`
+		} `json:"serialization_metadata"`
 	} `json:"metadata"`
 	CreateTime float64 `json:"create_time"`
 }

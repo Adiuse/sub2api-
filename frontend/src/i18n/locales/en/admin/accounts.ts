@@ -33,6 +33,12 @@ export default {
         offline: 'Browser Agent is paired but currently offline.',
         identityMismatch: 'The current ChatGPT identity does not match the confirmed account. Requests are blocked.',
         status: {
+          interactionRequired: 'Open the paired browser profile, complete the challenge, then confirm the same account here.',
+          reauthRequired: 'Sign in again in the paired browser profile.',
+          profileOffline: 'Browser profile offline.',
+          protocolIncompatible: 'Update the Agent to match the Gateway protocol.',
+          unsupportedUpstream: 'Unexpected upstream response. Routing is blocked.',
+          revoked: 'Revoked.',
           pendingIdentity: 'Waiting for ChatGPT sign-in.',
           pendingConfirmation: 'Identity detected; administrator confirmation required.',
           active: 'Connected and ready.',

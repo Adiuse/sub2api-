@@ -5,12 +5,14 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -150,33 +152,43 @@ func installHandler() error {
 	if err != nil {
 		return err
 	}
-	dataHome := os.Getenv("XDG_DATA_HOME")
-	if dataHome == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		dataHome = filepath.Join(home, ".local", "share")
-	}
-	if !filepath.IsAbs(dataHome) {
-		return errors.New("XDG_DATA_HOME must be absolute")
-	}
-	applications := filepath.Join(dataHome, "applications")
-	if err := os.MkdirAll(applications, 0700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(applications, ".sub2api-chatgpt-*.desktop")
+	current, err := user.Current()
 	if err != nil {
 		return err
 	}
-	name := file.Name()
-	defer func() { _ = os.Remove(name) }()
-	_, writeErr := file.WriteString(entry)
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	home, err := os.OpenRoot(current.HomeDir)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(name, filepath.Join(applications, handlerID)); err != nil {
+	defer func() { _ = home.Close() }()
+	base := filepath.Join(current.HomeDir, ".local", "share")
+	if configured := os.Getenv("XDG_DATA_HOME"); configured != "" {
+		base = configured
+	}
+	rel, err := filepath.Rel(current.HomeDir, base)
+	if err != nil || !filepath.IsLocal(rel) {
+		return errors.New("XDG_DATA_HOME must be inside the current home directory")
+	}
+	applications := filepath.Join(rel, "applications")
+	if err := home.MkdirAll(applications, 0700); err != nil {
+		return err
+	}
+	dir, err := home.OpenRoot(applications)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	name := ".sub2api-" + rand.Text()
+	file, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Remove(name) }()
+	_, writeErr := file.WriteString(entry)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	if err := dir.Rename(name, handlerID); err != nil {
 		return err
 	}
 	return exec.Command("xdg-mime", "default", handlerID, "x-scheme-handler/"+scheme).Run()

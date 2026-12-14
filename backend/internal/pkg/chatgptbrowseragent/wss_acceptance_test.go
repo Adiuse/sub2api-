@@ -253,3 +253,21 @@ func TestRemoteProtocolValidators(t *testing.T) {
 		t.Fatal("pairing without device credential accepted")
 	}
 }
+
+func TestActiveErrorValidationPrecedesMutation(t *testing.T) {
+	welcome := remoteFrame{AgentID: "agent", AccountID: 42, ProfileID: "work"}
+	for _, code := range []string{CodeIdentityMismatch, CodeInteractionRequired} {
+		health := &remoteSessionHealth{}
+		health.confirmReady(time.Now())
+		invalidations := 0
+		bad := welcome
+		bad.Type, bad.ErrorCode, bad.AccountID = "error", code, 43
+		if got := ClassifyConnectionError(applyRemoteActiveError(bad, welcome, health, func() { invalidations++ }), CodeUnknown); got.Code != CodeUnknown || invalidations != 0 || health.readyAt.Load() == 0 {
+			t.Fatal("invalid scope mutated readiness or identity")
+		}
+		bad.AccountID = welcome.AccountID
+		if got := ClassifyConnectionError(applyRemoteActiveError(bad, welcome, health, func() { invalidations++ }), CodeUnknown); string(got.Code) != code || invalidations != 1 || health.readyAt.Load() != 0 {
+			t.Fatal("valid identity error did not suspend readiness")
+		}
+	}
+}

@@ -406,7 +406,9 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	expiresAt := time.Now().Add(browserAgentPairingTTL)
 	hash := sha256.Sum256([]byte(code))
 
-	// Serialize intent replacement. Existing devices require explicit revocation.
+	// Serialize intent replacement, registration, revocation and scheduler mutations.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -452,10 +454,8 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb)`, accountID, profileID, adminID, hash[:],
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
 	old := s.sessions[accountID]
 	delete(s.sessions, accountID)
-	s.mu.Unlock()
 	if old != nil {
 		old.revoke()
 	}
@@ -464,8 +464,8 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb)`, accountID, profileID, adminID, hash[:],
 		defer cancel()
 		_, _ = s.db.ExecContext(cleanupCtx, `
 DELETE FROM chatgpt_browser_agent_pairings
-WHERE account_id=$1 AND created_by_admin_id=$2
-`, accountID, adminID)
+WHERE account_id=$1 AND created_by_admin_id=$2 AND pairing_code_hash=$3
+`, accountID, adminID, hash[:])
 		return nil, fmt.Errorf("exclude the unpaired account from scheduling: %w", err)
 	}
 	return &BrowserAgentPairing{Code: code, ProfileID: profileID, ExpiresAt: expiresAt}, nil
@@ -573,6 +573,8 @@ func (s *BrowserAgentService) HasBinding(ctx context.Context, accountID int64) (
 	if s == nil || s.db == nil || accountID <= 0 {
 		return false, nil
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var exists bool
 	err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
@@ -580,13 +582,16 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1)
 	if err != nil {
 		return false, err
 	}
+	if s.ownerLost.Load() {
+		return exists, nil
+	}
 	if !exists {
 		if err := s.clearAccountUnavailable(ctx, accountID); err != nil {
 			return false, fmt.Errorf("restore account scheduling after an expired or revoked Browser Agent pairing: %w", err)
 		}
 		return false, nil
 	}
-	if !s.IsAvailable(accountID) {
+	if !browserSessionAvailable(s.sessions[accountID]) {
 		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline_or_not_ready"); err != nil {
 			return false, fmt.Errorf("exclude unavailable Browser Agent account from scheduling: %w", err)
 		}
@@ -601,6 +606,10 @@ func (s *BrowserAgentService) IsAvailable(accountID int64) bool {
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	s.mu.RUnlock()
+	return browserSessionAvailable(session)
+}
+
+func browserSessionAvailable(session *browserAgentSession) bool {
 	return session != nil && session.ready.Load() && time.Since(time.Unix(0, session.lastBeat.Load())) <= browserAgentLeaseTTL
 }
 
@@ -658,6 +667,8 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	}
 	defer release()
 	ctx = ownedCtx
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -685,14 +696,13 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.mu.Lock()
 	session := s.sessions[accountID]
 	if session != nil && session.adminID == adminID {
+		session.ready.Store(false)
 		delete(s.sessions, accountID)
 	} else {
 		session = nil
 	}
-	s.mu.Unlock()
 	if session != nil {
 		session.revoke()
 	}
@@ -948,12 +958,28 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 		s.mu.Unlock()
 		return errors.New("browser agent gateway ownership lost")
 	}
-	s.sessions[accountID] = session
-	activeSession = session
-	s.mu.Unlock()
+	// Recheck after the proof: revocation may have raced the handshake.
+	var registered bool
+	if err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE id=$1::uuid AND account_id=$2 AND profile_id=$3 AND created_by_admin_id=$4)
+`, agentID, accountID, profileID, adminID).Scan(&registered); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if !registered {
+		s.mu.Unlock()
+		return browserAgentCredentialError("Browser Agent registration no longer exists")
+	}
+	if err := s.markAccountUnavailable(ctx, accountID, "agent_not_ready"); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if old != nil {
 		old.close()
 	}
+	s.sessions[accountID] = session
+	activeSession = session
+	s.mu.Unlock()
 	defer func() {
 		session.ready.Store(false)
 		if serveErr != nil && ctx.Err() == nil {
@@ -998,12 +1024,16 @@ WHERE id=$1::uuid`, agentID)
 	}); err != nil {
 		return err
 	}
-	if isPairing {
-		if _, err := s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_pending', state_changed_at=NOW() WHERE id=$1::uuid AND status='paired'", agentID); err != nil {
-			return err
+	if err := s.withCurrentBrowserSession(session, func() error {
+		if isPairing {
+			if _, err := s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_pending', state_changed_at=NOW() WHERE id=$1::uuid AND status='paired'", agentID); err != nil {
+				return err
+			}
 		}
-	}
-	if err := s.issueIdentityChallenge(session); err != nil {
+		session.stateMu.Lock()
+		defer session.stateMu.Unlock()
+		return s.issueIdentityChallenge(session)
+	}); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
@@ -1045,24 +1075,26 @@ WHERE id=$1::uuid`, agentID)
 		}
 		switch frame.Type {
 		case "heartbeat":
-			if _, err := s.db.ExecContext(ctx, `
+			if err := s.withCurrentBrowserSession(session, func() error {
+				if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
 WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
-				return fmt.Errorf("refresh Browser Agent lease: %w", err)
-			}
-			if !session.ready.Load() {
-				if err := s.markAccountUnavailable(ctx, accountID, "agent_not_ready"); err != nil {
-					return fmt.Errorf("keep unverified Browser Agent account out of scheduling: %w", err)
+					return fmt.Errorf("refresh Browser Agent lease: %w", err)
 				}
+				if !session.ready.Load() {
+					if err := s.markAccountUnavailable(ctx, accountID, "agent_not_ready"); err != nil {
+						return fmt.Errorf("keep unverified Browser Agent account out of scheduling: %w", err)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		case "identity":
 			if frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
 				return errors.New("browser agent sent an invalid identity projection")
 			}
-			session.stateMu.Lock()
-			err := s.acceptIdentity(ctx, session, frame)
-			session.stateMu.Unlock()
-			if err != nil {
+			if err := s.acceptIdentity(ctx, session, frame); err != nil {
 				return err
 			}
 		case "profile_offline":
@@ -1162,7 +1194,26 @@ func validBrowserAgentIdentity(identity browserAgentIdentity) bool {
 		!strings.ContainsAny(identity.ID+identity.Email+identity.Name, "\r\n\x00")
 }
 
+// Hold the registry read lock through the mutation, not just its initial check.
+// Registration, replacement and revocation take the write lock.
+func (s *BrowserAgentService) withCurrentBrowserSession(session *browserAgentSession, mutate func() error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.ownerLost.Load() || s.sessions[session.accountID] != session {
+		return errors.New("stale browser agent session")
+	}
+	return mutate()
+}
+
 func (s *BrowserAgentService) acceptIdentity(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
+	return s.withCurrentBrowserSession(session, func() error {
+		session.stateMu.Lock()
+		defer session.stateMu.Unlock()
+		return s.acceptIdentityLocked(ctx, session, frame)
+	})
+}
+
+func (s *BrowserAgentService) acceptIdentityLocked(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
 	if frame.AgentID != session.agentID || frame.AccountID != session.accountID || frame.ProfileID != session.profileID ||
 		frame.Identity == nil || !validBrowserAgentIdentity(*frame.Identity) {
 		return errors.New("browser agent identity projection is invalid")
@@ -1303,13 +1354,19 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	}
 	s.mu.RLock()
 	session := s.sessions[accountID]
-	s.mu.RUnlock()
-	if session == nil || !session.ready.Load() || time.Since(time.Unix(0, session.lastBeat.Load())) > browserAgentLeaseTTL {
-		if err := s.markAccountUnavailable(ctx, accountID, "agent_offline"); err != nil {
+	if s.ownerLost.Load() {
+		s.mu.RUnlock()
+		return errors.New("browser agent gateway ownership lost")
+	}
+	if !browserSessionAvailable(session) {
+		err := s.markAccountUnavailable(ctx, accountID, "agent_offline")
+		s.mu.RUnlock()
+		if err != nil {
 			return fmt.Errorf("exclude offline Browser Agent account from scheduling: %w", err)
 		}
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
+	s.mu.RUnlock()
 	return session.execute(ctx, operation, body, emit)
 }
 
@@ -1523,6 +1580,11 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	for {
 		select {
 		case response, ok := <-waiter:
+			select {
+			case <-session.closed:
+				return errors.New("browser agent connection closed during request")
+			default:
+			}
 			if !ok {
 				return errors.New("browser agent connection closed during request")
 			}
@@ -1584,6 +1646,12 @@ func (session *browserAgentSession) revoke() {
 }
 
 func (s *BrowserAgentService) suspendIdentity(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
+	return s.withCurrentBrowserSession(session, func() error {
+		return s.suspendIdentityLocked(ctx, session, frame)
+	})
+}
+
+func (s *BrowserAgentService) suspendIdentityLocked(ctx context.Context, session *browserAgentSession, frame browserAgentFrame) error {
 	session.stateMu.Lock()
 	defer session.stateMu.Unlock()
 	if frame.Type == "identity_unavailable" && (frame.Nonce == "" || frame.Nonce != session.identityNonce || time.Now().After(session.identityNonceExpiry)) {

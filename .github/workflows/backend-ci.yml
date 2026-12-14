@@ -45,6 +45,9 @@ jobs:
       - name: Integration tests
         working-directory: backend
         run: make test-integration
+      - name: Browser Agent race regression
+        working-directory: backend
+        run: go test -race -count=1 ./internal/pkg/chatgptbrowseragent ./internal/service -run 'Test(BrowserAgent|Remote|WSS|ActiveError|Reconnect|SharedConnection|ConfirmationBound)'
 
   frontend:
     runs-on: ubuntu-latest

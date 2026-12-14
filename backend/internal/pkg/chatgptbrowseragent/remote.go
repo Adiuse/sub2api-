@@ -434,6 +434,15 @@ func remoteActiveError(frame, welcome remoteFrame) error {
 	return remoteHandshakeError(frame)
 }
 
+func applyRemoteActiveError(frame, welcome remoteFrame, health *remoteSessionHealth, invalidate func()) error {
+	classified := ClassifyConnectionError(remoteActiveError(frame, welcome), CodeUnknown)
+	if classified.Code == CodeIdentityMismatch || classified.Code == CodeInteractionRequired {
+		health.readyAt.Store(0)
+		invalidate()
+	}
+	return classified
+}
+
 func remoteFrameMatchesScope(frame, welcome remoteFrame) bool {
 	return frame.AgentID == welcome.AgentID && frame.AccountID == welcome.AccountID && frame.ProfileID == welcome.ProfileID
 }
@@ -818,11 +827,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				request.cancel()
 			}
 		case "error":
-			if frame.ErrorCode == CodeIdentityMismatch || frame.ErrorCode == CodeInteractionRequired {
-				health.readyAt.Store(0)
-				agent.invalidateIdentityBinding()
-			}
-			return remoteActiveError(frame, welcome)
+			return applyRemoteActiveError(frame, welcome, health, agent.invalidateIdentityBinding)
 		case "revoke":
 			if frame.AgentID != welcome.AgentID || frame.ProfileID != welcome.ProfileID || frame.AccountID != welcome.AccountID {
 				return errRemoteProtocol

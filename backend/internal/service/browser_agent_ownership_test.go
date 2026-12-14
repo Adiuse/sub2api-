@@ -76,3 +76,43 @@ func TestBrowserAgentGatewayErrorProducer(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserAgentStaleSessionCannotMutate(t *testing.T) {
+	svc := NewBrowserAgentService(nil, nil, nil)
+	old := &browserAgentSession{accountID: 42}
+	current := &browserAgentSession{accountID: 42}
+	svc.sessions[42] = current
+	if err := svc.withCurrentBrowserSession(old, func() error {
+		t.Fatal("stale mutation ran")
+		return nil
+	}); err == nil {
+		t.Fatal("stale session was accepted")
+	}
+	if svc.acceptIdentity(t.Context(), old, browserAgentFrame{}) == nil || svc.suspendIdentity(t.Context(), old, browserAgentFrame{}) == nil {
+		t.Fatal("old session changed identity")
+	}
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = svc.withCurrentBrowserSession(current, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+		close(finished)
+	}()
+	<-entered
+	if svc.mu.TryLock() {
+		svc.mu.Unlock()
+		close(release)
+		<-finished
+		t.Fatal("replacement can race an in-flight mutation")
+	}
+	close(release)
+	<-finished
+	svc.mu.Lock()
+	delete(svc.sessions, 42)
+	svc.mu.Unlock()
+	if svc.suspendIdentity(t.Context(), current, browserAgentFrame{}) == nil {
+		t.Fatal("revoked session still accepted")
+	}
+}

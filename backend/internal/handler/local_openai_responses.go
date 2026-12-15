@@ -640,6 +640,10 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
+		if json.Valid(body) && !localJSONNoDuplicateKeys(body) {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
 		replaceLocalBody(c, body)
 		var req map[string]json.RawMessage
 		if json.Unmarshal(body, &req) != nil || req == nil {

@@ -7,11 +7,11 @@ import (
 )
 
 func TestParseLimitedSSEEnforcesTotalResponseLimit(t *testing.T) {
-	valid := "data: [DONE]\\n\\n"
+	valid := "data: [DONE]\n\n"
 	if err := parseLimitedSSE(strings.NewReader(valid), func(Event) error { return nil }); err != nil {
 		t.Fatalf("valid small stream rejected: %v", err)
 	}
-	oversized := strings.Repeat(":\\n", maxStreamResponseBytes/2+1)
+	oversized := strings.Repeat(":\n", maxStreamResponseBytes/2+1)
 	if err := parseLimitedSSE(strings.NewReader(oversized), func(Event) error { return nil }); !errors.Is(err, errStreamResponseTooLarge) {
 		t.Fatalf("oversized stream was not rejected: %v", err)
 	}

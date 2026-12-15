@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 )
 
 type OperationID string
@@ -263,7 +266,7 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 			return ErrReauthenticationRequired
 		}
 		if event.Type == "headers" && status == http.StatusOK && request.ID == OperationConversationCreate &&
-			!strings.HasPrefix(strings.ToLower(event.Headers["content-type"]), "text/event-stream") {
+			!validConversationMediaType(event.Headers["content-type"]) {
 			return ErrUnsupportedUpstream
 		}
 		if request.ID == OperationModelsList && event.Type == "chunk" && status == http.StatusOK {
@@ -325,6 +328,8 @@ func (a *Agent) ConfirmIdentityBinding(ctx context.Context, accountID int64, pro
 	}
 	a.identityMu.Lock()
 	defer a.identityMu.Unlock()
+	// A failed re-confirmation must never preserve the previous routing grant.
+	a.clearIdentityBindingLocked()
 	identity, err := a.verifyIdentityLocked(ctx)
 	if err != nil {
 		return Identity{}, err
@@ -404,7 +409,7 @@ func (a *Agent) readIdentity(ctx context.Context, operation OperationID) (Identi
 		return Identity{}, err
 	}
 	var identity Identity
-	if err := json.Unmarshal(body.Bytes(), &identity); err != nil {
+	if !strictjson.Object(body.Bytes()) || json.Unmarshal(body.Bytes(), &identity) != nil {
 		return Identity{}, errors.New("ChatGPT identity response was not a sanitized identity object")
 	}
 	identity.ID = strings.TrimSpace(identity.ID)
@@ -546,11 +551,16 @@ type conversationMessage struct {
 	CreateTime float64 `json:"create_time"`
 }
 
+func validConversationMediaType(value string) bool {
+	mediaType, _, err := mime.ParseMediaType(value)
+	return err == nil && mediaType == "text/event-stream"
+}
+
 func validateConversationPayload(body []byte) error {
-	if len(body) == 0 || len(body) > maxRequestBodyBytes || !json.Valid(body) {
+	if len(body) == 0 || len(body) > maxRequestBodyBytes {
 		return errors.New("conversation operation requires a valid bounded JSON body")
 	}
-	if err := rejectDuplicateJSONKeys(body); err != nil {
+	if err := strictjson.Check(body); err != nil {
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -593,73 +603,6 @@ func validateConversationPayload(body []byte) error {
 			return errors.New("conversation operation contains duplicate message IDs")
 		}
 		seen[message.ID] = struct{}{}
-	}
-	return nil
-}
-
-func rejectDuplicateJSONKeys(body []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	nodes := 0
-	if err := consumeJSONValue(decoder, 0, &nodes); err != nil {
-		return errors.New("conversation operation payload contains invalid or duplicate JSON keys")
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return errors.New("conversation operation payload contains trailing JSON data")
-	}
-	return nil
-}
-
-func consumeJSONValue(decoder *json.Decoder, depth int, nodes *int) error {
-	*nodes = *nodes + 1
-	if depth > 64 || *nodes > 100000 {
-		return errors.New("JSON complexity limit")
-	}
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := make(map[string]struct{})
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return errors.New("JSON object key is not a string")
-			}
-			normalized := strings.ToLower(key)
-			if _, exists := seen[normalized]; exists {
-				return errors.New("duplicate JSON object key")
-			}
-			seen[normalized] = struct{}{}
-			if err := consumeJSONValue(decoder, depth+1, nodes); err != nil {
-				return err
-			}
-		}
-		closing, err := decoder.Token()
-		if err != nil || closing != json.Delim('}') {
-			return errors.New("unterminated JSON object")
-		}
-	case '[':
-		for decoder.More() {
-			if err := consumeJSONValue(decoder, depth+1, nodes); err != nil {
-				return err
-			}
-		}
-		closing, err := decoder.Token()
-		if err != nil || closing != json.Delim(']') {
-			return errors.New("unterminated JSON array")
-		}
-	default:
-		return errors.New("unexpected JSON delimiter")
 	}
 	return nil
 }

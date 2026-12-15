@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 )
 
 const (
@@ -28,6 +29,19 @@ const (
 type BatchLine struct {
 	CustomID string
 	Body     json.RawMessage
+}
+
+// CanonicalOptions prevents disagreement between case-sensitive map lookups
+// and the case-insensitive field matching used by typed JSON consumers.
+func CanonicalOptions(body map[string]json.RawMessage, names ...string) bool {
+	for key := range body {
+		for _, name := range names {
+			if key != name && strings.EqualFold(key, name) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func ParseBatchInput(data []byte, endpoint string) ([]BatchLine, error) {
@@ -54,11 +68,14 @@ func ParseBatchInput(data []byte, endpoint string) ([]BatchLine, error) {
 		}
 		d := json.NewDecoder(bytes.NewReader(line))
 		d.DisallowUnknownFields()
-		if d.Decode(&row) != nil || !uniqueBatchObject(line) || !json.Valid(line) || row.Method != "POST" || row.URL != endpoint || strings.TrimSpace(row.CustomID) == "" || len(row.CustomID) > 128 || seen[row.CustomID] {
+		if d.Decode(&row) != nil || !strictjson.Object(line) || row.Method != "POST" || row.URL != endpoint || strings.TrimSpace(row.CustomID) == "" || len(row.CustomID) > 128 || seen[row.CustomID] {
 			return nil, ErrInvalid
 		}
 		var body map[string]json.RawMessage
-		if !uniqueBatchObject(row.Body) || json.Unmarshal(row.Body, &body) != nil || body == nil {
+		if !strictjson.Object(row.Body) || json.Unmarshal(row.Body, &body) != nil || body == nil {
+			return nil, ErrInvalid
+		}
+		if !CanonicalOptions(body, "model", "stream", "background", "conversation", "previous_response_id") {
 			return nil, ErrInvalid
 		}
 		var model string
@@ -67,8 +84,7 @@ func ParseBatchInput(data []byte, endpoint string) ([]BatchLine, error) {
 		}
 		for _, field := range []string{"stream", "background"} {
 			if raw, ok := body[field]; ok {
-				var enabled bool
-				if json.Unmarshal(raw, &enabled) != nil || enabled {
+				if string(raw) != "false" {
 					return nil, ErrInvalid
 				}
 			}
@@ -90,94 +106,6 @@ func ParseBatchInput(data []byte, endpoint string) ([]BatchLine, error) {
 		return nil, ErrInvalid
 	}
 	return lines, nil
-}
-
-// Reject duplicate top-level fields before any JSON normalization.
-func uniqueBatchObject(raw []byte) bool {
-	if len(raw) == 0 || !json.Valid(raw) {
-		return false
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	first, err := d.Token()
-	if err != nil || first != json.Delim('{') {
-		return false
-	}
-	nodes := 0
-	var read func(int) error
-	read = func(depth int) error {
-		nodes++
-		if depth > 64 || nodes > 100000 {
-			return ErrLimit
-		}
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch token {
-		case json.Delim('{'):
-			seen := make(map[string]bool)
-			for d.More() {
-				keyToken, err := d.Token()
-				if err != nil {
-					return err
-				}
-				key, ok := keyToken.(string)
-				if !ok {
-					return ErrInvalid
-				}
-				key = strings.ToLower(key)
-				if seen[key] {
-					return ErrInvalid
-				}
-				seen[key] = true
-				if err := read(depth + 1); err != nil {
-					return err
-				}
-			}
-			closing, err := d.Token()
-			if err != nil || closing != json.Delim('}') {
-				return ErrInvalid
-			}
-		case json.Delim('['):
-			for d.More() {
-				if err := read(depth + 1); err != nil {
-					return err
-				}
-			}
-			closing, err := d.Token()
-			if err != nil || closing != json.Delim(']') {
-				return ErrInvalid
-			}
-		case json.Delim('}'), json.Delim(']'):
-			return ErrInvalid
-		}
-		return nil
-	}
-	seen := make(map[string]bool)
-	for d.More() {
-		keyToken, err := d.Token()
-		if err != nil {
-			return false
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return false
-		}
-		key = strings.ToLower(key)
-		if seen[key] {
-			return false
-		}
-		seen[key] = true
-		if err := read(1); err != nil {
-			return false
-		}
-	}
-	closing, err := d.Token()
-	if err != nil || closing != json.Delim('}') {
-		return false
-	}
-	_, err = d.Token()
-	return err == io.EOF
 }
 
 type Batch struct {

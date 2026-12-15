@@ -37,5 +37,5 @@ func ParseStream(reader io.Reader, emit func(Event) error) error {
 	if reader == nil || emit == nil {
 		return errors.New("ChatGPT Web stream reader and callback are required")
 	}
-	return parseSSE(reader, emit)
+	return parseLimitedSSE(reader, emit)
 }

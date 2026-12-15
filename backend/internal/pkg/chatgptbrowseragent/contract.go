@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 )
 
 var (
@@ -47,7 +49,7 @@ func validCatalog(body string) bool {
 			Slug string `json:"slug"`
 		} `json:"models"`
 	}
-	if json.Unmarshal([]byte(body), &catalog) != nil || len(catalog.Models) == 0 {
+	if !strictjson.Object([]byte(body)) || json.Unmarshal([]byte(body), &catalog) != nil || len(catalog.Models) == 0 {
 		return false
 	}
 	for _, model := range catalog.Models {

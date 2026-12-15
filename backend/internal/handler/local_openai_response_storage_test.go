@@ -129,6 +129,12 @@ func TestLocalStoredResponseStreamTerminalAfterCommit(t *testing.T) {
 func TestLocalStoredResponseStreamRejectsInvalidTerminalSequences(t *testing.T) {
 	const lateError = "event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_failure\"}\n\n"
 	for _, tc := range []struct{ name, frames, want string }{
+		{"duplicate done", localResponseTerminalFrame + localResponseDoneFrame + localResponseDoneFrame, "invalid_terminal_sequence"},
+		{"ambiguous error label", strings.Replace(localResponseTerminalFrame, "event: response.completed", "event: error", 1), "invalid_terminal_sequence"},
+		{"duplicate status", strings.Replace(localResponseTerminalFrame, `"status":`, `"status":"failed","status":`, 1), "invalid_terminal_sequence"},
+		{"repeated sequence", localResponseDeltaFrame + localResponseDeltaFrame + localResponseTerminalFrame, "invalid_terminal_sequence"},
+		{"decreasing sequence", localResponseDeltaFrame + strings.Replace(localResponseTerminalFrame, `"sequence_number":2`, `"sequence_number":0`, 1), "invalid_terminal_sequence"},
+		{"invalid delta", "event: response.output_text.delta\ndata: {broken}\n\n" + localResponseTerminalFrame, "invalid_terminal_sequence"},
 		{"missing terminal", localResponseDeltaFrame, "missing_terminal_event"},
 		{"premature done marker", localResponseDeltaFrame + localResponseDoneFrame, "invalid_terminal_sequence"},
 		{"truncated terminal", strings.TrimSuffix(localResponseTerminalFrame, "\n\n"), "invalid_terminal_sequence"},
@@ -342,4 +348,27 @@ func TestLocalToolOutputFileReferences(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestLocalResponsesRejectAmbiguousInputBeforeDispatch(t *testing.T) {
+	for _, raw := range []string{`{"store":`, `{"Store":false}`, `{"Stream":true}`, `{"Conversation":"other"}`, `{"input":[{"x":0,"X":1}]}`} {
+		r, h, mock := localStorageTestRouter(t)
+		r.POST("/v1/responses", h.WrapResponses(func(*gin.Context) { t.Fatal("invalid request dispatched") }))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw)))
+		require.Equal(t, http.StatusBadRequest, w.Code, raw)
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestLocalResponsesRejectAmbiguousUnaryBeforeStorage(t *testing.T) {
+	r, h, mock := localStorageTestRouter(t)
+	r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+		c.Data(http.StatusOK, "application/json", []byte(`{"id":"one","ID":"two","object":"response","status":"completed","output":[]}`))
+	}))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt","input":"hello"}`)))
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.NotContains(t, w.Body.String(), "completed")
+	require.NoError(t, mock.ExpectationsWereMet())
 }

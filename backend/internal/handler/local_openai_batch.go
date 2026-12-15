@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
@@ -341,7 +342,7 @@ func dispatchLocalBatch(parent context.Context, router http.Handler, claim local
 }
 
 func validLocalBatchResponse(endpoint string, status int, body []byte) bool {
-	if !localJSONNoDuplicateKeys(body) {
+	if (endpoint != "/v1/responses" && endpoint != "/v1/chat/completions") || !localJSONNoDuplicateKeys(body) {
 		return false
 	}
 	var object map[string]json.RawMessage
@@ -349,7 +350,10 @@ func validLocalBatchResponse(endpoint string, status int, body []byte) bool {
 		return false
 	}
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
-		return true
+		return status >= 400 && status <= 599 && localJSONNoDuplicateKeys(object["error"])
+	}
+	if raw := object["error"]; len(raw) != 0 && string(raw) != "null" {
+		return false
 	}
 	var id, kind string
 	if len(object["id"]) == 0 || json.Unmarshal(object["id"], &id) != nil || strings.TrimSpace(id) == "" {
@@ -360,9 +364,36 @@ func validLocalBatchResponse(endpoint string, status int, body []byte) bool {
 	}
 	switch endpoint {
 	case "/v1/responses":
-		return kind == "response"
+		var items []json.RawMessage
+		if kind != "response" || string(object["status"]) != `"completed"` ||
+			json.Unmarshal(object["output"], &items) != nil || items == nil {
+			return false
+		}
+		for _, item := range items {
+			var entry struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(item, &entry) != nil || strings.TrimSpace(entry.Type) == "" {
+				return false
+			}
+		}
+		return true
 	case "/v1/chat/completions":
-		return kind == "chat.completion"
+		var choices []struct {
+			Message struct {
+				Role string `json:"role"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		}
+		if kind != "chat.completion" || json.Unmarshal(object["choices"], &choices) != nil || len(choices) == 0 {
+			return false
+		}
+		for _, choice := range choices {
+			if choice.Message.Role != "assistant" || strings.TrimSpace(choice.FinishReason) == "" {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}

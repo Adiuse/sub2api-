@@ -1,6 +1,7 @@
 package chatgptbrowseragent
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ func TestCatalogContract(t *testing.T) {
 	if !validCatalog(`{"models":[{"slug":"fixture"}]}`) {
 		t.Fatal("valid model fixture rejected")
 	}
-	for _, body := range []string{`{"models":[]}`, `{"data":[]}`, `{"models":[{"id":"fixture"}]}`, "<html>"} {
+	for _, body := range []string{`{"models":[{"slug":"first","slug":"last"}]}`, `{"models":[]}`, `{"data":[]}`, `{"models":[{"id":"fixture"}]}`, "<html>"} {
 		if validCatalog(body) {
 			t.Fatal("incompatible catalog accepted")
 		}
@@ -57,5 +58,20 @@ func TestOperationCannotRedirectToAnotherPath(t *testing.T) {
 		if _, err := validateOperationRequest(req); err == nil {
 			t.Fatal("unexpected operation path allowed")
 		}
+	}
+}
+
+func TestFailedReconfirmationDropsExistingBinding(t *testing.T) {
+	a := &Agent{
+		config: Config{Profile: "work"}, cdp: &cdpClient{}, hiddenSession: "hidden",
+		boundIdentityID: "previous", bindingProfileID: "work", bindingAccountID: 1,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.ConfirmIdentityBinding(ctx, 1, "work", "previous"); err == nil {
+		t.Fatal("cancelled verification succeeded")
+	}
+	if a.boundIdentityID != "" || a.bindingProfileID != "" || a.bindingAccountID != 0 || !a.profileVerifiedAt.IsZero() {
+		t.Fatal("stale routing grant survived re-confirmation")
 	}
 }

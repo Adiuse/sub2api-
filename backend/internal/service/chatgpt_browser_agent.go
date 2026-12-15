@@ -1121,7 +1121,7 @@ WHERE id=$1::uuid`, agentID)
 		}
 		var frame browserAgentFrame
 		if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
-			return err
+			return session.protocolError()
 		}
 		if !validBrowserAgentInboundFrameBounds(frame) {
 			return session.protocolError()

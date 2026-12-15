@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 	"github.com/gorilla/websocket"
 )
 
@@ -101,100 +102,18 @@ func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *Connectio
 	}
 }
 
-// DecodeConnectionFrame rejects duplicate (including case-folded) top-level
-// fields before JSON unmarshalling. Malformed input is never a credential error.
+// DecodeConnectionFrame checks the complete wire object before decoding into
+// a typed target. Both handshake and active peers use the same contract.
 func DecodeConnectionFrame(payload []byte, target any) error {
 	protocol := func(err error) error { return NewConnectionError(CodeProtocolIncompatible, err, 0) }
-	if len(payload) == 0 || len(payload) > maxRemoteFrameBytes {
+	if len(payload) > maxRemoteFrameBytes || !strictjson.Object(payload) {
 		return protocol(nil)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return protocol(err)
+	var envelope struct {
+		Type string `json:"type"`
 	}
-	nodes := 0
-	hasType := false
-	var walk func(int) error
-	walk = func(depth int) error {
-		nodes++
-		if depth > 64 || nodes > 100000 {
-			return errors.New("browser agent frame complexity limit")
-		}
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		switch token {
-		case json.Delim('{'):
-			seen := make(map[string]bool)
-			for decoder.More() {
-				keyToken, err := decoder.Token()
-				if err != nil {
-					return err
-				}
-				key, ok := keyToken.(string)
-				if !ok {
-					return errors.New("invalid browser agent frame key")
-				}
-				key = strings.ToLower(key)
-				if seen[key] {
-					return errors.New("duplicate browser agent frame field")
-				}
-				seen[key] = true
-				if err := walk(depth + 1); err != nil {
-					return err
-				}
-			}
-			closing, err := decoder.Token()
-			if err != nil || closing != json.Delim('}') {
-				return errors.New("invalid browser agent frame object")
-			}
-		case json.Delim('['):
-			for decoder.More() {
-				if err := walk(depth + 1); err != nil {
-					return err
-				}
-			}
-			closing, err := decoder.Token()
-			if err != nil || closing != json.Delim(']') {
-				return errors.New("invalid browser agent frame array")
-			}
-		case json.Delim('}'), json.Delim(']'):
-			return errors.New("unexpected browser agent frame delimiter")
-		}
-		return nil
-	}
-	// The root object was already opened above; walk its members without
-	// consuming a second opening token.
-	rootSeen := make(map[string]bool)
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return protocol(err)
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return protocol(nil)
-		}
-		key = strings.ToLower(key)
-		if rootSeen[key] {
-			return protocol(nil)
-		}
-		rootSeen[key] = true
-		if key == "type" {
-			hasType = true
-		}
-		if err := walk(1); err != nil {
-			return protocol(err)
-		}
-	}
-	closing, err := decoder.Token()
-	if err != nil || closing != json.Delim('}') || !hasType {
-		return protocol(err)
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return protocol(err)
+	if json.Unmarshal(payload, &envelope) != nil || envelope.Type == "" || strings.TrimSpace(envelope.Type) != envelope.Type {
+		return protocol(nil)
 	}
 	strictDecoder := json.NewDecoder(bytes.NewReader(payload))
 	strictDecoder.DisallowUnknownFields()

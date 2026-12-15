@@ -20,6 +20,10 @@ func TestLocalBatchInputValidation(t *testing.T) {
 	require.Equal(t, "b", lines[1].CustomID)
 	require.JSONEq(t, `{"model":"gpt","input":"hello","store":false}`, string(lines[0].Body))
 	for _, bad := range []string{
+		line("a", `{"model":"gpt","Stream":true}`),
+		line("a", `{"model":"gpt","stream":null}`),
+		line("a", `{"model":"gpt","BACKGROUND":true}`),
+		line("a", `{"model":"gpt","Previous_Response_ID":"other"}`),
 		valid + "\n" + valid,
 		strings.Replace(valid, "POST", "GET", 1),
 		strings.Replace(valid, endpoint, "/v1/chat/completions", 1),

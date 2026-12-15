@@ -68,6 +68,8 @@ type responseStreamCaptureWriter struct {
 	terminalType   string
 	response       json.RawMessage
 	terminalSeen   bool
+	doneSeen       bool
+	sequenceSeen   bool
 	upstreamFailed bool
 	sequenceNumber int64
 	writeErr       error
@@ -137,24 +139,36 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 		eventType, data := parseResponseSSEFrame(frame)
 		var envelope struct {
 			Type           string          `json:"type"`
-			SequenceNumber int64           `json:"sequence_number"`
+			SequenceNumber *int64          `json:"sequence_number"`
 			Response       json.RawMessage `json:"response"`
 		}
-		var decodeErr error
 		doneMarker := bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]"))
 		// Clients may stop reading at [DONE]. Do not forward that marker
 		// unless an actual terminal response event is already withheld.
-		if doneMarker && !w.terminalSeen {
+		if doneMarker && (!w.terminalSeen || w.doneSeen || eventType != "") {
 			return errInvalidResponseStream
 		}
 		if len(data) > 0 && !doneMarker {
-			decodeErr = json.Unmarshal(data, &envelope)
+			if !localJSONNoDuplicateKeys(data) || json.Unmarshal(data, &envelope) != nil ||
+				(eventType != "" && envelope.Type != "" && envelope.Type != eventType) {
+				return errInvalidResponseStream
+			}
+			if n := envelope.SequenceNumber; n != nil {
+				if *n < 0 || (w.sequenceSeen && *n <= w.sequenceNumber) {
+					return errInvalidResponseStream
+				}
+				w.sequenceSeen = true
+				w.sequenceNumber = *n
+			}
 		}
 		if eventType == "" {
 			eventType = envelope.Type
 		}
 		terminal := eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.failed"
-		if eventType == "error" || envelope.Type == "error" {
+		if doneMarker {
+			w.doneSeen = true
+		}
+		if eventType == "error" {
 			w.upstreamFailed = true
 			// A late error is delivered instead of the withheld success.
 			if err := w.writeFrame(frame); err != nil {
@@ -165,7 +179,7 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 		}
 		// Both the SSE event and JSON type are visible to clients. A delta
 		// label must never allow a terminal payload to bypass storage.
-		if (terminal && decodeErr != nil) || (envelope.Type != "" && envelope.Type != eventType) {
+		if terminal && len(envelope.Response) == 0 {
 			return errInvalidResponseStream
 		}
 		if w.terminalSeen {
@@ -177,9 +191,6 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 			}
 			w.trailing = append(w.trailing, frame...)
 			continue
-		}
-		if envelope.SequenceNumber > w.sequenceNumber {
-			w.sequenceNumber = envelope.SequenceNumber
 		}
 		switch eventType {
 		case "response.completed", "response.incomplete", "response.failed":
@@ -608,7 +619,7 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 		return
 	}
 	var result localResponseResult
-	if json.Unmarshal(capture.response, &result) != nil || result.ID == "" || result.Object != "response" ||
+	if json.Unmarshal(capture.response, &result) != nil || strings.TrimSpace(result.ID) == "" || result.Object != "response" ||
 		(result.Status != "completed" && result.Status != "incomplete" && result.Status != "failed") ||
 		capture.terminalType != "response."+result.Status {
 		_ = capture.writePersistenceError("invalid_terminal_response", "The upstream terminal event contained an invalid response object")
@@ -640,14 +651,18 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
-		if json.Valid(body) && !localJSONNoDuplicateKeys(body) {
+		if !localJSONNoDuplicateKeys(body) {
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
 		replaceLocalBody(c, body)
 		var req map[string]json.RawMessage
 		if json.Unmarshal(body, &req) != nil || req == nil {
-			next(c)
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
+		if !localopenai.CanonicalOptions(req, "store", "stream", "conversation", "previous_response_id", "input") {
+			localError(c, localopenai.ErrInvalid)
 			return
 		}
 		store := true
@@ -778,7 +793,7 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 		}
 		if status >= 200 && status < 300 {
 			var result localResponseResult
-			if json.Unmarshal(response, &result) != nil || result.ID == "" || result.Object != "response" {
+			if !localJSONNoDuplicateKeys(response) || json.Unmarshal(response, &result) != nil || strings.TrimSpace(result.ID) == "" || result.Object != "response" {
 				c.Writer.Header().Del("Content-Length")
 				localError(c, localopenai.ErrInvalid)
 				return

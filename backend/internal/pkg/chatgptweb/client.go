@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 )
 
 const (
-	defaultBaseURL = "https://chatgpt.com"
+	defaultBaseURL         = "https://chatgpt.com"
 	maxStreamResponseBytes = 32 << 20
 )
 
@@ -91,10 +93,7 @@ func (e *UpstreamError) Error() string {
 	if e == nil {
 		return "ChatGPT Web upstream error"
 	}
-	if e.Message == "" {
-		return fmt.Sprintf("ChatGPT Web upstream returned HTTP %d", e.StatusCode)
-	}
-	return fmt.Sprintf("ChatGPT Web upstream returned HTTP %d: %s", e.StatusCode, e.Message)
+	return fmt.Sprintf("ChatGPT Web upstream returned HTTP %d", e.StatusCode)
 }
 
 func New(cfg Config) (*Client, error) {
@@ -150,7 +149,7 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 		return nil, errors.New("ChatGPT Web model catalog returned an empty HTTP response")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read ChatGPT Web model catalog: %w", err)
 	}
@@ -314,6 +313,9 @@ func buildConversationPayloadWithTimezone(model string, messages []Message, time
 }
 
 func parseModels(body []byte) ([]Model, error) {
+	if len(body) > 4<<20 || strictjson.Check(body) != nil {
+		return nil, errors.New("invalid or oversized ChatGPT Web model catalog")
+	}
 	var root any
 	if err := json.Unmarshal(body, &root); err != nil {
 		return nil, fmt.Errorf("decode ChatGPT Web model catalog: %w", err)
@@ -382,22 +384,9 @@ func firstString(record map[string]any, keys ...string) string {
 	return ""
 }
 
-func upstreamError(status int, body []byte) error {
-	message := ""
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) == nil {
-		if nested, ok := payload["error"].(map[string]any); ok {
-			message, _ = nested["message"].(string)
-		}
-		if message == "" {
-			message, _ = payload["message"].(string)
-		}
-	}
-	message = strings.TrimSpace(message)
-	if len(message) > 400 {
-		message = message[:400]
-	}
-	return &UpstreamError{StatusCode: status, Message: message}
+func upstreamError(status int, _ []byte) error {
+	// Provider error bodies may echo prompts and credentials.
+	return &UpstreamError{StatusCode: status}
 }
 
 func parseLimitedSSE(r io.Reader, emit func(Event) error) error {
@@ -430,6 +419,9 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 			done = true
 			eventType = ""
 			return decoder.emitDone()
+		}
+		if !strictjson.Object(payload) {
+			return errors.New("invalid ChatGPT Web stream event")
 		}
 		var object map[string]any
 		if err := json.Unmarshal(payload, &object); err != nil {

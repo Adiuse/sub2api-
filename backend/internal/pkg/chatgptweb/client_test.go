@@ -85,6 +85,8 @@ func TestParseSSERequiresExplicitTerminalAndRejectsErrors(t *testing.T) {
 		name, suffix string
 		ok           bool
 	}{
+		{"null payload", "data: null\n\ndata: [DONE]\n\n", false},
+		{"duplicate error", "data: {\"error\":{},\"error\":null}\n\ndata: [DONE]\n\n", false},
 		{"truncated", "", false},
 		{"error event", "event: error\ndata: {\"message\":\"private upstream detail\"}\n\ndata: [DONE]\n\n", false},
 		{"error envelope", "data: {\"error\":{\"message\":\"private upstream detail\"}}\n\ndata: [DONE]\n\n", false},
@@ -107,5 +109,39 @@ func TestParseSSERequiresExplicitTerminalAndRejectsErrors(t *testing.T) {
 				t.Fatal("upstream error detail leaked")
 			}
 		})
+	}
+}
+
+func TestWebModelCatalogLimitAndAmbiguity(t *testing.T) {
+	const raw = `{"models":[{"slug":"fixture"}]}`
+	exact := raw + strings.Repeat(" ", (4<<20)-len(raw))
+	if models, err := parseModels([]byte(exact)); err != nil || len(models) != 1 {
+		t.Fatal("catalog at limit rejected")
+	}
+	for _, body := range []string{exact + " ", `{"models":[],"models":[{"slug":"fixture"}]}`} {
+		if _, err := parseModels([]byte(body)); err == nil {
+			t.Fatal("invalid catalog accepted")
+		}
+	}
+}
+
+func TestWebUpstreamErrorPreservesStatusWithoutDiagnostics(t *testing.T) {
+	err := upstreamError(401, []byte(`{"error":{"message":"private prompt"}}`))
+	var upstream *UpstreamError
+	if !errors.As(err, &upstream) || upstream.StatusCode != 401 || upstream.Message != "" || strings.Contains(err.Error(), "private") {
+		t.Fatal("provider details leaked or status lost")
+	}
+}
+
+func TestBrowserBridgeAppliesCumulativeStreamLimit(t *testing.T) {
+	block := ":" + strings.Repeat("a", 65534) + "\n"
+	stream := strings.Repeat(block, maxStreamResponseBytes/len(block)) + "data: [DONE]\n\n"
+	done := false
+	err := ParseStream(strings.NewReader(stream), func(e Event) error {
+		done = e.Done
+		return nil
+	})
+	if !errors.Is(err, errStreamResponseTooLarge) || done {
+		t.Fatal("oversized stream produced success")
 	}
 }

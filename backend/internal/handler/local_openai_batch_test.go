@@ -26,7 +26,7 @@ func TestLocalBatchDispatchUsesOrdinaryRouteWithoutCredentials(t *testing.T) {
 		require.Empty(t, r.Header.Get("X-Forwarded-For"))
 		w.Header().Set("X-Client-Request-ID", "req-1")
 		w.WriteHeader(200)
-		_, _ = w.Write([]byte(`{"id":"response","object":"response"}`))
+		_, _ = w.Write([]byte(`{"id":"response","object":"response","status":"completed","output":[]}`))
 	})
 	result := dispatchLocalBatch(context.Background(), router, claim)
 	require.Equal(t, 1, calls)
@@ -38,8 +38,8 @@ func TestLocalBatchDispatchUsesOrdinaryRouteWithoutCredentials(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 func TestLocalBatchResponseValidationRejectsFalseSuccess(t *testing.T) {
-	validResponses := []byte(`{"id":"resp_1","object":"response"}`)
-	validChat := []byte(`{"id":"chatcmpl_1","object":"chat.completion"}`)
+	validResponses := []byte(`{"id":"resp_1","object":"response","status":"completed","output":[{"type":"message"}]}`)
+	validChat := []byte(`{"id":"chatcmpl_1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
 	require.True(t, validLocalBatchResponse("/v1/responses", http.StatusOK, validResponses))
 	require.True(t, validLocalBatchResponse("/v1/chat/completions", http.StatusOK, validChat))
 	require.True(t, validLocalBatchResponse("/v1/responses", http.StatusBadRequest, []byte(`{"error":{"message":"bad request"}}`)))
@@ -64,4 +64,21 @@ func TestLocalBatchDispatchBoundedAndInterrupted(t *testing.T) {
 	require.Equal(t, "batch_output_limit", result.ErrorCode)
 	result = dispatchLocalBatch(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic("upstream interrupted") }), claim)
 	require.Equal(t, "interrupted", result.ErrorCode)
+}
+
+func TestLocalBatchRejectsNonterminalAndMalformedResults(t *testing.T) {
+	for _, raw := range []string{
+		`{"id":"r","object":"response"}`,
+		`{"id":"r","object":"response","status":"failed","output":[]}`,
+		`{"id":"r","object":"response","status":"incomplete","output":[]}`,
+		`{"id":"r","object":"response","status":"completed","output":[null]}`,
+		`{"id":"r","object":"response","status":"completed","output":[],"error":{"message":"failed"}}`,
+	} {
+		require.False(t, validLocalBatchResponse("/v1/responses", 200, []byte(raw)))
+	}
+	for _, choices := range []string{`[]`, `null`, `[{}]`, `[{"message":{"role":"assistant"},"finish_reason":null}]`} {
+		require.False(t, validLocalBatchResponse("/v1/chat/completions", 200, []byte(`{"id":"c","object":"chat.completion","choices":`+choices+`}`)))
+	}
+	require.False(t, validLocalBatchResponse("/v1/responses", 500, []byte(`{}`)))
+	require.False(t, validLocalBatchResponse("/v1/responses", 302, []byte(`{"error":{}}`)))
 }

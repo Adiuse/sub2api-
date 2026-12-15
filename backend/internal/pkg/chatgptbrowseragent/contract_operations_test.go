@@ -136,3 +136,18 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 		})
 	}
 }
+
+func TestConversationStreamMediaAndEncoding(t *testing.T) {
+	if !validConversationMediaType("Text/Event-Stream; charset=utf-8") {
+		t.Fatal("valid event stream rejected")
+	}
+	for _, value := range []string{"", "text/event-stream-other", "text/event-stream; charset", "application/json"} {
+		if validConversationMediaType(value) {
+			t.Fatalf("unexpected media type accepted: %q", value)
+		}
+	}
+	body := strings.Replace(string(validContractV1Conversation()), "hello", "\xff", 1)
+	if validateConversationPayload([]byte(body)) == nil {
+		t.Fatal("invalid UTF-8 accepted")
+	}
+}

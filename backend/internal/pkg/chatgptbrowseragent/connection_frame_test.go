@@ -21,6 +21,9 @@ func TestDecodeConnectionFrameRejectsUnknownAndAmbiguousFields(t *testing.T) {
 		{"case-folded duplicate", `{"type":"heartbeat","TYPE":"pong"}`},
 		{"trailing JSON object", `{"type":"heartbeat"}{}`},
 		{"non-object frame", `["heartbeat"]`},
+		{"null type", `{"type":null}`},
+		{"empty type", `{"type":" "}`},
+		{"invalid encoding", "{\"type\":\"heartbeat\",\"agent_id\":\"\xff\"}"},
 		{"missing type", `{"agent_id":"agent-1"}`},
 	}
 	for _, tc := range cases {

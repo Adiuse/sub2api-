@@ -12,6 +12,7 @@ func TestRemoteFramesInheritAuthenticatedSessionScope(t *testing.T) {
 		{"result", remoteFrame{Type: "result", RequestID: "request-1"}},
 		{"identity required", remoteFrame{Type: "identity_required", ErrorCode: CodeIdentityMismatch}},
 		{"identity unavailable", remoteFrame{Type: "identity_unavailable", Nonce: "nonce"}},
+		{"identity received", remoteFrame{Type: "identity_received"}},
 		{"heartbeat", remoteFrame{Type: "heartbeat"}},
 	}
 	for _, tc := range tests {

@@ -43,11 +43,7 @@ var (
 	}
 	requestHeaderAllowlist = map[string]struct{}{
 		"accept": {}, "content-type": {}, "oai-language": {},
-		"oai-device-id": {}, "oai-session-id": {}, "chatgpt-account-id": {}, "x-oai-turn-trace-id": {},
-		"x-conduit-token": {}, "openai-sentinel-chat-requirements-prepare-token": {},
-		"openai-sentinel-chat-requirements-token": {}, "openai-sentinel-proof-token": {},
-		"openai-sentinel-turnstile-token": {}, "x-oai-is-client-observation": {},
-		"x-oai-is-pending-updates": {}, "x-openai-target-path": {}, "x-openai-target-route": {},
+		"oai-device-id": {}, "oai-session-id": {}, "x-oai-turn-trace-id": {},
 	}
 	responseHeaderAllowlist = map[string]struct{}{
 		"content-type": {}, "retry-after": {}, "x-request-id": {},

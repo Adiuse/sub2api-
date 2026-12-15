@@ -33,9 +33,11 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 func agentTextOnly(body []byte) bool {
 	// Walk tokens so duplicate JSON fields cannot hide an unsupported part.
 	d := json.NewDecoder(bytes.NewReader(body))
+	nodes := 0
 	var walk func(int) bool
 	walk = func(depth int) bool {
-		if depth > 64 {
+		nodes++
+		if depth > 64 || nodes > 100000 {
 			return false
 		}
 		token, err := d.Token()

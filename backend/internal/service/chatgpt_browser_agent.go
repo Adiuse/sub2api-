@@ -1660,6 +1660,13 @@ func (session *browserAgentSession) close() {
 	})
 }
 
+func (session *browserAgentSession) protocolError() error {
+	if session != nil {
+		session.close()
+	}
+	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+}
+
 func (session *browserAgentSession) markCancelledRequest(requestID string) {
 	if session == nil || requestID == "" {
 		return
@@ -1808,11 +1815,11 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 			case "response":
 				if response.EventType == "headers" {
 					if headersSeen {
-						return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+						return session.protocolError()
 					}
 					headersSeen = true
 				} else if !headersSeen {
-					return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+					return session.protocolError()
 				}
 				event := chatgptbrowseragent.ResponseEvent{Type: response.EventType, Status: response.Status, Headers: response.Headers, Data: response.Data}
 				if err := chatgptbrowseragent.ConsumeResponse(&remaining, event.Data); err != nil {
@@ -1827,7 +1834,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				}
 			case "result":
 				if response.Error == "" && response.ErrorCode == "" && response.Status < 400 && !headersSeen {
-					return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+					return session.protocolError()
 				}
 				if err := browserAgentResultError(response); err != nil {
 					return err

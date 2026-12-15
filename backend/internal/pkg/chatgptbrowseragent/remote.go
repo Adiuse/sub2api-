@@ -808,7 +808,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				if !stopping && len(requests) != 0 {
 					requestsMu.Unlock()
 					requestCancel()
-					_ = send(remoteFrame{Type: "result", RequestID: frame.RequestID, Error: "profile draining"})
+					_ = send(remoteScopeFrame(remoteFrame{Type: "result", RequestID: frame.RequestID, Error: "profile draining"}, welcome))
 					continue
 				}
 				requestsMu.Unlock()
@@ -818,7 +818,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			if _, duplicate := requests[frame.RequestID]; duplicate || len(requests) >= maxConcurrentBrowserRequests {
 				requestsMu.Unlock()
 				requestCancel()
-				_ = send(remoteFrame{Type: "result", RequestID: frame.RequestID, Error: "Browser Agent concurrency limit reached"})
+				_ = send(remoteScopeFrame(remoteFrame{Type: "result", RequestID: frame.RequestID, Error: "Browser Agent concurrency limit reached"}, welcome))
 				continue
 			}
 			requests[frame.RequestID] = remoteRequestState{cancel: requestCancel}
@@ -835,16 +835,16 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				}()
 				body, decodeErr := base64.StdEncoding.DecodeString(request.BodyBase64)
 				if decodeErr != nil || len(body) > maxRequestBodyBytes {
-					_ = send(remoteFrame{Type: "result", RequestID: request.RequestID, Error: "invalid Browser Agent request body"})
+					_ = send(remoteScopeFrame(remoteFrame{Type: "result", RequestID: request.RequestID, Error: "invalid Browser Agent request body"}, welcome))
 					return
 				}
 				err := agent.Execute(requestCtx, OperationRequest{
 					AccountID: welcome.AccountID, ProfileID: welcome.ProfileID,
 					ID: OperationID(request.OperationID), Body: body,
 				}, func(event ResponseEvent) error {
-					return send(remoteFrame{Type: "response", RequestID: request.RequestID, EventType: event.Type, Status: event.Status, Headers: event.Headers, Data: event.Data})
+					return send(remoteScopeFrame(remoteFrame{Type: "response", RequestID: request.RequestID, EventType: event.Type, Status: event.Status, Headers: event.Headers, Data: event.Data}, welcome))
 				})
-				result := remoteFrame{Type: "result", RequestID: request.RequestID}
+				result := remoteScopeFrame(remoteFrame{Type: "result", RequestID: request.RequestID}, welcome)
 				if err != nil {
 					result.Error = "browser operation failed"
 					var upstreamErr *UpstreamHTTPError
@@ -870,7 +870,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					}
 					if result.ErrorCode != "" && result.ErrorCode != "response_too_large" && result.ErrorCode != CodeRateLimited {
 						health.readyAt.Store(0)
-						_ = send(remoteFrame{Type: "identity_required", Error: result.Error, ErrorCode: result.ErrorCode})
+						_ = send(remoteScopeFrame(remoteFrame{Type: "identity_required", Error: result.Error, ErrorCode: result.ErrorCode}, welcome))
 					}
 				}
 				_ = send(result)
@@ -898,6 +898,13 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	}
 }
 
+func remoteScopeFrame(frame, scope remoteFrame) remoteFrame {
+	frame.AgentID = scope.AgentID
+	frame.AccountID = scope.AccountID
+	frame.ProfileID = scope.ProfileID
+	return frame
+}
+
 func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey ed25519.PrivateKey, challenge remoteFrame, send func(remoteFrame) error) {
 	lastCode := ""
 	for time.Now().Unix() < challenge.ExpiresAt {
@@ -914,14 +921,14 @@ func answerRemoteIdentityChallenge(ctx context.Context, agent *Agent, privateKey
 			return
 		}
 		if code := identityFailureCode(err); code != lastCode {
-			_ = send(remoteFrame{Type: "identity_unavailable", Nonce: challenge.Nonce, ErrorCode: identityFailureCode(err), Error: "identity unavailable"})
+			_ = send(remoteScopeFrame(remoteFrame{Type: "identity_unavailable", Nonce: challenge.Nonce, ErrorCode: identityFailureCode(err), Error: "identity unavailable"}, remoteFrame{AgentID: challenge.AgentID, AccountID: challenge.AccountID, ProfileID: challenge.ProfileID}))
 			lastCode = code
 		}
 		if sleepContext(ctx, 5*time.Second) != nil {
 			return
 		}
 	}
-	_ = send(remoteFrame{Type: "identity_required", Error: "identity challenge expired"})
+	_ = send(remoteScopeFrame(remoteFrame{Type: "identity_required", Error: "identity challenge expired"}, remoteFrame{AgentID: challenge.AgentID, AccountID: challenge.AccountID, ProfileID: challenge.ProfileID}))
 }
 
 func remoteProofMessage(agentID string, accountID int64, profileID, nonce string, timestamp int64) []byte {

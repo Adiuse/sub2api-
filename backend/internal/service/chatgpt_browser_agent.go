@@ -1217,7 +1217,7 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 			default:
 				return false
 			}
-			if len(value) > 4096 || strings.ContainsAny(name+value, "\\r\\n\\x00") {
+			if len(value) > 4096 || strings.ContainsAny(name+value, "\r\n\x00") {
 				return false
 			}
 		}

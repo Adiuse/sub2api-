@@ -89,6 +89,10 @@ func (h *LocalOpenAIHandler) ResolveFileReferences(maxBodySize int64, next gin.H
 			localError(c, localopenai.ErrInvalid)
 			return
 		}
+		if json.Valid(body) && !localJSONNoDuplicateKeys(body) {
+			localError(c, localopenai.ErrInvalid)
+			return
+		}
 		platform := key.Group.Platform
 		native := platform == service.PlatformAnthropic || platform == service.PlatformGemini
 		web := platform == service.PlatformOpenAI && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true")

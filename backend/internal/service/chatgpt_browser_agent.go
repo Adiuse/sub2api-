@@ -1203,10 +1203,15 @@ func (s *BrowserAgentService) refreshBrowserAgentLease(ctx context.Context, sess
 		}
 		if session.lastLeaseRefresh.CompareAndSwap(last, now.UnixNano()) {
 			if err := s.withCurrentBrowserSession(session, func() error {
-				if _, err := s.db.ExecContext(ctx, `
+				result, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds()))
+				if err != nil {
 					return fmt.Errorf("refresh Browser Agent lease: %w", err)
+				}
+				updated, err := result.RowsAffected()
+				if err != nil || updated != 1 {
+					return browserAgentCredentialError("Browser Agent registration is no longer active")
 				}
 				if !session.ready.Load() {
 					if err := s.markAccountUnavailable(ctx, session.accountID, "agent_not_ready"); err != nil {

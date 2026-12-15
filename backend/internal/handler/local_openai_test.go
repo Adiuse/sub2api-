@@ -26,6 +26,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLocalJSONNoDuplicateKeys(t *testing.T) {
+	for _, raw := range []string{
+		`{"model":"gpt","input":[{"role":"user","content":"hello"}]}`,
+		`{"metadata":{"a":1,"b":{"c":2}}}`,
+	} {
+		require.True(t, localJSONNoDuplicateKeys([]byte(raw)), raw)
+	}
+	for _, raw := range []string{
+		`{"model":"first","model":"second"}`,
+		`{"input":[{"role":"user","ROLE":"assistant"}]}`,
+		`{"metadata":{"a":1,"A":2}}`,
+		`[]`,
+		`{"valid":true}{}`,
+	} {
+		require.False(t, localJSONNoDuplicateKeys([]byte(raw)), raw)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"metadata":{"a":1,"A":2}}`))
+	var request struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+	require.ErrorIs(t, localDecode(c, &request), localopenai.ErrInvalid)
+}
+
 func TestLocalDecodeMetadataBoundary(t *testing.T) {
 	body := "{}" + strings.Repeat(" ", localopenai.MaxMetadataBytes-2)
 	for _, suffix := range []string{"", " ", " {}"} {

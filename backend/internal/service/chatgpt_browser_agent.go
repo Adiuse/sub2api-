@@ -1736,10 +1736,15 @@ func (session *browserAgentSession) wasCancelledRequest(requestID string) bool {
 }
 
 func (session *browserAgentSession) deliver(frame browserAgentFrame) bool {
-	if session.wasCancelledRequest(frame.RequestID) {
-		return false
-	}
+	now := time.Now()
 	session.pendingMu.Lock()
+	if expiresAt, ok := session.cancelled[frame.RequestID]; ok {
+		if now.Before(expiresAt) {
+			session.pendingMu.Unlock()
+			return false
+		}
+		delete(session.cancelled, frame.RequestID)
+	}
 	waiter := session.pending[frame.RequestID]
 	session.pendingMu.Unlock()
 	if waiter == nil {

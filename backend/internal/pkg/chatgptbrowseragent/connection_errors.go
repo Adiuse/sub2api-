@@ -115,8 +115,8 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 	}
 	nodes := 0
 	hasType := false
-	var walk func(int, bool) error
-	walk = func(depth int, topLevel bool) error {
+	var walk func(int) error
+	walk = func(depth int) error {
 		nodes++
 		if depth > 64 || nodes > 100000 {
 			return errors.New("browser agent frame complexity limit")
@@ -142,10 +142,7 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 					return errors.New("duplicate browser agent frame field")
 				}
 				seen[key] = true
-				if topLevel && key == "type" {
-					hasType = true
-				}
-				if err := walk(depth+1, false); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -155,7 +152,7 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 			}
 		case json.Delim('['):
 			for decoder.More() {
-				if err := walk(depth+1, false); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -188,7 +185,7 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 		if key == "type" {
 			hasType = true
 		}
-		if err := walk(1, false); err != nil {
+		if err := walk(1); err != nil {
 			return protocol(err)
 		}
 	}

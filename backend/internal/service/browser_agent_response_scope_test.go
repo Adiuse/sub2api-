@@ -55,6 +55,26 @@ func TestBrowserAgentResultFrameRequiresTerminalShape(t *testing.T) {
 	if validBrowserAgentRequestFrame(valid) {
 		t.Fatal("result frame with invalid status accepted")
 	}
+	valid.Status = 302
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("redirect status accepted as a terminal success")
+	}
+	valid.Status = 500
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("upstream failure without an error classification accepted")
+	}
+	valid.ErrorCode = "unrecognized_code"
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("unknown terminal error code accepted")
+	}
+	valid.ErrorCode = "rate_limited"
+	if !validBrowserAgentRequestFrame(valid) {
+		t.Fatal("known terminal error code rejected")
+	}
+	valid.Error = "bad\\r\\nmessage"
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("terminal error with control characters accepted")
+	}
 }
 
 func TestBrowserAgentControlFramesRequireExactSessionScope(t *testing.T) {

@@ -1,9 +1,21 @@
 package chatgptweb
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestParseLimitedSSEEnforcesTotalResponseLimit(t *testing.T) {
+	valid := "data: [DONE]\\n\\n"
+	if err := parseLimitedSSE(strings.NewReader(valid), func(Event) error { return nil }); err != nil {
+		t.Fatalf("valid small stream rejected: %v", err)
+	}
+	oversized := strings.Repeat(":\\n", maxStreamResponseBytes/2+1)
+	if err := parseLimitedSSE(strings.NewReader(oversized), func(Event) error { return nil }); !errors.Is(err, errStreamResponseTooLarge) {
+		t.Fatalf("oversized stream was not rejected: %v", err)
+	}
+}
 
 func TestParseModelsFiltersUnavailableAndDeduplicates(t *testing.T) {
 	body := []byte("{\"models\":[{\"slug\":\"gpt-5.6\",\"title\":\"GPT 5.6\"},{\"slug\":\"gpt-5.6\",\"title\":\"duplicate\"},{\"slug\":\"hidden-model\",\"enabled\":false},{\"slug\":\"internal-model\",\"internal\":true}]}")

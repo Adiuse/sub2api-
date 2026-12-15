@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -145,6 +146,13 @@ func validateRequirementsBrokerURL(raw string) error {
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return errors.New("ChatGPT Web requirements broker URL must use HTTP or HTTPS")
+	}
+	if parsed.Scheme == "http" {
+		host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return errors.New("ChatGPT Web requirements broker must use HTTPS unless the HTTP endpoint is loopback")
+		}
 	}
 	if parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
 		return errors.New("ChatGPT Web requirements broker URL must not contain user info, query parameters, or a fragment")

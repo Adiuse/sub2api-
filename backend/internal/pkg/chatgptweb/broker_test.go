@@ -107,9 +107,24 @@ func TestNewHTTPRequirementsBrokerValidatesConfiguration(t *testing.T) {
 		"https://user:pass@broker.internal/headers",
 		"https://broker.internal/headers?token=secret",
 		"https://broker.internal/headers#fragment",
+		"http://broker.internal/headers",
+		"http://192.168.1.10/headers",
+		"http://0.0.0.0/headers",
+		"http://localhost.evil/headers",
 	} {
 		if _, err := NewHTTPRequirementsBroker(raw, "", time.Second); err == nil {
 			t.Fatalf("expected invalid broker URL %q", raw)
+		}
+	}
+	for _, raw := range []string{
+		"http://localhost:8080/headers",
+		"http://localhost.:8080/headers",
+		"http://127.0.0.1:8080/headers",
+		"http://[::1]:8080/headers",
+		"https://broker.internal/headers",
+	} {
+		if _, err := NewHTTPRequirementsBroker(raw, "optional-key", time.Second); err != nil {
+			t.Errorf("expected safe broker URL %q to be accepted: %v", raw, err)
 		}
 	}
 	if _, err := NewHTTPRequirementsBroker("", "orphan-key", time.Second); err == nil {

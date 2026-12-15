@@ -162,19 +162,19 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 	}
 	if boundAccountID, hasBindingSnapshot := browserAgentBindingFromContext(ctx); hasBindingSnapshot {
 		if boundAccountID != credentialAccount.ID || s.browserAgentService == nil {
-			return errors.New("browser agent binding snapshot does not match the selected account")
+			return preserveBrowserAgentExecutionError(errors.New("browser agent binding snapshot does not match the selected account"))
 		}
 		// Once a request starts on a bound account, revocation or ownership loss
 		// must fail this request rather than silently switching to OAuth.
-		return s.browserAgentService.Stream(ctx, credentialAccount.ID, model, messages, emit)
+		return preserveBrowserAgentExecutionError(s.browserAgentService.Stream(ctx, credentialAccount.ID, model, messages, emit))
 	}
 	if s.browserAgentService != nil {
 		bound, bindingErr := s.browserAgentService.HasBinding(ctx, credentialAccount.ID)
 		if bindingErr != nil {
-			return fmt.Errorf("check ChatGPT Browser Agent binding: %w", bindingErr)
+			return preserveBrowserAgentExecutionError(fmt.Errorf("check ChatGPT Browser Agent binding: %w", bindingErr))
 		}
 		if bound {
-			return s.browserAgentService.Stream(ctx, credentialAccount.ID, model, messages, emit)
+			return preserveBrowserAgentExecutionError(s.browserAgentService.Stream(ctx, credentialAccount.ID, model, messages, emit))
 		}
 	}
 	ctx = WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamPublicHostsOnly(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI)))
@@ -548,9 +548,43 @@ func shouldRetryChatGPTWebUnauthorized(ctx context.Context, err error, emittedTe
 	return isChatGPTWebUnauthorized(err)
 }
 
+type browserAgentExecutionError struct {
+	err error
+}
+
+func (e *browserAgentExecutionError) Error() string {
+	if e == nil || e.err == nil {
+		return "ChatGPT Browser Agent request failed"
+	}
+	return e.err.Error()
+}
+
+func (e *browserAgentExecutionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func preserveBrowserAgentExecutionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &browserAgentExecutionError{err: err}
+}
+
 func chatGPTWebFailoverError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+	// A Browser Agent binding is an identity boundary, not an ordinary pooled
+	// OAuth account. Never turn its failures into a retry on another account.
+	if _, bound := browserAgentBindingFromContext(ctx); bound {
+		return err
+	}
+	var browserAgentErr *browserAgentExecutionError
+	if errors.As(err, &browserAgentErr) {
+		return err
 	}
 	var attachmentErr *chatgptweb.AttachmentTurnError
 	if errors.As(err, &attachmentErr) {

@@ -126,6 +126,23 @@ func TestChatGPTWebRequirementsBrokerFailureDoesNotTriggerAccountFailover(t *tes
 	require.False(t, errors.As(err, &failoverErr))
 }
 
+func TestChatGPTWebBrowserAgentFailureDoesNotTriggerAccountFailover(t *testing.T) {
+	upstreamErr := &chatgptweb.UpstreamError{StatusCode: http.StatusForbidden}
+	err := chatGPTWebFailoverError(context.Background(), preserveBrowserAgentExecutionError(upstreamErr))
+	var failoverErr *UpstreamFailoverError
+	require.ErrorIs(t, err, upstreamErr)
+	require.False(t, errors.As(err, &failoverErr))
+}
+
+func TestChatGPTWebBindingSnapshotDoesNotTriggerAccountFailover(t *testing.T) {
+	upstreamErr := &chatgptweb.UpstreamError{StatusCode: http.StatusBadGateway}
+	ctx := withBrowserAgentBinding(context.Background(), 902)
+	err := chatGPTWebFailoverError(ctx, upstreamErr)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorIs(t, err, upstreamErr)
+	require.False(t, errors.As(err, &failoverErr))
+}
+
 func TestChatGPTWebAuthRetryDoesNotReplayAttachmentTurns(t *testing.T) {
 	unauthorized := &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized}
 	require.True(t, shouldRetryChatGPTWebUnauthorized(context.Background(), unauthorized, false))

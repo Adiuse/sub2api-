@@ -325,7 +325,7 @@ func TestRemotePairingReceiptRecovery(t *testing.T) {
 			if hello.AgentID != "first" || hello.AgentToken != "token-one" || hello.PairingCode != "" {
 				t.Error("pending credential not retried first")
 			}
-			_ = conn.WriteJSON(remoteFrame{Type: "error", ErrorCode: CodeCredentialRejected})
+			_ = conn.WriteJSON(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected})
 			return
 		}
 		challenge := remoteFrame{Type: "pair_challenge", Protocol: BindingProtocol, AgentID: "first", AccountID: 42, ProfileID: "work", Nonce: "nonce", ExpiresAt: time.Now().Add(time.Minute).Unix()}

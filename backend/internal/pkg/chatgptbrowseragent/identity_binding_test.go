@@ -141,7 +141,7 @@ func newIdentityTestAgent(t *testing.T, fixture *identityCDPFixture) *Agent {
 		config: Config{Profile: "work"}, deviceID: "device-test",
 		done: make(chan struct{}), cdp: client, hiddenSession: "hidden-session",
 		requestSlots: make(chan struct{}, maxConcurrentBrowserRequests),
-		requests: make(map[string]*requestWaiter),
+		requests:     make(map[string]*requestWaiter),
 	}
 	go agent.dispatchEvents()
 	t.Cleanup(func() {

@@ -797,6 +797,9 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			health.confirmReady(time.Now())
 			slog.Info("browser agent ready confirmed", "attempt", health.attempt, "reconnected", health.attempt > 1)
 		case "identity_received":
+			if !remoteFrameMatchesScope(frame, welcome) {
+				return errRemoteProtocol
+			}
 			// The profile is waiting for explicit confirmation in the Admin UI.
 		case "request":
 			if frame.RequestID == "" || frame.AccountID != welcome.AccountID || frame.ProfileID != welcome.ProfileID || frame.AgentID != welcome.AgentID {

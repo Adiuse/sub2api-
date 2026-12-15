@@ -1,6 +1,9 @@
 package chatgptbrowseragent
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestDecodeConnectionFrameRejectsUnknownAndAmbiguousFields(t *testing.T) {
 	valid := `{"type":"heartbeat","agent_id":"agent-1","account_id":42,"profile_id":"work"}`
@@ -27,5 +30,14 @@ func TestDecodeConnectionFrameRejectsUnknownAndAmbiguousFields(t *testing.T) {
 				t.Fatal("invalid protocol frame was accepted")
 			}
 		})
+	}
+}
+
+func TestMalformedConnectionFrameIsTerminalProtocolIncompatibility(t *testing.T) {
+	var frame remoteFrame
+	err := DecodeConnectionFrame([]byte(`{"type":"heartbeat","unexpected":true}`), &frame)
+	var connectionErr *ConnectionError
+	if !errors.As(err, &connectionErr) || connectionErr.Code != CodeProtocolIncompatible {
+		t.Fatalf("malformed protocol frame was not classified as terminal incompatibility: %v", err)
 	}
 }

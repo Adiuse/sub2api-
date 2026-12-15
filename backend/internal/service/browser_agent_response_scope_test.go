@@ -25,7 +25,7 @@ func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
 		{"chunk frame with status", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 200 }},
 		{"chunk frame with headers", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 0; f.Headers = map[string]string{"x": "y"} }},
 		{"unapproved response header", func(f *browserAgentFrame) { f.Headers = map[string]string{"set-cookie": "secret"} }},
-		{"response header injection", func(f *browserAgentFrame) { f.Headers = map[string]string{"content-type": "text/plain\\r\\nSet-Cookie: x"} }},
+		{"response header injection", func(f *browserAgentFrame) { f.Headers = map[string]string{"content-type": "text/plain\r\nSet-Cookie: x"} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

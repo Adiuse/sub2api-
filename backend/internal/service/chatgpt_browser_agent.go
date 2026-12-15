@@ -175,10 +175,14 @@ type BrowserAgentService struct {
 
 func NewBrowserAgentService(db *sql.DB, accountRepo browserAgentAccountRepository, identityHashKey []byte) *BrowserAgentService {
 	key := append([]byte(nil), identityHashKey...)
-	return &BrowserAgentService{
+	service := &BrowserAgentService{
 		db: db, accountRepo: accountRepo, identityHashKey: key, keyVersion: "1",
 		sessions: make(map[int64]*browserAgentSession),
 	}
+	// No request, admin mutation, or WSS handshake is allowed until this
+	// process has acquired and published the exclusive PostgreSQL registry lock.
+	service.ownerLost.Store(true)
+	return service
 }
 
 // ReconcileStartup marks persisted Browser Agent bindings unavailable before

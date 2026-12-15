@@ -630,10 +630,11 @@ func consumeJSONValue(decoder *json.Decoder) error {
 			if !ok {
 				return errors.New("JSON object key is not a string")
 			}
-			if _, exists := seen[key]; exists {
+			normalized := strings.ToLower(key)
+			if _, exists := seen[normalized]; exists {
 				return errors.New("duplicate JSON object key")
 			}
-			seen[key] = struct{}{}
+			seen[normalized] = struct{}{}
 			if err := consumeJSONValue(decoder); err != nil {
 				return err
 			}

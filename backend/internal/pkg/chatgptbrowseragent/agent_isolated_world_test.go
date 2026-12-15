@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -70,7 +71,7 @@ func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 	}))
 	defer server.Close()
 
-	conn, response, err := websocket.DefaultDialer.Dial(server.URL, nil)
+	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
 	if response != nil {
 		defer response.Body.Close()
 	}

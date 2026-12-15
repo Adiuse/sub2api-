@@ -448,3 +448,78 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
 	require.NoError(t, err)
 	require.Empty(t, current.TempUnschedulableReason, "stale execution must not restore a revoked block")
 }
+
+func TestBrowserClusterPostgresTakeover(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)))
+	t.Setenv("BROWSER_AGENT_PEERS", `{"a":"https://a.internal","b":"https://b.internal"}`)
+	client := testEntClient(t)
+	repo := NewAccountRepository(client, integrationDB, nil)
+	start := func(node string) *service.BrowserAgentService {
+		t.Setenv("BROWSER_AGENT_NODE", node)
+		s, err := service.ProvideBrowserAgentService(integrationDB, repo, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Stop(context.Background()) })
+		return s
+	}
+	a, b := start("a"), start("b")
+	ctx := t.Context()
+	results := make(chan bool, 32)
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			local, errA := a.BrowserOwner(ctx)
+			remote, errB := b.BrowserOwner(ctx)
+			results <- errA == nil && local == nil && errB == nil && remote != nil && remote.Host == "a.internal"
+		}()
+	}
+	for i := 0; i < cap(results); i++ {
+		require.True(t, <-results)
+	}
+	_, err := b.NewBrowserAccount(ctx, 1, 1, "follower")
+	require.ErrorContains(t, err, "ownership unavailable")
+	require.NoError(t, a.Stop(ctx))
+	require.Eventually(t, func() bool {
+		target, err := b.BrowserOwner(ctx)
+		return err == nil && target == nil
+	}, 15*time.Second, 100*time.Millisecond)
+	target, err := a.BrowserOwner(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	require.Equal(t, "b.internal", target.Host)
+}
+
+func TestBrowserIndependentPoolPairing(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_IDENTITY_HASH_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)))
+	t.Setenv("BROWSER_AGENT_NODE", "")
+	t.Setenv("BROWSER_AGENT_PEERS", "")
+	ctx := t.Context()
+	client := testEntClient(t)
+	admin := mustCreateUser(t, client, &service.User{Role: service.RoleAdmin})
+	defer func() { _ = client.User.DeleteOneID(admin.ID).Exec(ctx) }()
+	group, err := client.Group.Create().SetName("browser-independent-" + strconv.FormatInt(admin.ID, 10)).SetPlatform(service.PlatformOpenAI).Save(ctx)
+	require.NoError(t, err)
+	defer func() { _ = client.Group.DeleteOneID(group.ID).Exec(ctx) }()
+	repo := NewAccountRepository(client, integrationDB, nil)
+	s, err := service.ProvideBrowserAgentService(integrationDB, repo, nil)
+	require.NoError(t, err)
+	defer func() { _ = s.Stop(ctx) }()
+	id, err := s.NewBrowserAccount(ctx, admin.ID, group.ID, "Browser Independent")
+	require.NoError(t, err)
+	defer func() {
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE account_id=$1", id)
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM account_groups WHERE account_id=$1", id)
+		_ = client.Account.DeleteOneID(id).Exec(ctx)
+	}()
+	account, err := repo.GetByID(ctx, id)
+	require.NoError(t, err)
+	require.True(t, account.IsBrowserOnly())
+	require.Empty(t, account.GetCredential("access_token"))
+	require.NotNil(t, account.TempUnschedulableUntil)
+	_, err = s.NewBrowserAccount(ctx, admin.ID, group.ID, "browser independent")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	settings := chatgptbrowseragent.LaunchSettings{Browser: "chrome"}
+	_, err = s.CreatePairing(ctx, id, "work", admin.ID+1, settings)
+	require.Error(t, err)
+	pair, err := s.CreatePairing(ctx, id, "work", admin.ID, settings)
+	require.NoError(t, err)
+	require.NotEmpty(t, pair.Code)
+}

@@ -38,6 +38,11 @@ services:
       # in config.yaml.
       # - ./codex-instructions.md.tmpl:/app/data/codex-instructions.md.tmpl:ro
     environment:
+      - BROWSER_AGENT_NODE=${BROWSER_AGENT_NODE:-}
+      - BROWSER_AGENT_PEERS=${BROWSER_AGENT_PEERS:-}
+      - BROWSER_AGENT_IDENTITY_HASH_KEY=${BROWSER_AGENT_IDENTITY_HASH_KEY:-}
+      - BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION=${BROWSER_AGENT_IDENTITY_HASH_KEY_VERSION:-}
+      - BROWSER_AGENT_MEDIA_V2=${BROWSER_AGENT_MEDIA_V2:-}
       # =======================================================================
       # Auto Setup (REQUIRED for Docker deployment)
       # =======================================================================

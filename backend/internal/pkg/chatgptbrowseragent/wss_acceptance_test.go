@@ -34,9 +34,9 @@ func TestWSSAllErrorStages(t *testing.T) {
 		{name: "unknown", code: CodeUnknown, want: CodeUnknown},
 		{name: "missing", want: CodeUnknown},
 		{name: "future", code: "future_error", want: CodeUnknown},
-		{name: "malformed", raw: `{"type":"error","error_code":`, want: CodeUnknown},
-		{name: "duplicate", raw: `{"type":"error","error_code":"retryable","error_code":"credential_rejected"}`, want: CodeUnknown},
-		{name: "case_duplicate", raw: `{"type":"error","error_code":"retryable","ERROR_CODE":"credential_rejected"}`, want: CodeUnknown},
+		{name: "malformed", raw: `{"type":"error","error_code":`, want: CodeProtocolIncompatible},
+		{name: "duplicate", raw: `{"type":"error","error_code":"retryable","error_code":"credential_rejected"}`, want: CodeProtocolIncompatible},
+		{name: "case_duplicate", raw: `{"type":"error","error_code":"retryable","ERROR_CODE":"credential_rejected"}`, want: CodeProtocolIncompatible},
 	}
 	for _, paired := range []bool{false, true} {
 		for stage := 0; stage < 3; stage++ {

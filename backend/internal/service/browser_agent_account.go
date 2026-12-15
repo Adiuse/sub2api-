@@ -45,7 +45,7 @@ func (s *BrowserAgentService) NewBrowserAccount(ctx context.Context, adminID, gr
 	defer func() { _ = tx.Rollback() }()
 	var eligible int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM groups
-WHERE id=$1 AND platform='openai' AND status='active' AND deleted_at IS NULL FOR SHARE`, groupID).Scan(&eligible); err != nil {
+WHERE id=$1 AND platform='openai' AND status='active' AND NOT require_oauth_only AND deleted_at IS NULL FOR SHARE`, groupID).Scan(&eligible); err != nil {
 		return 0, err
 	}
 	// Serialize retries of the same administrative action across replicas.

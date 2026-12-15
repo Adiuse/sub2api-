@@ -652,7 +652,7 @@ const showWebAccount = ref(false)
 const webName = ref('')
 const webGroup = ref(0)
 const webBusy = ref(false)
-const webGroups = computed(() => groups.value.filter(g => g.platform === 'openai' && g.status === 'active'))
+const webGroups = computed(() => groups.value.filter(g => g.platform === 'openai' && g.status === 'active' && !g.require_oauth_only))
 async function createWebAccount() {
   if (webBusy.value || !webName.value || !webGroups.value.some(g => g.id === webGroup.value)) return
   webBusy.value = true

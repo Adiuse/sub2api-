@@ -32,6 +32,7 @@ const (
 	browserAgentPairingTTL = 5 * time.Minute
 	browserAgentLeaseTTL   = 45 * time.Second
 	browserAgentPingEvery  = 20 * time.Second
+	browserAgentLeaseRefreshMinInterval = 10 * time.Second
 	browserAgentMaxFrame   = 128 << 10
 )
 
@@ -140,6 +141,7 @@ type browserAgentSession struct {
 	ready               atomic.Bool
 	revoked             atomic.Bool
 	lastBeat            atomic.Int64
+	lastLeaseRefresh    atomic.Int64
 }
 
 type browserAgentAccountRepository interface {
@@ -1010,6 +1012,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 		pending: make(map[string]chan browserAgentFrame), closed: make(chan struct{}),
 	}
 	session.lastBeat.Store(time.Now().UnixNano())
+	session.lastLeaseRefresh.Store(time.Now().UnixNano())
 	s.mu.Lock()
 	old := s.sessions[accountID]
 	if s.ownerLost.Load() {
@@ -1089,11 +1092,8 @@ WHERE id=$1::uuid`, agentID)
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
-	conn.SetPongHandler(func(string) error {
-		session.lastBeat.Store(time.Now().UnixNano())
-		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
-		return nil
-	})
+	// WebSocket control Pong is transport-level only. The scoped JSON
+	// heartbeat is the lease authority and refreshes the database lease.
 	pingDone := make(chan struct{})
 	go session.pingLoop(pingDone)
 	defer close(pingDone)
@@ -1130,19 +1130,7 @@ WHERE id=$1::uuid`, agentID)
 			if !browserAgentFrameMatchesSession(frame, session) {
 				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 			}
-			if err := s.withCurrentBrowserSession(session, func() error {
-				if _, err := s.db.ExecContext(ctx, `
-UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
-WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
-					return fmt.Errorf("refresh Browser Agent lease: %w", err)
-				}
-				if !session.ready.Load() {
-					if err := s.markAccountUnavailable(ctx, accountID, "agent_not_ready"); err != nil {
-						return fmt.Errorf("keep unverified Browser Agent account out of scheduling: %w", err)
-					}
-				}
-				return nil
-			}); err != nil {
+			if err := s.refreshBrowserAgentLease(ctx, session); err != nil {
 				return err
 			}
 		case "identity":
@@ -1176,17 +1164,61 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			if len(frame.Data) > 64<<10 || len(frame.Headers) > 8 || len(frame.Error) > 512 {
 				return errors.New("oversized browser response frame")
 			}
-			session.deliver(frame)
+			if !session.deliver(frame) {
+				return chatgptbrowserbrowserAgentProtocolError()
+			}
 		case "pong":
-			// A JSON heartbeat acknowledgement is accepted for clients that do not
-			// expose WebSocket control-frame handlers.
+			// Legacy JSON acknowledgements are treated as scoped heartbeats.
 			if !browserAgentFrameMatchesSession(frame, session) {
 				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			}
+			if err := s.refreshBrowserAgentLease(ctx, session); err != nil {
+				return err
 			}
 		default:
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
 	}
+}
+
+func browserAgentLeaseRefreshDue(last int64, now time.Time) bool {
+	return last == 0 || now.Sub(time.Unix(0, last)) >= browserAgentLeaseRefreshMinInterval
+}
+
+func (s *BrowserAgentService) refreshBrowserAgentLease(ctx context.Context, session *browserAgentSession) error {
+	if s == nil || session == nil {
+		return errors.New("Browser Agent session is unavailable")
+	}
+	now := time.Now()
+	for {
+		last := session.lastLeaseRefresh.Load()
+		if !browserAgentLeaseRefreshDue(last, now) {
+			return nil
+		}
+		if session.lastLeaseRefresh.CompareAndSwap(last, now.UnixNano()) {
+			if err := s.withCurrentBrowserSession(session, func() error {
+				if _, err := s.db.ExecContext(ctx, `
+UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
+WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
+					return fmt.Errorf("refresh Browser Agent lease: %w", err)
+				}
+				if !session.ready.Load() {
+					if err := s.markAccountUnavailable(ctx, session.accountID, "agent_not_ready"); err != nil {
+						return fmt.Errorf("keep unverified Browser Agent account out of scheduling: %w", err)
+					}
+				}
+				return nil
+			}); err != nil {
+				session.lastLeaseRefresh.CompareAndSwap(now.UnixNano(), last)
+				return err
+			}
+			return nil
+		}
+	}
+}
+
+func chatgptBrowserAgentProtocolError() error {
+	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 }
 
 func browserAgentFrameMatchesSession(frame browserAgentFrame, session *browserAgentSession) bool {

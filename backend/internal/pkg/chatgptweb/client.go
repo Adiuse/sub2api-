@@ -14,7 +14,12 @@ import (
 	"time"
 )
 
-const defaultBaseURL = "https://chatgpt.com"
+const (
+	defaultBaseURL = "https://chatgpt.com"
+	maxStreamResponseBytes = 32 << 20
+)
+
+var errStreamResponseTooLarge = errors.New("ChatGPT Web stream exceeds response size limit")
 
 type Upstream interface {
 	Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error)
@@ -236,7 +241,7 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, e
 		}
 		return upstreamError(resp.StatusCode, body)
 	}
-	return parseSSE(resp.Body, emit)
+	return parseLimitedSSE(resp.Body, emit)
 }
 
 func (c *Client) newRequest(ctx context.Context, method, endpoint string, body io.Reader, accept string) (*http.Request, error) {
@@ -393,6 +398,15 @@ func upstreamError(status int, body []byte) error {
 		message = message[:400]
 	}
 	return &UpstreamError{StatusCode: status, Message: message}
+}
+
+func parseLimitedSSE(r io.Reader, emit func(Event) error) error {
+	limited := &io.LimitedReader{R: r, N: maxStreamResponseBytes + 1}
+	err := parseSSE(limited, emit)
+	if limited.N == 0 {
+		return errStreamResponseTooLarge
+	}
+	return err
 }
 
 func parseSSE(r io.Reader, emit func(Event) error) error {

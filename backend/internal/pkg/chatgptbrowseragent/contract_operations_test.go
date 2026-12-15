@@ -2,6 +2,7 @@ package chatgptbrowseragent
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,30 @@ func TestContractV1RejectsOperationMethodPathAndBodyConfusion(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("invalid operation contract was accepted")
+			}
+		})
+	}
+}
+
+func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) {
+	valid := string(validContractV1Conversation())
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"duplicate top-level key", strings.Replace(valid, `"action":"next",`, `"action":"next","action":"next",`, 1)},
+		{"unknown field", strings.Replace(valid, `"action":"next",`, `"action":"next","unexpected":true,`, 1)},
+		{"tool role", strings.Replace(valid, `"role":"user"`, `"role":"tool"`, 1)},
+		{"non-text content", strings.Replace(valid, `"content_type":"text"`, `"content_type":"image"`, 1)},
+		{"multiple content parts", strings.Replace(valid, `"parts":["hello"]`, `"parts":["hello","world"]`, 1)},
+		{"invalid timezone", strings.Replace(valid, `"timezone":"UTC"`, `"timezone":"Invalid/Zone"`, 1)},
+		{"history not disabled", strings.Replace(valid, `"history_and_training_disabled":true`, `"history_and_training_disabled":false`, 1)},
+		{"duplicate message id", strings.Replace(valid, `"messages":[{`, `"messages":[{`, 1) + ` `,
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateConversationPayload([]byte(tc.body)); err == nil {
+				t.Fatal("invalid conversation payload was accepted")
 			}
 		})
 	}

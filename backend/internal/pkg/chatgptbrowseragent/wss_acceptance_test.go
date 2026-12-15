@@ -176,16 +176,17 @@ func TestWSSAllErrorStages(t *testing.T) {
 func TestActiveErrorScopeAndReadyAck(t *testing.T) {
 	welcome := remoteFrame{Protocol: BindingProtocol, AgentID: "agent", AccountID: 42, ProfileID: "work"}
 	for _, frame := range []remoteFrame{
-		{Type: "error", ErrorCode: CodeCredentialRejected},
-		{Type: "error", ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 43, ProfileID: "work"},
-		{Type: "error", ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 42, ProfileID: "other"},
+		{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected},
+		{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 43, ProfileID: "work"},
+		{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 42, ProfileID: "other"},
 	} {
 		if errors.Is(remoteActiveError(frame, welcome), errRemoteCredentialRejected) {
 			t.Fatal("unbound error could delete credential")
 		}
 	}
-	welcome.ErrorCode = CodeCredentialRejected
-	if !errors.Is(remoteActiveError(welcome, welcome), errRemoteCredentialRejected) {
+	validError := welcome
+	validError.Type, validError.ErrorCode = "error", CodeCredentialRejected
+	if !errors.Is(remoteActiveError(validError, welcome), errRemoteCredentialRejected) {
 		t.Fatal("scoped credential rejection not recognized")
 	}
 	ack := remoteFrame{Type: "ready_ack", AgentID: "agent", AccountID: 42, ProfileID: "work", Nonce: "nonce"}

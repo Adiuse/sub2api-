@@ -52,7 +52,7 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 			return // network interruption
 		}
 		if step == 2 {
-			_ = socket.WriteJSON(remoteFrame{Type: "error", ErrorCode: "retryable"})
+			_ = socket.WriteJSON(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: "retryable"})
 			return
 		}
 		frame.Type = "agent_challenge"
@@ -67,7 +67,7 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 		}
 		if step == 3 {
 			rateLimitedAt.Store(time.Now().UnixNano())
-			_ = socket.WriteJSON(remoteFrame{Type: "error", ErrorCode: CodeRateLimited, RetryAfterMS: 50})
+			_ = socket.WriteJSON(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeRateLimited, RetryAfterMS: 50})
 			return
 		}
 		if step == 4 && time.Since(time.Unix(0, rateLimitedAt.Load())) < 50*time.Millisecond {

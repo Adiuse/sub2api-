@@ -19,7 +19,7 @@ func TestSharedConnectionClassification(t *testing.T) {
 		if want == "" || want == "future" {
 			want = CodeUnknown
 		}
-		err := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: code, Error: cause.Error(), RetryAfterMS: 2000})
+		err := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: code, Error: cause.Error(), RetryAfterMS: 2000})
 		got := ClassifyConnectionError(fmt.Errorf("wrapped: %w", err), CodeRetryable)
 		if string(got.Code) != want || got.RetryAfter != 2*time.Second || got.Error() == cause.Error() {
 			t.Fatalf("code %q: %v", code, got)

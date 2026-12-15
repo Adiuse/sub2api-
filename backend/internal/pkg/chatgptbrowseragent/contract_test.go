@@ -40,7 +40,7 @@ func TestCatalogContract(t *testing.T) {
 
 func TestGatewayClassificationDoesNotExposeDetails(t *testing.T) {
 	for _, code := range []string{"", "unknown", "retryable", "rate_limited", "protocol_incompatible", "identity_mismatch", "interaction_required"} {
-		err := remoteHandshakeError(remoteFrame{ErrorCode: code, Error: "private-token"})
+		err := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: code, Error: "private-token"})
 		if err == nil || errors.Is(err, errRemoteCredentialRejected) || strings.Contains(err.Error(), "private-token") {
 			t.Fatal("unsafe gateway classification", code)
 		}

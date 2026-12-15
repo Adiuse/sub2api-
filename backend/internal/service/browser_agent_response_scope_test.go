@@ -71,7 +71,7 @@ func TestBrowserAgentResultFrameRequiresTerminalShape(t *testing.T) {
 	if !validBrowserAgentRequestFrame(valid) {
 		t.Fatal("known terminal error code rejected")
 	}
-	valid.Error = "bad\\r\\nmessage"
+	valid.Error = "bad\r\nmessage"
 	if validBrowserAgentRequestFrame(valid) {
 		t.Fatal("terminal error with control characters accepted")
 	}

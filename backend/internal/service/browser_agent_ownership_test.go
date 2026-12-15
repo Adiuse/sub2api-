@@ -12,6 +12,26 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 )
 
+func TestBrowserAgentServiceStartsFencedBeforeRegistryOwnership(t *testing.T) {
+	s := NewBrowserAgentService(nil, nil, make([]byte, 32))
+	if _, _, err := s.beginOwnershipUse(t.Context()); err == nil {
+		t.Fatal("operation accepted before the exclusive registry lock was published")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if !s.publishOwnership(ctx) {
+		t.Fatal("valid registry ownership could not be published")
+	}
+	owned, release, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if owned.Err() != nil {
+		t.Fatal("operation context is canceled after ownership publication")
+	}
+}
+
 func TestBrowserAgentOwnershipFenceDrainsOldGeneration(t *testing.T) {
 	s := NewBrowserAgentService(nil, nil, nil)
 	ctx, cancel := context.WithCancel(t.Context())

@@ -3,30 +3,35 @@ package service
 import "testing"
 
 func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
-	session := &browserAgentSession{agentID:"agent-1", accountID:42, profileID:"work"}
+	session := &browserAgentSession{agentID: "agent-1", accountID: 42, profileID: "work"}
 	valid := browserAgentFrame{
-		Type:"response", AgentID:"agent-1", AccountID:42, ProfileID:"work",
-		RequestID:"123e4567-e89b-12d3-a456-426614174000", EventType:"headers",
-		Status:200, Headers:map[string]string{"content-type":"text/event-stream"},
+		Type: "response", AgentID: "agent-1", AccountID: 42, ProfileID: "work",
+		RequestID: "123e4567-e89b-12d3-a456-426614174000", EventType: "headers",
+		Status: 200, Headers: map[string]string{"content-type": "text/event-stream"},
 	}
-	if !browserAgentFrameMatchesSession(valid,session) || !validBrowserAgentRequestFrame(valid) {
+	if !browserAgentFrameMatchesSession(valid, session) || !validBrowserAgentRequestFrame(valid) {
 		t.Fatal("valid scoped response frame was rejected")
 	}
-	cases := []struct{name string; mutate func(*browserAgentFrame)}{
-		{"wrong agent",func(f *browserAgentFrame){f.AgentID="other"}},
-		{"wrong account",func(f *browserAgentFrame){f.AccountID++}},
-		{"wrong profile",func(f *browserAgentFrame){f.ProfileID="other"}},
-		{"malformed request id",func(f *browserAgentFrame){f.RequestID="../bad"}},
-		{"unknown response event",func(f *browserAgentFrame){f.EventType="redirect"}},
-		{"header frame with body",func(f *browserAgentFrame){f.Data="unexpected"}},
-		{"chunk frame with status",func(f *browserAgentFrame){f.EventType="chunk";f.Status=200}},
-		{"chunk frame with headers",func(f *browserAgentFrame){f.EventType="chunk";f.Status=0;f.Headers=map[string]string{"x":"y"}}},
+	cases := []struct {
+		name   string
+		mutate func(*browserAgentFrame)
+	}{
+		{"wrong agent", func(f *browserAgentFrame) { f.AgentID = "other" }},
+		{"wrong account", func(f *browserAgentFrame) { f.AccountID++ }},
+		{"wrong profile", func(f *browserAgentFrame) { f.ProfileID = "other" }},
+		{"malformed request id", func(f *browserAgentFrame) { f.RequestID = "../bad" }},
+		{"unknown response event", func(f *browserAgentFrame) { f.EventType = "redirect" }},
+		{"header frame with body", func(f *browserAgentFrame) { f.Data = "unexpected" }},
+		{"chunk frame with status", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 200 }},
+		{"chunk frame with headers", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 0; f.Headers = map[string]string{"x": "y"} }},
+		{"unapproved response header", func(f *browserAgentFrame) { f.Headers = map[string]string{"set-cookie": "secret"} }},
+		{"response header injection", func(f *browserAgentFrame) { f.Headers = map[string]string{"content-type": "text/plain\\r\\nSet-Cookie: x"} }},
 	}
-	for _,tc:=range cases {
-		t.Run(tc.name,func(t *testing.T){
-			frame:=valid
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := valid
 			tc.mutate(&frame)
-			if browserAgentFrameMatchesSession(frame,session) && validBrowserAgentRequestFrame(frame) {
+			if browserAgentFrameMatchesSession(frame, session) && validBrowserAgentRequestFrame(frame) {
 				t.Fatal("invalid response frame was accepted")
 			}
 		})
@@ -34,8 +39,20 @@ func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
 }
 
 func TestBrowserAgentResultFrameRequiresTerminalShape(t *testing.T) {
-	valid:=browserAgentFrame{Type:"result",AgentID:"agent-1",AccountID:42,ProfileID:"work",RequestID:"123e4567-e89b-12d3-a456-426614174000"}
-	if !validBrowserAgentRequestFrame(valid) { t.Fatal("valid result frame rejected") }
-	valid.Data="late data"
-	if validBrowserAgentRequestFrame(valid) { t.Fatal("result frame with trailing data accepted") }
+	valid := browserAgentFrame{
+		Type: "result", AgentID: "agent-1", AccountID: 42, ProfileID: "work",
+		RequestID: "123e4567-e89b-12d3-a456-426614174000",
+	}
+	if !validBrowserAgentRequestFrame(valid) {
+		t.Fatal("valid result frame rejected")
+	}
+	valid.Data = "late data"
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("result frame with trailing data accepted")
+	}
+	valid.Data = ""
+	valid.Status = 700
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("result frame with invalid status accepted")
+	}
 }

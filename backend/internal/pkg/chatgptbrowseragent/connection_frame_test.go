@@ -14,6 +14,7 @@ func TestDecodeConnectionFrameRejectsUnknownAndAmbiguousFields(t *testing.T) {
 	}{
 		{"unknown top-level field", `{"type":"heartbeat","unexpected":true}`},
 		{"unknown nested field", `{"type":"identity","identity":{"id":"user-1","unexpected":"secret"}}`},
+		{"case-folded nested duplicate", `{"type":"identity","identity":{"id":"user-1","ID":"user-2"}}`},
 		{"case-folded duplicate", `{"type":"heartbeat","TYPE":"pong"}`},
 		{"trailing JSON object", `{"type":"heartbeat"}{}`},
 		{"non-object frame", `["heartbeat"]`},

@@ -126,6 +126,19 @@ func TestChatGPTWebRequirementsBrokerFailureDoesNotTriggerAccountFailover(t *tes
 	require.False(t, errors.As(err, &failoverErr))
 }
 
+func TestChatGPTWebAuthRetryDoesNotReplayAttachmentTurns(t *testing.T) {
+	unauthorized := &chatgptweb.UpstreamError{StatusCode: http.StatusUnauthorized}
+	require.True(t, shouldRetryChatGPTWebUnauthorized(context.Background(), unauthorized, false))
+	require.False(t, shouldRetryChatGPTWebUnauthorized(context.Background(), unauthorized, true))
+
+	afterUpload := &chatgptweb.AttachmentTurnError{Err: unauthorized}
+	require.False(t, shouldRetryChatGPTWebUnauthorized(context.Background(), afterUpload, false))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, shouldRetryChatGPTWebUnauthorized(ctx, unauthorized, false))
+}
+
 func TestChatGPTWebRefreshUsesActualRejectedCachedToken(t *testing.T) {
 	svc, upstream, oauthClient, oauthService, account := newChatGPTWebRefreshTestService(http.StatusUnauthorized, http.StatusOK)
 	defer oauthService.Stop()

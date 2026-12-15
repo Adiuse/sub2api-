@@ -59,6 +59,11 @@ func TestBrowserAgentResultFrameRequiresTerminalShape(t *testing.T) {
 	if validBrowserAgentRequestFrame(valid) {
 		t.Fatal("result frame with invalid status accepted")
 	}
+	valid.Status = 0
+	valid.ErrorCode = "unrecognized_internal_code"
+	if validBrowserAgentRequestFrame(valid) {
+		t.Fatal("result frame with unknown error code accepted")
+	}
 	valid.Status = 302
 	if validBrowserAgentRequestFrame(valid) {
 		t.Fatal("redirect status accepted as a terminal success")

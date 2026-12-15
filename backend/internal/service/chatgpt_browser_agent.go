@@ -2112,6 +2112,9 @@ func parseBrowserConversation(reader io.Reader, emit func(chatgptweb.Event) erro
 	if callbackErr != nil {
 		return callbackErr
 	}
+	if errors.Is(err, chatgptweb.ErrInvalidStreamEvent) {
+		return chatgptbrowseragent.ErrUnsupportedUpstream
+	}
 	var syntax *json.SyntaxError
 	var shape *json.UnmarshalTypeError
 	if errors.As(err, &syntax) || errors.As(err, &shape) {

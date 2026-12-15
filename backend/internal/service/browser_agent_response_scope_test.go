@@ -152,4 +152,3 @@ func TestBrowserAgentInboundFrameBounds(t *testing.T) {
 		})
 	}
 }
-

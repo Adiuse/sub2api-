@@ -148,6 +148,9 @@ func TestBrowserAgentPendingAndChallengeStates(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	repo := &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Status: StatusActive, Schedulable: true}}
 	svc := NewBrowserAgentService(db, repo, []byte(strings.Repeat("k", 32)))
+	if !svc.publishOwnership(t.Context()) {
+		t.Fatal("test Browser Agent service could not publish exclusive ownership")
+	}
 	session := &browserAgentSession{agentID: "fixture", accountID: 42, adminID: 7, profileID: "work", identityNonce: "fresh", identityNonceExpiry: time.Now().Add(time.Minute)}
 	svc.sessions[42] = session
 	for _, state := range []string{"identity_pending", "interaction_required", "reauth_required", "identity_mismatch"} {

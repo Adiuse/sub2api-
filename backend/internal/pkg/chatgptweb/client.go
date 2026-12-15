@@ -21,6 +21,10 @@ const (
 	maxStreamResponseBytes = 32 << 20
 )
 
+// ErrInvalidStreamEvent marks an SSE data frame that is not a valid JSON object.
+// Callers that bridge this protocol must treat it as an upstream contract violation.
+var ErrInvalidStreamEvent = errors.New("invalid ChatGPT Web stream event")
+
 var errStreamResponseTooLarge = errors.New("ChatGPT Web stream exceeds response size limit")
 
 type Upstream interface {
@@ -421,7 +425,7 @@ func parseSSE(r io.Reader, emit func(Event) error) error {
 			return decoder.emitDone()
 		}
 		if !strictjson.Object(payload) {
-			return errors.New("invalid ChatGPT Web stream event")
+			return ErrInvalidStreamEvent
 		}
 		var object map[string]any
 		if err := json.Unmarshal(payload, &object); err != nil {

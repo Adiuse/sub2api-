@@ -695,7 +695,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					_ = conn.Close()
 					return
 				}
-				if send(remoteFrame{Type: "heartbeat"}) != nil {
+				if send(remoteFrame{Type: "heartbeat", AgentID: welcome.AgentID, AccountID: welcome.AccountID, ProfileID: welcome.ProfileID}) != nil {
 					_ = conn.Close()
 					return
 				}
@@ -779,7 +779,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 			}
 			identity, err := agent.ConfirmIdentityBinding(sessionCtx, frame.AccountID, frame.ProfileID, frame.ExpectedUserID)
 			if err != nil {
-				_ = send(remoteFrame{Type: "identity_required", ErrorCode: identityFailureCode(err), Error: "binding verification failed"})
+				_ = send(remoteScopeFrame(remoteFrame{Type: "identity_required", ErrorCode: identityFailureCode(err), Error: "binding verification failed"}, welcome))
 				continue
 			}
 			if err := send(remoteFrame{

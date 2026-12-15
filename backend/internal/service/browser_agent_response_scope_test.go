@@ -121,7 +121,7 @@ func TestBrowserAgentInboundFrameBounds(t *testing.T) {
 		t.Fatal("valid identity frame rejected")
 	}
 	cases := []struct {
-		name string
+		name   string
 		mutate func(*browserAgentFrame)
 	}{
 		{"oversized error code", func(f *browserAgentFrame) { f.ErrorCode = strings.Repeat("x", 65) }},
@@ -134,7 +134,7 @@ func TestBrowserAgentInboundFrameBounds(t *testing.T) {
 		{"unexpected request body", func(f *browserAgentFrame) { f.BodyBase64 = "unexpected" }},
 		{"oversized data", func(f *browserAgentFrame) { f.Data = strings.Repeat("x", (64<<10)+1) }},
 		{"too many headers", func(f *browserAgentFrame) {
-			f.Headers = map[string]string{"1":"", "2":"", "3":"", "4":"", "5":"", "6":"", "7":"", "8":"", "9":""}
+			f.Headers = map[string]string{"1": "", "2": "", "3": "", "4": "", "5": "", "6": "", "7": "", "8": "", "9": ""}
 		}},
 		{"oversized identity email", func(f *browserAgentFrame) { f.Identity.Email = strings.Repeat("x", 321) }},
 	}

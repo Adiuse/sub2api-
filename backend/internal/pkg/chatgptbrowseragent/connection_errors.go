@@ -104,14 +104,14 @@ func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *Connectio
 // DecodeConnectionFrame rejects duplicate (including case-folded) top-level
 // fields before JSON unmarshalling. Malformed input is never a credential error.
 func DecodeConnectionFrame(payload []byte, target any) error {
-	unknown := func(err error) error { return NewConnectionError(CodeUnknown, err, 0) }
+	protocol := func(err error) error { return NewConnectionError(CodeProtocolIncompatible, err, 0) }
 	if len(payload) == 0 || len(payload) > maxRemoteFrameBytes {
-		return unknown(nil)
+		return protocol(nil)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
-		return unknown(err)
+		return protocol(err)
 	}
 	nodes := 0
 	hasType := false
@@ -174,38 +174,38 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		if err != nil {
-			return unknown(err)
+			return protocol(err)
 		}
 		key, ok := keyToken.(string)
 		if !ok {
-			return unknown(nil)
+			return protocol(nil)
 		}
 		key = strings.ToLower(key)
 		if rootSeen[key] {
-			return unknown(nil)
+			return protocol(nil)
 		}
 		rootSeen[key] = true
 		if key == "type" {
 			hasType = true
 		}
 		if err := walk(1, false); err != nil {
-			return unknown(err)
+			return protocol(err)
 		}
 	}
 	closing, err := decoder.Token()
 	if err != nil || closing != json.Delim('}') || !hasType {
-		return unknown(err)
+		return protocol(err)
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return unknown(err)
+		return protocol(err)
 	}
 	strictDecoder := json.NewDecoder(bytes.NewReader(payload))
 	strictDecoder.DisallowUnknownFields()
 	if err := strictDecoder.Decode(target); err != nil {
-		return unknown(err)
+		return protocol(err)
 	}
 	if _, err := strictDecoder.Token(); err != io.EOF {
-		return unknown(err)
+		return protocol(err)
 	}
 	return nil
 }

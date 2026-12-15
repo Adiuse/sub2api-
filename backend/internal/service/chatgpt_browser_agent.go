@@ -787,16 +787,16 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 		return fmt.Errorf("read Browser Agent handshake: %w", err)
 	}
 	if hello.Protocol != chatgptbrowseragent.BindingProtocol {
-		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+		return session.protocolError()
 	}
 	if hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
 		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 ||
 		strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
-		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+		return session.protocolError()
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(hello.PublicKey)
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+		return session.protocolError()
 	}
 
 	var agentID string
@@ -975,7 +975,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 			return fmt.Errorf("look up Browser Agent device credential: %w", err)
 		}
 		if !matches {
-			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			return session.protocolError()
 		}
 		actualTokenHash := sha256.Sum256([]byte(rawToken))
 		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||
@@ -1124,7 +1124,7 @@ WHERE id=$1::uuid`, agentID)
 			return err
 		}
 		if !validBrowserAgentInboundFrameBounds(frame) {
-			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			return session.protocolError()
 		}
 		if frame.Type == "" {
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, nil, 0)
@@ -1132,7 +1132,7 @@ WHERE id=$1::uuid`, agentID)
 		switch frame.Type {
 		case "heartbeat":
 			if !browserAgentFrameMatchesSession(frame, session) {
-				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				return session.protocolError()
 			}
 			if err := s.refreshBrowserAgentLease(ctx, session); err != nil {
 				return err
@@ -1152,7 +1152,7 @@ WHERE id=$1::uuid`, agentID)
 			return s.suspendIdentity(ctx, session, frame)
 		case "identity_required", "identity_unavailable":
 			if !browserAgentFrameMatchesSession(frame, session) {
-				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				return session.protocolError()
 			}
 			if err := s.suspendIdentity(ctx, session, frame); err != nil {
 				return err
@@ -1163,7 +1163,7 @@ WHERE id=$1::uuid`, agentID)
 			}
 		case "response", "result":
 			if !browserAgentFrameMatchesSession(frame, session) || !validBrowserAgentRequestFrame(frame) {
-				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				return session.protocolError()
 			}
 			if len(frame.Data) > 64<<10 || len(frame.Headers) > 8 || len(frame.Error) > 512 {
 				return errors.New("oversized browser response frame")
@@ -1172,18 +1172,18 @@ WHERE id=$1::uuid`, agentID)
 				if session.wasCancelledRequest(frame.RequestID) {
 					continue
 				}
-				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				return session.protocolError()
 			}
 		case "pong":
 			// Legacy JSON acknowledgements are treated as scoped heartbeats.
 			if !browserAgentFrameMatchesSession(frame, session) {
-				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				return session.protocolError()
 			}
 			if err := s.refreshBrowserAgentLease(ctx, session); err != nil {
 				return err
 			}
 		default:
-			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			return session.protocolError()
 		}
 		session.lastBeat.Store(time.Now().UnixNano())
 		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
@@ -1683,10 +1683,16 @@ func (session *browserAgentSession) close() {
 }
 
 func (session *browserAgentSession) protocolError() error {
+	err := chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	if session != nil {
+		frame := browserAgentConnectionErrorFrame(err)
+		frame.AgentID = session.agentID
+		frame.AccountID = session.accountID
+		frame.ProfileID = session.profileID
+		_ = session.write(frame)
 		session.close()
 	}
-	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+	return err
 }
 
 func (session *browserAgentSession) markCancelledRequest(requestID string) {

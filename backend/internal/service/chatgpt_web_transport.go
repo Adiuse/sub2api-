@@ -190,7 +190,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 		}
 		return emit(event)
 	})
-	if !isChatGPTWebUnauthorized(err) || emittedText || ctx.Err() != nil {
+	if !shouldRetryChatGPTWebUnauthorized(ctx, err, emittedText) {
 		return err
 	}
 
@@ -533,6 +533,19 @@ func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, de
 
 func writeChatGPTWebClientError(c *gin.Context, status int, message string) {
 	c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
+}
+
+func shouldRetryChatGPTWebUnauthorized(ctx context.Context, err error, emittedText bool) bool {
+	if err == nil || emittedText || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	var attachmentErr *chatgptweb.AttachmentTurnError
+	if errors.As(err, &attachmentErr) {
+		// An attachment upload may already have succeeded. Retrying this turn
+		// can create duplicate upstream files, so never refresh/replay it.
+		return false
+	}
+	return isChatGPTWebUnauthorized(err)
 }
 
 func chatGPTWebFailoverError(ctx context.Context, err error) error {

@@ -1152,6 +1152,9 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			frame.ErrorCode = "profile_offline"
 			return s.suspendIdentity(ctx, session, frame)
 		case "identity_required", "identity_unavailable":
+			if !browserAgentFrameMatchesSession(frame, session) {
+				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			}
 			if err := s.suspendIdentity(ctx, session, frame); err != nil {
 				return err
 			}
@@ -1160,6 +1163,9 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 				return err
 			}
 		case "response", "result":
+			if !browserAgentFrameMatchesSession(frame, session) || !validBrowserAgentRequestFrame(frame) {
+				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			}
 			if len(frame.Data) > 64<<10 || len(frame.Headers) > 8 || len(frame.Error) > 512 {
 				return errors.New("oversized browser response frame")
 			}
@@ -1171,6 +1177,35 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
 	}
+}
+
+func browserAgentFrameMatchesSession(frame browserAgentFrame, session *browserAgentSession) bool {
+	return session != nil && frame.AgentID == session.agentID &&
+		frame.AccountID == session.accountID && frame.ProfileID == session.profileID
+}
+
+func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
+	if len(frame.RequestID) != 36 {
+		return false
+	}
+	for i, r := range frame.RequestID {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' { return false }
+		default:
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) { return false }
+		}
+	}
+	if frame.Type == "result" {
+		return frame.EventType == "" && len(frame.Data) == 0 && len(frame.Headers) == 0
+	}
+	if frame.Type != "response" || (frame.EventType != "headers" && frame.EventType != "chunk") {
+		return false
+	}
+	if frame.EventType == "headers" {
+		return frame.Status >= 100 && frame.Status <= 599 && len(frame.Data) == 0
+	}
+	return frame.Status == 0 && len(frame.Headers) == 0
 }
 
 func writeBrowserAgentFrame(conn *websocket.Conn, frame browserAgentFrame) error {

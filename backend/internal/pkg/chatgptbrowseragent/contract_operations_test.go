@@ -118,6 +118,7 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 		body string
 	}{
 		{"duplicate top-level key", strings.Replace(valid, `"action":"next",`, `"action":"next","action":"next",`, 1)},
+		{"case-folded duplicate key", strings.Replace(valid, `"role":"user"`, `"role":"user","ROLE":"assistant"`, 1)},
 		{"unknown field", strings.Replace(valid, `"action":"next",`, `"action":"next","unexpected":true,`, 1)},
 		{"tool role", strings.Replace(valid, `"role":"user"`, `"role":"tool"`, 1)},
 		{"non-text content", strings.Replace(valid, `"content_type":"text"`, `"content_type":"image"`, 1)},

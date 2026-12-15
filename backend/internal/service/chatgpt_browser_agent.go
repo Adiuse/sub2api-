@@ -787,16 +787,16 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 		return fmt.Errorf("read Browser Agent handshake: %w", err)
 	}
 	if hello.Protocol != chatgptbrowseragent.BindingProtocol {
-		return session.protocolError()
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 	if hello.Type != "hello" || !validBrowserAgentProfile(hello.ProfileID) ||
 		len(hello.DeviceID) == 0 || len(hello.DeviceID) > 128 ||
 		strings.ContainsAny(hello.DeviceID, "\r\n\x00") {
-		return session.protocolError()
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 	publicKey, err := base64.RawURLEncoding.DecodeString(hello.PublicKey)
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return session.protocolError()
+		return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 
 	var agentID string
@@ -975,7 +975,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 			return fmt.Errorf("look up Browser Agent device credential: %w", err)
 		}
 		if !matches {
-			return session.protocolError()
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
 		actualTokenHash := sha256.Sum256([]byte(rawToken))
 		if profileID != hello.ProfileID || registeredDeviceID != hello.DeviceID ||

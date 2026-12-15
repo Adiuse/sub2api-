@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"crypto/md5" // #nosec G501 -- required for the optional upload integrity checksum, not authentication.
 	"encoding/hex"
 	"encoding/json"
@@ -56,17 +57,107 @@ func localOwner(c *gin.Context) (localopenai.Owner, bool) {
 }
 
 func localDecode(c *gin.Context, v any) error {
-	limited := &io.LimitedReader{R: c.Request.Body, N: localopenai.MaxMetadataBytes + 1}
-	d := json.NewDecoder(limited)
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, localopenai.MaxMetadataBytes+1))
+	if err != nil || len(body) == 0 || len(body) > localopenai.MaxMetadataBytes || !localJSONNoDuplicateKeys(body) {
+		return localopenai.ErrInvalid
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		return localopenai.ErrInvalid
 	}
 	var extra any
-	if d.Decode(&extra) != io.EOF || limited.N == 0 {
+	if d.Decode(&extra) != io.EOF {
 		return localopenai.ErrInvalid
 	}
 	return nil
+}
+
+func localJSONNoDuplicateKeys(body []byte) bool {
+	if len(body) == 0 || !json.Valid(body) {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	first, err := d.Token()
+	if err != nil || first != json.Delim('{') {
+		return false
+	}
+	nodes := 0
+	var read func(int) error
+	read = func(depth int) error {
+		nodes++
+		if depth > 64 || nodes > 100000 {
+			return localopenai.ErrLimit
+		}
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'):
+			seen := make(map[string]bool)
+			for d.More() {
+				keyToken, err := d.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return localopenai.ErrInvalid
+				}
+				key = strings.ToLower(key)
+				if seen[key] {
+					return localopenai.ErrInvalid
+				}
+				seen[key] = true
+				if err := read(depth + 1); err != nil {
+					return err
+				}
+			}
+			closing, err := d.Token()
+			if err != nil || closing != json.Delim('}') {
+				return localopenai.ErrInvalid
+			}
+		case json.Delim('['):
+			for d.More() {
+				if err := read(depth + 1); err != nil {
+					return err
+				}
+			}
+			closing, err := d.Token()
+			if err != nil || closing != json.Delim(']') {
+				return localopenai.ErrInvalid
+			}
+		case json.Delim('}'), json.Delim(']'):
+			return localopenai.ErrInvalid
+		}
+		return nil
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		keyToken, err := d.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return false
+		}
+		key = strings.ToLower(key)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		if err := read(1); err != nil {
+			return false
+		}
+	}
+	closing, err := d.Token()
+	if err != nil || closing != json.Delim('}') {
+		return false
+	}
+	_, err = d.Token()
+	return err == io.EOF
 }
 
 func localMetadata(o *localopenai.Object, v any) error {

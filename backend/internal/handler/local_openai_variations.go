@@ -91,8 +91,11 @@ func prepareVariation(ctx context.Context, body []byte, contentType string) ([]b
 				return nil, "", localopenai.ErrLimit
 			}
 			decoded, decodedFormat, decodeErr := image.Decode(bytes.NewReader(data))
+			validDecoded := decodeErr == nil && decodedFormat == format &&
+				decoded.Bounds().Dx() == config.Width && decoded.Bounds().Dy() == config.Height
+			decoded = nil
 			release()
-			if decodeErr != nil || decodedFormat != format || decoded.Bounds().Dx() != config.Width || decoded.Bounds().Dy() != config.Height {
+			if !validDecoded {
 				return nil, "", localopenai.ErrInvalid
 			}
 			header := make(textproto.MIMEHeader, len(part.Header))

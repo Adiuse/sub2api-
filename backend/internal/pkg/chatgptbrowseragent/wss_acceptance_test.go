@@ -174,7 +174,7 @@ func TestWSSAllErrorStages(t *testing.T) {
 }
 
 func TestActiveErrorScopeAndReadyAck(t *testing.T) {
-	welcome := remoteFrame{AgentID: "agent", AccountID: 42, ProfileID: "work"}
+	welcome := remoteFrame{Protocol: BindingProtocol, AgentID: "agent", AccountID: 42, ProfileID: "work"}
 	for _, frame := range []remoteFrame{
 		{Type: "error", ErrorCode: CodeCredentialRejected},
 		{Type: "error", ErrorCode: CodeCredentialRejected, AgentID: "agent", AccountID: 43, ProfileID: "work"},

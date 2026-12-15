@@ -300,9 +300,18 @@ func assertRecoveredBrowserOperation(t *testing.T, ctx context.Context, svc *ser
 	require.Equal(t, peer.agentID, request.AgentID)
 	require.Equal(t, peer.accountID, request.AccountID)
 	require.Equal(t, "work", request.ProfileID)
-	require.NoError(t, conn.WriteJSON(map[string]any{"type": "response", "request_id": request.RequestID, "event_type": "headers", "status": 200}))
-	require.NoError(t, conn.WriteJSON(map[string]any{"type": "response", "request_id": request.RequestID, "event_type": "chunk", "data": "{}"}))
-	require.NoError(t, conn.WriteJSON(map[string]any{"type": "result", "request_id": request.RequestID}))
+	scope := map[string]any{"agent_id": peer.agentID, "account_id": peer.accountID, "profile_id": "work", "request_id": request.RequestID}
+	headers := map[string]any{"type": "response", "event_type": "headers", "status": 200}
+	chunk := map[string]any{"type": "response", "event_type": "chunk", "data": "{}"}
+	terminal := map[string]any{"type": "result"}
+	for key, value := range scope {
+		headers[key] = value
+		chunk[key] = value
+		terminal[key] = value
+	}
+	require.NoError(t, conn.WriteJSON(headers))
+	require.NoError(t, conn.WriteJSON(chunk))
+	require.NoError(t, conn.WriteJSON(terminal))
 	select {
 	case got := <-done:
 		require.NoError(t, got.err)

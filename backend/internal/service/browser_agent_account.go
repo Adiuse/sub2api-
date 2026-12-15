@@ -49,17 +49,17 @@ WHERE id=$1 AND platform='openai' AND status='active' AND NOT require_oauth_only
 		return 0, err
 	}
 	// Serialize retries of the same administrative action across replicas.
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(lower($1), $2))", name, adminID); err != nil {
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(lower($1::text), $2::bigint))", name, adminID); err != nil {
 		return 0, err
 	}
 	var id int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO accounts
 (name,platform,type,credentials,extra,concurrency,priority,status,schedulable,
  temp_unschedulable_until,temp_unschedulable_reason,created_at,updated_at)
-SELECT $1,'openai','browser_agent',jsonb_build_object('browser_owner',$2::text),'{}'::jsonb,
+SELECT $1::text,'openai','browser_agent',jsonb_build_object('browser_owner',$2::text),'{}'::jsonb,
  1,50,'active',true,$3,'browser_agent:unpaired',NOW(),NOW()
 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE type='browser_agent' AND deleted_at IS NULL
- AND credentials->>'browser_owner'=$2::text AND lower(name)=lower($1))
+ AND credentials->>'browser_owner'=$2::text AND lower(name::text)=lower($1::text))
 RETURNING id`, name, strconv.FormatInt(adminID, 10), browserAgentUnavailableUntil).Scan(&id)
 	if err != nil {
 		return 0, err

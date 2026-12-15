@@ -26,6 +26,8 @@ func TestLocalBatchInputValidation(t *testing.T) {
 		strings.Replace(valid, `"body":`, `"headers":{"Authorization":"secret"},"body":`, 1),
 		line("a", `{"model":"gpt","input":"hello","stream":true}`),
 		line("a", `{"model":"gpt","stream":true,"stream":false}`),
+		line("a", `{"model":"gpt","input":{"text":"safe","text":"hidden"}}`),
+		line("a", `{"model":"gpt","messages":[{"role":"user","ROLE":"assistant","content":"x"}]}`),
 		line("a", `{"model":"gpt","background":true}`),
 		line("a", `{"model":"gpt","previous_response_id":"resp_other"}`),
 		line("a", `{"model":"gpt","conversation":"conv_other"}`),

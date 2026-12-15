@@ -959,10 +959,17 @@ func readRemoteFrame(conn *websocket.Conn) (remoteFrame, error) {
 	if err := DecodeConnectionFrame(payload, &frame); err != nil {
 		return frame, err
 	}
-	if frame.Type == "" {
-		return frame, NewConnectionError(CodeProtocolIncompatible, nil, 0)
+	if err := validateRemoteFrameType(frame); err != nil {
+		return frame, err
 	}
 	return frame, nil
+}
+
+func validateRemoteFrameType(frame remoteFrame) error {
+	if frame.Type == "" {
+		return NewConnectionError(CodeProtocolIncompatible, nil, 0)
+	}
+	return nil
 }
 
 func sleepContext(ctx context.Context, duration time.Duration) error {

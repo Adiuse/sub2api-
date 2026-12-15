@@ -300,3 +300,44 @@ func TestBrowserAgentRejectsSecondGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBrowserAgentCancelledRequestTombstonesAreBoundedAndExpire(t *testing.T) {
+	session := &browserAgentSession{pending: make(map[string]chan browserAgentFrame)}
+	session.markCancelledRequest("request-1")
+	if !session.wasCancelledRequest("request-1") {
+		t.Fatal("late frame for a cancelled request was not recognized")
+	}
+	session.pending["request-1"] = make(chan browserAgentFrame, 1)
+	if session.deliver(browserAgentFrame{RequestID: "request-1"}) {
+		t.Fatal("late frame was delivered after cancellation was recorded")
+	}
+	delete(session.pending, "request-1")
+
+	session.pendingMu.Lock()
+	session.cancelled["expired"] = time.Now().Add(-time.Second)
+	session.pendingMu.Unlock()
+	if session.wasCancelledRequest("expired") {
+		t.Fatal("expired cancellation tombstone was accepted")
+	}
+	for i := 0; i < browserAgentMaxCancelledRequests+5; i++ {
+		session.markCancelledRequest(fmt.Sprintf("request-%d", i))
+	}
+	session.pendingMu.Lock()
+	count := len(session.cancelled)
+	session.pendingMu.Unlock()
+	if count > browserAgentMaxCancelledRequests {
+		t.Fatalf("cancellation tombstones exceeded bound: %d", count)
+	}
+}
+
+func TestBrowserAgentDeliverRejectsUnknownRequestIDs(t *testing.T) {
+	session := &browserAgentSession{pending: make(map[string]chan browserAgentFrame), closed: make(chan struct{})}
+	if session.deliver(browserAgentFrame{RequestID: "unknown"}) {
+		t.Fatal("frame for an unknown request was delivered")
+	}
+	waiter := make(chan browserAgentFrame, 1)
+	session.pending["known"] = waiter
+	if !session.deliver(browserAgentFrame{RequestID: "known", Type: "response"}) {
+		t.Fatal("frame for a pending request was not delivered")
+	}
+}

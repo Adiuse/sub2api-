@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -102,6 +103,10 @@ func (w *responseStreamCaptureWriter) Write(p []byte) (int, error) {
 	// A streaming request can still fail before opening an SSE stream.
 	// Preserve its ordinary HTTP error body and status without SSE parsing.
 	if !w.isSSE() {
+		if w.Status() >= 200 && w.Status() < 300 {
+			w.writeErr = errInvalidResponseStream
+			return 0, w.writeErr
+		}
 		return w.ResponseWriter.Write(p)
 	}
 	w.Header().Del("Content-Length")
@@ -276,7 +281,8 @@ func (w *responseStreamCaptureWriter) writeTerminalAndTrailing() error {
 }
 
 func (w *responseStreamCaptureWriter) isSSE() bool {
-	return strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
+	mediaType, _, err := mime.ParseMediaType(w.Header().Get("Content-Type"))
+	return err == nil && mediaType == "text/event-stream"
 }
 
 func (w *responseStreamCaptureWriter) writePersistenceError(code, message string) error {
@@ -587,6 +593,11 @@ func (h *LocalOpenAIHandler) streamStoredResponse(c *gin.Context, next gin.Handl
 	}()
 
 	if !capture.isSSE() {
+		if capture.Status() >= 200 && capture.Status() < 300 && !original.Written() {
+			original.Header().Del("Content-Length")
+			original.Header().Del("Content-Type")
+			c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "invalid_response", "message": "Expected a Responses event stream"}})
+		}
 		return
 	}
 	if capture.writeErr != nil {

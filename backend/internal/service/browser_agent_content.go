@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -132,5 +133,5 @@ func agentTextOnly(body []byte) bool {
 		_, err = d.Token()
 		return err == nil
 	}
-	return json.Valid(body) && walk(0)
+	return strictjson.Object(body) && walk(0)
 }

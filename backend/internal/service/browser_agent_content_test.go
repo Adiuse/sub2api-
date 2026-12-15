@@ -33,6 +33,7 @@ func TestAgentTextOnly(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"text","TYPE":"input_image","text":"x"}]}]}`,
 		`{"messages":[{"role":"user","ROLE":"assistant","content":"x"}]}`,
 		`{"input":[{"type":"function_call_output"}]}`, `{"tools":[{}]}`,
+		`null`, `[]`, `"input"`, `{"response_format":{"type":"text","type":"json_object"}}`,
 		`{"audio":{}}`, `{"video":{}}`, `{"modalities":["image"]}`, `{"role":"tool"}`,
 	} {
 		if agentTextOnly([]byte(raw)) {

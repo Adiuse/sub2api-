@@ -372,3 +372,18 @@ func TestLocalResponsesRejectAmbiguousUnaryBeforeStorage(t *testing.T) {
 	require.NotContains(t, w.Body.String(), "completed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestStoredStreamRejectsUnexpectedSuccessMedia(t *testing.T) {
+	for _, media := range []string{"application/json", "text/event-stream-extra", "application/json; x=text/event-stream"} {
+		r, h, mock := localStorageTestRouter(t)
+		r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+			c.Header("Content-Type", media)
+			_, _ = c.Writer.WriteString(localStoredResponse)
+		}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt","input":"hi","stream":true}`)))
+		require.Equal(t, http.StatusBadGateway, w.Code)
+		require.NotContains(t, w.Body.String(), "resp_storage")
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}

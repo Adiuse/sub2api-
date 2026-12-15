@@ -276,6 +276,12 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if expected := c.GetString(localNativeAttachmentPlatformKey); expected != "" && (account.Platform != expected || account.IsCredentialShadow() || account.IsAdaptiveAPIProtocol() || (expected == service.PlatformGemini && h.geminiCompatService == nil)) {
+			releaseCompositePoolSelection(selection)
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+			h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Selected account cannot preserve local native attachments")
+			return
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}

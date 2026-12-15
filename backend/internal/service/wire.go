@@ -111,6 +111,12 @@ func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo Acco
 	return svc
 }
 
+func ProvideLocalOpenAICleanupService(db *sql.DB) *LocalOpenAICleanupService {
+	svc := NewLocalOpenAICleanupService(db)
+	svc.Start()
+	return svc
+}
+
 // ProvideOpenAIOAuthService creates OpenAIOAuthService with privacy/account enrichment support.
 func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
@@ -863,6 +869,65 @@ func ProvideAPIKeyService(
 	return svc
 }
 
+// ProvideBrowserAgentService creates the durable pairing/session service using the
+// application SQL connection and the same account repository used by scheduling.
+func ProvideBrowserAgentService(db *sql.DB, accountRepo AccountRepository, cfg *config.Config) (*BrowserAgentService, error) {
+	key, version, err := browserIdentityConfig()
+	if err != nil {
+		return nil, err
+	}
+	svc := NewBrowserAgentService(db, accountRepo, key)
+	svc.keyVersion = version
+	if err := svc.configureCluster(); err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return svc, nil
+	}
+	if err := svc.startSingleGateway(context.Background()); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+// ProvideOpenAIGatewayService keeps the existing constructor stable while
+// attaching the Browser Agent transport used by accounts explicitly paired
+// through the Admin UI.
+func ProvideOpenAIGatewayService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	openAITokenProvider *OpenAITokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	resolver *ModelPricingResolver,
+	channelService *ChannelService,
+	balanceNotifyService *BalanceNotifyService,
+	settingService *SettingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	browserAgent *BrowserAgentService,
+) *OpenAIGatewayService {
+	gateway := NewOpenAIGatewayService(
+		accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo,
+		cache, cfg, schedulerSnapshot, concurrencyService, billingService, rateLimitService,
+		billingCacheService, httpUpstream, deferredService, openAITokenProvider, grokTokenProvider,
+		resolver, channelService, balanceNotifyService, settingService, userPlatformQuotaRepo,
+	)
+	gateway.SetBrowserAgentService(browserAgent)
+	return gateway
+}
+
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
@@ -887,13 +952,15 @@ var ProviderSet = wire.NewSet(
 	NewAnnouncementService,
 	NewAdminService,
 	NewGatewayService,
-	NewOpenAIGatewayService,
+	ProvideBrowserAgentService,
+	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
 	ProvideBatchImageModelPricingResolver,
 	NewBatchImagePublicService,
 	NewBatchImageDownloadService,
 	ProvideBatchImageCleanupService,
+	ProvideLocalOpenAICleanupService,
 	ProvideBatchImageWorkerRuntime,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
 	NewOAuthService,

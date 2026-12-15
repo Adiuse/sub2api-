@@ -1151,6 +1151,59 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
+type BrowserLaunch = import('@/components/admin/account/browserLaunch').LaunchSettings
+
+export interface ChatGPTBrowserAgentStatus {
+  settings?: BrowserLaunch | null
+  agent_id: string
+  account_id: number
+  profile_id: string
+  state_changed_at?: string
+  blocked_reason?: string
+  status: 'paired' | 'identity_pending' | 'agent_offline' | 'profile_offline' | 'interaction_required' | 'reauth_required' | 'protocol_incompatible' | 'unsupported_upstream_version' | 'revoked' | 'pairing_pending' | 'pending_identity' | 'pending_confirmation' | 'active' | 'offline' | 'identity_mismatch'
+  identity_fingerprint?: string
+  email?: string
+  name?: string
+  last_seen_at?: string | null
+  lease_expires_at?: string | null
+  online: boolean
+}
+
+export interface ChatGPTBrowserAgentPairing {
+  pairing_code: string
+  profile_id: string
+  expires_at: string
+  one_time: boolean
+}
+
+export async function newBrowserAccount(name: string, groupId: number): Promise<number> {
+  const { data } = await apiClient.post<{ id: number }>('/admin/accounts/browser-agent/new', { name, group_id: groupId })
+  return data.id
+}
+
+export async function createBrowserAgentPairing(id: number, profileId: string, settings: BrowserLaunch): Promise<ChatGPTBrowserAgentPairing> {
+  const { data } = await apiClient.post<ChatGPTBrowserAgentPairing>(`/admin/accounts/${id}/browser-agent/pairing`, {
+    profile_id: profileId,
+    settings
+  })
+  return data
+}
+
+export async function getBrowserAgentStatus(id: number): Promise<{ connected: boolean; agent: ChatGPTBrowserAgentStatus | null }> {
+  const { data } = await apiClient.get<{ connected: boolean; agent: ChatGPTBrowserAgentStatus | null }>(
+    `/admin/accounts/${id}/browser-agent`
+  )
+  return data
+}
+
+export async function confirmBrowserAgentIdentity(id: number, identityFingerprint: string): Promise<void> {
+  await apiClient.post(`/admin/accounts/${id}/browser-agent/confirm`, { identity_fingerprint: identityFingerprint })
+}
+
+export async function revokeBrowserAgent(id: number): Promise<void> {
+  await apiClient.delete(`/admin/accounts/${id}/browser-agent`)
+}
+
 export const accountsAPI = {
   list,
   listWithEtag,
@@ -1220,7 +1273,12 @@ export const accountsAPI = {
   updateOpenCodeGoUsageSettings,
   getOpenCodeGoUsage,
   setOpenCodeGoUsageAutoRefresh,
-  refreshOpenCodeGoUsage
+  refreshOpenCodeGoUsage,
+  newBrowserAccount,
+  createBrowserAgentPairing,
+  getBrowserAgentStatus,
+  confirmBrowserAgentIdentity,
+  revokeBrowserAgent
 }
 
 export default accountsAPI

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
@@ -701,7 +702,16 @@ func dataURIToAnthropicImageSource(dataURI string) *AnthropicImageSource {
 // dataURIToAnthropicFileSource parses a data URI into a document source.
 // file_id-only parts are not convertible here and stay dropped.
 func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
-	return dataURIToAnthropicImageSource(fileData)
+	src := dataURIToAnthropicImageSource(fileData)
+	if src != nil && src.MediaType == "text/plain" {
+		text, err := base64.StdEncoding.Strict().DecodeString(src.Data)
+		if err != nil || !utf8.Valid(text) {
+			return nil
+		}
+		src.Type = "text"
+		src.Data = string(text)
+	}
+	return src
 }
 
 // mergeConsecutiveMessages merges consecutive messages with the same role

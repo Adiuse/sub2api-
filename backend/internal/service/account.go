@@ -95,9 +95,15 @@ const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 
 const (
 	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
-	OpenAIEndpointCapabilityEmbeddings      OpenAIEndpointCapability = "embeddings"
-	OpenAIEndpointCapabilityAlphaSearch     OpenAIEndpointCapability = "alpha_search"
-	OpenAIEndpointCapabilityLive            OpenAIEndpointCapability = "live"
+	OpenAIEndpointCapabilityChatGPTWeb      OpenAIEndpointCapability = "chatgpt_web"
+	// Local file inlining is intentionally fail-closed: only operator-observed
+	// native OpenAI Responses accounts are eligible.
+	OpenAIEndpointCapabilityLocalFileInput             OpenAIEndpointCapability = "local_file_input"
+	OpenAIEndpointCapabilityLocalConversationItems     OpenAIEndpointCapability = "local_conversation_items"
+	OpenAIEndpointCapabilityLocalConversationReasoning OpenAIEndpointCapability = "local_conversation_reasoning"
+	OpenAIEndpointCapabilityEmbeddings                 OpenAIEndpointCapability = "embeddings"
+	OpenAIEndpointCapabilityAlphaSearch                OpenAIEndpointCapability = "alpha_search"
+	OpenAIEndpointCapabilityLive                       OpenAIEndpointCapability = "live"
 	// OpenAIEndpointCapabilityGrokMediaGeneration keeps image/video generation
 	// away from Grok accounts that are explicitly disabled or whose billing
 	// entitlement probe was forbidden. Video status lookups intentionally do not
@@ -110,6 +116,8 @@ const (
 	// 调度，避免把请求调度到会在 forward 阶段被降级为 Chat Completions 的账号（#4417）。
 	OpenAIEndpointCapabilityResponses OpenAIEndpointCapability = "responses"
 )
+
+const AccountExtraOpenAILocalFileInput = "openai_local_file_input_confirmed"
 
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
 
@@ -2050,6 +2058,9 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	if a == nil {
 		return false
 	}
+	if a.Type == AccountTypeBrowserAgent {
+		return a.IsBrowserOnly() && capability == OpenAIEndpointCapabilityChatGPTWeb
+	}
 	if capability == OpenAIEndpointCapabilitySeedance {
 		configured, _ := a.openAIEndpointCapabilitySet()
 		return configured["seedance"] && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
@@ -2057,6 +2068,29 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	if capability == "" {
 		return true
+	}
+	if capability == OpenAIEndpointCapabilityChatGPTWeb {
+		return a.Platform == PlatformOpenAI && a.IsOpenAIOAuth() &&
+			!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() && !a.IsCredentialShadow()
+	}
+	if capability == OpenAIEndpointCapabilityLocalConversationReasoning {
+		return a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityLocalConversationItems) ||
+			(a.IsOpenAIOAuth() && a.UsesOpenAICodexProtocol() && !a.IsOpenAIPersonalAccessToken() &&
+				!a.IsOpenAIAgentIdentity() && !a.IsCredentialShadow() &&
+				a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses))
+	}
+	if capability == OpenAIEndpointCapabilityLocalConversationItems {
+		return a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
+			!a.IsCredentialShadow() && !a.routesByModel() && !a.IsAdaptiveAPIProtocol() && !a.IsAnthropicProtocol() &&
+			openai_compat.ResolveResponsesSupport(a.Extra) == openai_compat.ResponsesSupportYes &&
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
+	}
+	if capability == OpenAIEndpointCapabilityLocalFileInput {
+		confirmed, _ := a.Extra[AccountExtraOpenAILocalFileInput].(bool)
+		return confirmed && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
+			!a.IsCredentialShadow() && !a.routesByModel() && !a.IsAdaptiveAPIProtocol() && !a.IsAnthropicProtocol() &&
+			openai_compat.ResolveResponsesSupport(a.Extra) == openai_compat.ResponsesSupportYes &&
+			a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponses)
 	}
 	if !a.IsOpenAICompatible() {
 		return false
@@ -2081,8 +2115,7 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	case OpenAIEndpointCapabilityLive:
 		return a.Platform == PlatformOpenAI &&
 			a.Type == AccountTypeOAuth &&
-			!a.IsOpenAIPersonalAccessToken() &&
-			!a.IsOpenAIAgentIdentity()
+			!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity()
 	case OpenAIEndpointCapabilityResponses:
 		// Responses 支持状态由 accounts.extra 的自动探测标记决定，而非
 		// credentials 能力集。已探测确认不支持 /v1/responses 的 APIKey 上游

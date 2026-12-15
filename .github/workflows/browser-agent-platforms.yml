@@ -1,0 +1,35 @@
+name: Browser Agent platforms
+on:
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'scripts/browser-agent*'
+      - '.github/workflows/browser-agent-platforms.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  agent:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: go test ./internal/pkg/chatgptbrowseragent
+      - run: go build -ldflags "-X main.buildVersion=${{ github.sha }}" -o agent.exe ./cmd/chatgpt-browser-agent
+      - run: ./agent.exe --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python ../scripts/browser-agent-service-test.py
+      - run: python ../scripts/browser-agent-service.py preview --binary ./agent.exe --gateway https://gateway.invalid --profile work --profile home

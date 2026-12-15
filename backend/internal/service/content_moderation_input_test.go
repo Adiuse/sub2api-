@@ -217,3 +217,74 @@ func TestExtractContentModerationInput_AnthropicURLImageSources(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractContentModerationInputOpenAIInlineTextFiles(t *testing.T) {
+	for _, tc := range []struct{ protocol, body string }{
+		{ContentModerationProtocolOpenAIChat, `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain;base64,aGVsbG8gZmlsZQ=="}}]}]}`},
+		{ContentModerationProtocolOpenAIResponses, `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,aGVsbG8gZmlsZQ=="}]}]}`},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			require.Equal(t, "hello file", ExtractContentModerationInput(tc.protocol, []byte(tc.body)).Text)
+			require.Equal(t, "hello file", extractContentModerationKeywordText(tc.protocol, []byte(tc.body)))
+		})
+	}
+}
+
+func TestExtractContentModerationInputOpenAIInlineFileImagesAndInvalidFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		protocol   string
+		body       string
+		wantText   string
+		wantImages []string
+	}{
+		{
+			name:       "chat image file",
+			protocol:   ContentModerationProtocolOpenAIChat,
+			body:       `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:image/png;base64,aGVsbG8="}}]}]}`,
+			wantImages: []string{"data:image/png;base64,aGVsbG8="},
+		},
+		{
+			name:       "responses image file",
+			protocol:   ContentModerationProtocolOpenAIResponses,
+			body:       `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/jpeg;base64,aGVsbG8="}]}]}`,
+			wantImages: []string{"data:image/jpeg;base64,aGVsbG8="},
+		},
+		{
+			name:     "responses text csv with charset and mixed-case media type",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:TEXT/CSV;charset=utf-8;base64,YSxi"}]}]}`,
+			wantText: "a,b",
+		},
+		{
+			name:     "responses invalid image base64 is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:image/png;base64,%%%"}]}]}`,
+		},
+		{
+			name:     "chat binary document is not treated as text",
+			protocol: ContentModerationProtocolOpenAIChat,
+			body:     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQ="}}]}]}`,
+		},
+		{
+			name:     "responses malformed text base64 is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain;base64,%%%not-base64%%%"}]}]}`,
+		},
+		{
+			name:     "responses malformed data url is ignored",
+			protocol: ContentModerationProtocolOpenAIResponses,
+			body:     `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"data:text/plain,plain-without-base64"}]}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := ExtractContentModerationInput(tc.protocol, []byte(tc.body))
+			require.Equal(t, tc.wantText, input.Text)
+			if len(tc.wantImages) == 0 {
+				require.Empty(t, input.Images)
+			} else {
+				require.Equal(t, tc.wantImages, input.Images)
+			}
+		})
+	}
+}

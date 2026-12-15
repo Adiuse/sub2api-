@@ -2879,3 +2879,38 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadChatGPTWebRequirementsBrokerEnvironment(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_URL", "https://broker.example.test/requirements")
+	t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_KEY", "broker-secret")
+	t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_TIMEOUT_SECONDS", "7")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "https://broker.example.test/requirements", cfg.Gateway.ChatGPTWebRequirementsBrokerURL)
+	require.Equal(t, "broker-secret", cfg.Gateway.ChatGPTWebRequirementsBrokerKey)
+	require.Equal(t, 7, cfg.Gateway.ChatGPTWebRequirementsBrokerTimeoutSeconds)
+}
+
+func TestLoadRejectsInvalidChatGPTWebRequirementsBrokerConfiguration(t *testing.T) {
+	t.Run("key without URL", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_KEY", "orphan-key")
+		_, err := Load()
+		require.ErrorContains(t, err, "requires chatgpt_web_requirements_broker_url")
+	})
+	t.Run("non HTTP URL", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_URL", "file:///tmp/broker")
+		_, err := Load()
+		require.ErrorContains(t, err, "absolute HTTP(S) URL")
+	})
+	t.Run("invalid timeout", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_URL", "https://broker.example.test/requirements")
+		t.Setenv("GATEWAY_CHATGPT_WEB_REQUIREMENTS_BROKER_TIMEOUT_SECONDS", "61")
+		_, err := Load()
+		require.ErrorContains(t, err, "must be between 0 and 60")
+	})
+}

@@ -106,6 +106,8 @@ func provideCleanup(
 	idempotencyCleanup *service.IdempotencyCleanupService,
 	geminiCachedContent *service.GeminiCachedContentService,
 	batchImageCleanup *service.BatchImageCleanupService,
+	localOpenAICleanup *service.LocalOpenAICleanupService,
+	handlers *handler.Handlers,
 	batchImageWorker *service.BatchImageWorkerRuntime,
 	pricing *service.PricingService,
 	emailQueue *service.EmailQueueService,
@@ -138,6 +140,11 @@ func provideCleanup(
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if handlers != nil && handlers.LocalOpenAI != nil {
+			if err := handlers.LocalOpenAI.StopTextBatchWorker(ctx); err != nil {
+				log.Printf("[cleanup] local text batch worker stop: %v", err)
+			}
+		}
 
 		type cleanupStep struct {
 			name string
@@ -272,6 +279,12 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"LocalOpenAICleanupService", func() error {
+				if localOpenAICleanup != nil {
+					localOpenAICleanup.Stop()
+				}
+				return nil
+			}},
 			{"BatchImageWorkerRuntime", func() error {
 				if batchImageWorker != nil {
 					batchImageWorker.Stop()
@@ -361,6 +374,9 @@ func provideCleanup(
 			{"OpenAIWSPool", func() error {
 				if openAIGateway != nil {
 					openAIGateway.CloseOpenAIWSPool()
+					if agent := openAIGateway.BrowserAgent(); agent != nil {
+						return agent.Stop(ctx)
+					}
 				}
 				return nil
 			}},

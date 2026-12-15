@@ -416,6 +416,10 @@ func NewOpenAIGatewayHandler(
 // Responses handles OpenAI Responses API endpoint
 // POST /openai/v1/responses
 func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+	if c.GetString(localNativeAttachmentPlatformKey) != "" {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Native attachments require their original provider path")
+		return
+	}
 	// 局部兜底：确保该 handler 内部任何 panic 都不会击穿到进程级。
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
@@ -498,6 +502,22 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	service.MarkOpenAIRequestBodyJSONValidated(c)
 
+	useChatGPTWeb := strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Transport")), "true")
+	if useChatGPTWeb {
+		if c.FullPath() != "/v1/responses" && c.FullPath() != "/responses" {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "ChatGPT Web transport is only supported on ordinary Responses routes")
+			return
+		}
+		if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformOpenAI {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "ChatGPT Web transport is only available for OpenAI groups")
+			return
+		}
+		if err := service.ValidateChatGPTWebResponsesContext(c.Request.Context(), body); err != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+	}
+
 	// 单次只读扫描顶层校验与路由字段，避免对大请求体重复调用 gjson.GetBytes。
 	ingressFields := parseOpenAIResponsesIngressFields(body)
 	if !ingressFields.ModelValid {
@@ -505,6 +525,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqModel := ingressFields.Model
+	if useChatGPTWeb && service.IsGPTImageGenerationModel(reqModel) {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "ChatGPT Web Responses requires a text model")
+		return
+	}
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -521,26 +545,28 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		body = cappedBody
 		ingressBodyChanged = true
 	}
-	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_untrusted_context_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_automation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_delegation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
+	if !useChatGPTWeb {
+		if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
+			body = normalizedBody
+			ingressBodyChanged = true
+			reqLog.Info("openai.codex_untrusted_context_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
+		if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
+			body = normalizedBody
+			ingressBodyChanged = true
+			reqLog.Info("openai.codex_automation_bootstrap_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
+		if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
+			body = normalizedBody
+			ingressBodyChanged = true
+			reqLog.Info("openai.codex_delegation_bootstrap_normalized",
+				zap.String("normalization", "call_output_to_user_message"),
+			)
+		}
 	}
 	if ingressBodyChanged {
 		ingressFields = parseOpenAIResponsesIngressFields(body)
@@ -640,7 +666,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	if !useChatGPTWeb && !h.validateFunctionCallOutputRequest(c, body, reqLog) {
 		return
 	}
 
@@ -720,6 +746,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
 	needsResponses := nativeV2 || legacyCompact
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
+	if useChatGPTWeb {
+		requiredCapability = service.OpenAIEndpointCapabilityChatGPTWeb
+	} else if c.GetBool(localAdvancedItemsKey) && !c.GetBool(localFileInputContextKey) {
+		requiredCapability = service.OpenAIEndpointCapabilityLocalConversationItems
+		if c.GetBool(localAdvancedReasoningOnlyKey) {
+			requiredCapability = service.OpenAIEndpointCapabilityLocalConversationReasoning
+		}
+	} else if c.GetBool(localFileInputContextKey) {
+		requiredCapability = service.OpenAIEndpointCapabilityLocalFileInput
+	}
 	imageSizeRouted := imageIntent && requestPlatform == service.PlatformOpenAI
 	imageSize := ""
 	if imageSizeRouted {
@@ -887,6 +923,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			)
 			continue
 		}
+		if c.GetBool(localAdvancedItemsKey) {
+			pin := c.GetInt64(localAdvancedAccountKey)
+			capability := service.OpenAIEndpointCapabilityLocalConversationItems
+			if c.GetBool(localAdvancedReasoningOnlyKey) {
+				capability = service.OpenAIEndpointCapabilityLocalConversationReasoning
+			}
+			if (pin > 0 && pin != account.ID) || !account.SupportsOpenAIEndpointCapability(capability) {
+				failedAccountIDs[account.ID] = struct{}{}
+				releaseCompositePoolSelection(selection)
+				continue
+			}
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
@@ -991,6 +1039,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			forwardCtx := c.Request.Context()
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
+			}
+			if useChatGPTWeb {
+				return h.gatewayService.ForwardChatGPTWebResponses(forwardCtx, c, account, attemptBody, reqModel)
 			}
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()

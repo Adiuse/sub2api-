@@ -36,7 +36,7 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			return
 		}
 		allowlist := apiKey.Group.ModelAllowlist
-		if c.Request == nil {
+		if IsLocalUploadPart(c) || c.Request == nil {
 			c.Next()
 			return
 		}

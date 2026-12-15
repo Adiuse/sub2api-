@@ -29,6 +29,10 @@ func RegisterGatewayRoutes(
 	compositeResolver *service.CompositeRouteResolver,
 	cfg *config.Config,
 ) {
+	// Native Browser Agent connections authenticate with a one-time pairing code
+	// or a durable per-device credential; they do not use user API keys.
+	r.GET("/browser-agent/connect", h.OpenAIGateway.BrowserAgentConnect)
+
 	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
 	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyMemoryBudget)
 	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyMemoryBudget)
@@ -75,6 +79,10 @@ func RegisterGatewayRoutes(
 		dispatchCodexModelsGateway(c, h.OpenAIGateway.CodexModels, h.Gateway.CodexModels)
 	}
 	modelsHandler := func(c *gin.Context) {
+		if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-ChatGPT-Web-Models")), "true") {
+			h.OpenAIGateway.ChatGPTWebModels(c)
+			return
+		}
 		// The download UI selects the manifest format without pinning a client
 		// version; the service then uses its automatically maintained identity.
 		if c.Query("format") == "codex" || c.Query("client_version") != "" {
@@ -199,6 +207,24 @@ func RegisterGatewayRoutes(
 		}
 	}
 
+	// Local objects add behavior only on the ordinary OpenAI generation routes.
+	// Preserve all existing group policy and dispatch paths for other platforms
+	// and for Codex-specific subpaths.
+	responsesHandler := func(c *gin.Context) {
+		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
+	}
+	chatCompletionsHandler := func(c *gin.Context) {
+		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.ChatCompletions, h.Gateway.ChatCompletions)
+	}
+	localResponsesHandler := gin.HandlerFunc(responsesHandler)
+	localChatHandler := gin.HandlerFunc(chatCompletionsHandler)
+	if h.LocalOpenAI != nil {
+		// Resolve files after conversation replay so historical local file IDs
+		// are also resolved, without persisting their expanded base64 contents.
+		localResponsesHandler = h.LocalOpenAI.WrapResponses(h.LocalOpenAI.ResolveFileReferences(cfg.Gateway.MaxBodySize, responsesHandler))
+		localChatHandler = h.LocalOpenAI.ResolveFileReferences(cfg.Gateway.MaxBodySize, chatCompletionsHandler)
+	}
+
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
 	gateway.Use(groupBodyLimit)
@@ -232,9 +258,7 @@ func RegisterGatewayRoutes(
 		gateway.POST("/live", h.OpenAIGateway.Live)
 		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
 		// OpenAI Responses API: auto-route based on group platform
-		gateway.POST("/responses", func(c *gin.Context) {
-			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
-		})
+		gateway.POST("/responses", localResponsesHandler)
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		}))
@@ -243,9 +267,7 @@ func RegisterGatewayRoutes(
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
 		// OpenAI Chat Completions API: auto-route based on group platform
-		gateway.POST("/chat/completions", func(c *gin.Context) {
-			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.ChatCompletions, h.Gateway.ChatCompletions)
-		})
+		gateway.POST("/chat/completions", localChatHandler)
 		gateway.POST("/embeddings", func(c *gin.Context) {
 			if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
@@ -261,6 +283,7 @@ func RegisterGatewayRoutes(
 		})
 		gateway.POST("/images/generations", imagesHandler)
 		gateway.POST("/images/edits", imagesHandler)
+		gateway.POST("/images/variations", handler.PrepareImageVariation, imagesHandler)
 		gateway.POST("/images/generations/async", h.AsyncImage.Submit)
 		gateway.POST("/images/edits/async", h.AsyncImage.Submit)
 		gateway.GET("/images/tasks/:task_id", h.AsyncImage.Get)
@@ -341,6 +364,9 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.XSearch(c)
 		})
+		if h.LocalOpenAI != nil {
+			h.LocalOpenAI.Register(gateway)
+		}
 	}
 
 	// Gemini 原生 API 兼容层（Gemini SDK/CLI 直连）
@@ -368,20 +394,23 @@ func RegisterGatewayRoutes(
 	}
 
 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
-	responsesHandler := func(c *gin.Context) {
-		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
-	}
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
-	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
-		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic, handler)
+	rootRoute := func(method, path string, limit gin.HandlerFunc, routeHandler gin.HandlerFunc, extra ...gin.HandlerFunc) {
+		chain := []gin.HandlerFunc{
+			limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth),
+			groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic,
+		}
+		chain = append(chain, extra...)
+		chain = append(chain, routeHandler)
+		r.Handle(method, path, chain...)
 	}
 	for _, prefix := range []string{"/api/v3", "/v3", "/v1", ""} {
 		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, h.OpenAIGateway.SeedanceTasks)
 		rootRoute(http.MethodGet, prefix+"/contents/generations/tasks/:task_id", bodyLimit, h.OpenAIGateway.SeedanceTasks)
 		rootRoute(http.MethodDelete, prefix+"/contents/generations/tasks/:task_id", bodyLimit, h.OpenAIGateway.SeedanceTasks)
 	}
-	rootRoute(http.MethodPost, "/responses", bodyLimit, responsesHandler)
+	rootRoute(http.MethodPost, "/responses", bodyLimit, localResponsesHandler)
 	rootRoute(http.MethodPost, "/responses/*subpath", bodyLimit, guardResponsesSubpath(responsesHandler))
 	rootRoute(http.MethodPost, "/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
 	rootRoute(http.MethodGet, "/responses", bodyLimit, func(c *gin.Context) {
@@ -404,9 +433,7 @@ func RegisterGatewayRoutes(
 		codexDirect.GET("/models", codexModelsHandler)
 	}
 	// OpenAI Chat Completions API（不带v1前缀的别名）— auto-route based on group platform
-	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, func(c *gin.Context) {
-		dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.ChatCompletions, h.Gateway.ChatCompletions)
-	})
+	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, localChatHandler)
 	rootRoute(http.MethodPost, "/embeddings", textBodyLimit, func(c *gin.Context) {
 		if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
@@ -422,6 +449,7 @@ func RegisterGatewayRoutes(
 	})
 	rootRoute(http.MethodPost, "/images/generations", bodyLimit, imagesHandler)
 	rootRoute(http.MethodPost, "/images/edits", bodyLimit, imagesHandler)
+	rootRoute(http.MethodPost, "/images/variations", bodyLimit, imagesHandler, handler.PrepareImageVariation)
 	rootRoute(http.MethodPost, "/images/generations/async", bodyLimit, h.AsyncImage.Submit)
 	rootRoute(http.MethodPost, "/images/edits/async", bodyLimit, h.AsyncImage.Submit)
 	rootRoute(http.MethodGet, "/images/tasks/:task_id", bodyLimit, h.AsyncImage.Get)
@@ -666,7 +694,7 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			c.Next()
 			return
 		}
-		if c.Request == nil || c.Request.Method == http.MethodGet {
+		if middleware.IsLocalUploadPart(c) || c.Request == nil || c.Request.Method == http.MethodGet {
 			c.Next()
 			return
 		}

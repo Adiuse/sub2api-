@@ -1,12 +1,21 @@
 package service
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"math/big"
+	"mime"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/tidwall/gjson"
+	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/transform"
 )
 
 func ExtractContentModerationText(protocol string, body []byte) string {
@@ -274,6 +283,10 @@ func (collector moderationTextCollector) collectAnthropicUserContentValue(value 
 			if value.Get("content").Exists() {
 				collector.collectAnthropicUserContentValue(value.Get("content"), parts, images)
 			}
+		case "input_file":
+			collector.collectInlineModerationFile(value.Get("file_data").String(), parts, images)
+		case "file":
+			collector.collectInlineModerationFile(value.Get("file.file_data").String(), parts, images)
 		case "image_url", "input_image", "image":
 			collector.collectContentValue(value, parts, images)
 		}
@@ -429,9 +442,107 @@ func (collector moderationTextCollector) collectContentValue(value gjson.Result,
 			if value.Get("content").Exists() {
 				collector.collectContentValue(value.Get("content"), parts, images)
 			}
+		case "input_file":
+			collector.collectInlineModerationFile(value.Get("file_data").String(), parts, images)
+		case "file":
+			collector.collectInlineModerationFile(value.Get("file.file_data").String(), parts, images)
 		case "image_url", "input_image", "image":
 		}
 	}
+}
+
+// Inline file payloads are inspected before moderation. Text media types are
+// decoded into the current user's text input; supported raster images are sent
+// to image moderation. Other binary documents require format-specific parsers.
+func (collector moderationTextCollector) collectInlineModerationFile(dataURL string, parts *[]string, images *[]string) {
+	dataURL = strings.TrimSpace(dataURL)
+	prefix, data, ok := strings.Cut(dataURL, ",")
+	if !ok || len(prefix) <= len("data:") || !strings.EqualFold(prefix[:len("data:")], "data:") {
+		return
+	}
+	metadata := prefix[len("data:"):]
+	const base64Marker = ";base64"
+	if len(metadata) < len(base64Marker) || !strings.EqualFold(metadata[len(metadata)-len(base64Marker):], base64Marker) ||
+		len(data) > base64.StdEncoding.EncodedLen(localopenai.MaxFileBytes) {
+		return
+	}
+	metadata = metadata[:len(metadata)-len(base64Marker)]
+	mediaType, params, err := mime.ParseMediaType(metadata)
+	if err != nil {
+		return
+	}
+	mediaType = strings.ToLower(mediaType)
+
+	if isModerationInlineImageMediaType(mediaType) {
+		if images == nil || !validModerationInlineBase64(data) {
+			return
+		}
+		addModerationImage(images, dataURL)
+		return
+	}
+	if !isModerationInlineTextMediaType(mediaType) {
+		return
+	}
+	encoded, err := base64.StdEncoding.Strict().DecodeString(data)
+	if err != nil || len(encoded) > localopenai.MaxFileBytes {
+		return
+	}
+	decoded, ok := decodeModerationInlineText(encoded, params["charset"])
+	if !ok {
+		return
+	}
+	collector.addModerationText(parts, string(decoded))
+}
+
+// decodeModerationInlineText honors the declared Data URL charset and bounds
+// the expanded UTF-8 representation. Unknown or invalid encodings are ignored
+// rather than being interpreted as arbitrary UTF-8.
+func decodeModerationInlineText(data []byte, charset string) ([]byte, bool) {
+	charset = strings.ToLower(strings.TrimSpace(charset))
+	switch charset {
+	case "", "utf-8", "utf8":
+		if !utf8.Valid(data) {
+			return nil, false
+		}
+		return data, true
+	case "us-ascii", "ascii":
+		for _, b := range data {
+			if b >= utf8.RuneSelf {
+				return nil, false
+			}
+		}
+		return data, true
+	}
+
+	enc, err := ianaindex.MIME.Encoding(charset)
+	if err != nil || enc == nil {
+		return nil, false
+	}
+	reader := transform.NewReader(bytes.NewReader(data), enc.NewDecoder())
+	decoded, err := io.ReadAll(io.LimitReader(reader, localopenai.MaxFileBytes+1))
+	if err != nil || len(decoded) > localopenai.MaxFileBytes || !utf8.Valid(decoded) {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func isModerationInlineImageMediaType(mediaType string) bool {
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func isModerationInlineTextMediaType(mediaType string) bool {
+	return httputil.IsInlineTextMediaType(mediaType)
+}
+
+func validModerationInlineBase64(data string) bool {
+	decoder := base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(data))
+	n, err := io.Copy(io.Discard, decoder)
+	return err == nil && n > 0 && n <= localopenai.MaxFileBytes
 }
 
 func addGeminiModerationImage(images *[]string, part gjson.Result) {

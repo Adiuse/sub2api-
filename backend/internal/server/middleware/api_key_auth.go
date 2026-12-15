@@ -27,6 +27,30 @@ func NewAPIKeyAuthMiddleware(apiKeyService *service.APIKeyService, subscriptionS
 	return APIKeyAuthMiddleware(apiKeyAuthWithSubscription(apiKeyService, subscriptionService, cfg))
 }
 
+type localBatchAuthIdentity struct{ keyID, groupID int64 }
+type localBatchAuthContextKey struct{}
+
+// WithLocalBatchAuth is only used by the server's in-process durable worker.
+// Client HTTP input never sets this private context key.
+func WithLocalBatchAuth(ctx context.Context, keyID, groupID int64) context.Context {
+	return context.WithValue(ctx, localBatchAuthContextKey{}, localBatchAuthIdentity{keyID, groupID})
+}
+
+func localBatchRead(method, path string) bool {
+	if method == http.MethodGet {
+		if path == "/v1/batches" {
+			return true
+		}
+		if strings.HasPrefix(path, "/v1/batches/") && !strings.Contains(strings.TrimPrefix(path, "/v1/batches/"), "/") {
+			return true
+		}
+		if strings.HasPrefix(path, "/v1/files/") && strings.HasSuffix(path, "/content") {
+			return true
+		}
+	}
+	return method == http.MethodPost && strings.HasPrefix(path, "/v1/batches/") && strings.HasSuffix(path, "/cancel") && strings.Count(path, "/") == 4
+}
+
 // apiKeyAuthWithSubscription API Key认证中间件（支持订阅验证）
 //
 // 中间件职责分为两层：
@@ -38,74 +62,89 @@ func NewAPIKeyAuthMiddleware(apiKeyService *service.APIKeyService, subscriptionS
 // 异步生图查询允许已耗尽额度的 Key 拉取自身任务结果。
 func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscriptionService *service.SubscriptionService, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// ── 1. 提取 API Key ──────────────────────────────────────────
-		if rejectInvalidAuthAbuse(c, apiKeyService) {
-			AbortWithError(c, http.StatusTooManyRequests, "INVALID_AUTH_RATE_LIMITED", "Too many invalid authentication attempts; retry later")
-			return
-		}
-
-		if apiKeyHeadersTooLarge(c) {
-			recordInvalidAuthFailure(c, apiKeyService)
-			MarkIngressRejected(c, IngressRejectInvalidAPIKey)
-			AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
-			return
-		}
-
-		queryKey := strings.TrimSpace(c.Query("key"))
-		queryApiKey := strings.TrimSpace(c.Query("api_key"))
-		if queryKey != "" || queryApiKey != "" {
-			recordInvalidAuthFailure(c, apiKeyService)
-			MarkIngressRejected(c, IngressRejectQueryAPIKeyDeprecated)
-			AbortWithError(c, 400, "api_key_in_query_deprecated", "API key in query parameter is deprecated. Please use Authorization header instead.")
-			return
-		}
-
-		// 尝试从Authorization header中提取API key (Bearer scheme)
-		authHeader := c.GetHeader("Authorization")
-		var apiKeyString string
-
-		if authHeader != "" {
-			// 验证Bearer scheme
-			parts := strings.SplitN(authHeader, " ", 2)
-			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-				apiKeyString = strings.TrimSpace(parts[1])
+		var apiKey *service.APIKey
+		var err error
+		identity, batchDispatch := c.Request.Context().Value(localBatchAuthContextKey{}).(localBatchAuthIdentity)
+		if batchDispatch {
+			// Exactly the ordinary generation endpoints, never an admin or local mutation.
+			if c.Request.Method != http.MethodPost || (c.Request.URL.Path != "/v1/chat/completions" && c.Request.URL.Path != "/v1/responses") || identity.keyID <= 0 || identity.groupID <= 0 {
+				AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid batch identity")
+				return
 			}
-		}
+			apiKey, err = apiKeyService.GetForLocalBatchAuth(c.Request.Context(), identity.keyID, identity.groupID)
+		} else {
+			// ── 1. 提取 API Key ──────────────────────────────────────────
+			if rejectInvalidAuthAbuse(c, apiKeyService) {
+				AbortWithError(c, http.StatusTooManyRequests, "INVALID_AUTH_RATE_LIMITED", "Too many invalid authentication attempts; retry later")
+				return
+			}
 
-		// 如果Authorization header中没有，尝试从x-api-key header中提取
-		if apiKeyString == "" {
-			apiKeyString = c.GetHeader("x-api-key")
-		}
-		if len(apiKeyString) > service.MaxAPIKeyCredentialBytes {
-			recordInvalidAuthFailure(c, apiKeyService)
-			MarkIngressRejected(c, IngressRejectInvalidAPIKey)
-			AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
-			return
-		}
-
-		// 如果x-api-key header中没有，尝试从x-goog-api-key header中提取（Gemini CLI兼容）
-		if apiKeyString == "" {
-			apiKeyString = c.GetHeader("x-goog-api-key")
-		}
-
-		// 如果所有header都没有API key
-		if apiKeyString == "" {
-			recordInvalidAuthFailure(c, apiKeyService)
-			if hasAPIKeyCredentialInput(c) {
+			if apiKeyHeadersTooLarge(c) {
+				recordInvalidAuthFailure(c, apiKeyService)
 				MarkIngressRejected(c, IngressRejectInvalidAPIKey)
-			} else {
-				MarkIngressRejected(c, IngressRejectAPIKeyRequired)
+				AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
+				return
 			}
-			AbortWithError(c, 401, "API_KEY_REQUIRED", "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header")
-			return
+
+			queryKey := strings.TrimSpace(c.Query("key"))
+			queryApiKey := strings.TrimSpace(c.Query("api_key"))
+			if queryKey != "" || queryApiKey != "" {
+				recordInvalidAuthFailure(c, apiKeyService)
+				MarkIngressRejected(c, IngressRejectQueryAPIKeyDeprecated)
+				AbortWithError(c, 400, "api_key_in_query_deprecated", "API key in query parameter is deprecated. Please use Authorization header instead.")
+				return
+			}
+
+			// 尝试从Authorization header中提取API key (Bearer scheme)
+			authHeader := c.GetHeader("Authorization")
+			var apiKeyString string
+
+			if authHeader != "" {
+				// 验证Bearer scheme
+				parts := strings.SplitN(authHeader, " ", 2)
+				if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+					apiKeyString = strings.TrimSpace(parts[1])
+				}
+			}
+
+			// 如果Authorization header中没有，尝试从x-api-key header中提取
+			if apiKeyString == "" {
+				apiKeyString = c.GetHeader("x-api-key")
+			}
+			if len(apiKeyString) > service.MaxAPIKeyCredentialBytes {
+				recordInvalidAuthFailure(c, apiKeyService)
+				MarkIngressRejected(c, IngressRejectInvalidAPIKey)
+				AbortWithError(c, http.StatusUnauthorized, "INVALID_API_KEY", "Invalid API key")
+				return
+			}
+
+			// 如果x-api-key header中没有，尝试从x-goog-api-key header中提取（Gemini CLI兼容）
+			if apiKeyString == "" {
+				apiKeyString = c.GetHeader("x-goog-api-key")
+			}
+
+			// 如果所有header都没有API key
+			if apiKeyString == "" {
+				recordInvalidAuthFailure(c, apiKeyService)
+				if hasAPIKeyCredentialInput(c) {
+					MarkIngressRejected(c, IngressRejectInvalidAPIKey)
+				} else {
+					MarkIngressRejected(c, IngressRejectAPIKeyRequired)
+				}
+				AbortWithError(c, 401, "API_KEY_REQUIRED", "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header")
+				return
+			}
+
+			// ── 2. 验证 Key 存在 ─────────────────────────────────────────
+
+			apiKey, err = apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
 		}
 
-		// ── 2. 验证 Key 存在 ─────────────────────────────────────────
-
-		apiKey, err := apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
 		if err != nil {
 			if errors.Is(err, service.ErrAPIKeyNotFound) {
-				recordInvalidAuthFailure(c, apiKeyService)
+				if !batchDispatch {
+					recordInvalidAuthFailure(c, apiKeyService)
+				}
 				MarkIngressRejected(c, IngressRejectInvalidAPIKey)
 				AbortWithError(c, 401, "INVALID_API_KEY", "Invalid API key")
 				return
@@ -179,7 +218,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// Async image task polling only reads data that already belongs to the
 		// authenticated key and must remain available after the completed
 		// generation consumes the key's remaining balance.
-		skipBilling := c.Request.URL.Path == "/v1/usage" || billingInfoRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path)
+		skipBilling := c.Request.URL.Path == "/v1/usage" || billingInfoRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) || localBatchRead(c.Request.Method, c.Request.URL.Path)
 
 		// ── 4. SimpleMode → early return ─────────────────────────────
 

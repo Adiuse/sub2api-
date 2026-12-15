@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -1027,6 +1028,76 @@ func TestCodexModelsDiscoveryProjectsWildcardMappingWithoutAllowlist(t *testing.
 			require.NotEmpty(t, first.Header().Get("ETag"))
 			second := performCodexModelsRequestForGroup(t, handler, group, first.Header().Get("ETag"))
 			require.Equal(t, http.StatusNotModified, second.Code)
+		})
+	}
+}
+
+func TestFilterChatGPTWebModelsForGroupHonorsModelAllowlist(t *testing.T) {
+	models := []chatgptweb.Model{
+		{ID: "gpt-5.6", Name: "GPT 5.6"},
+		{ID: "gpt-5.5", Name: "GPT 5.5"},
+	}
+	group := &service.Group{
+		ModelAllowlist: service.GroupModelAllowlist{
+			Enabled: true,
+			Models:  []string{"gpt-5.6"},
+		},
+	}
+	filtered := filterChatGPTWebModelsForGroup(models, group)
+	require.Equal(t, []chatgptweb.Model{{ID: "gpt-5.6", Name: "GPT 5.6"}}, filtered)
+}
+
+type chatGPTWebModelsConcurrencyCache struct {
+	helperConcurrencyCacheStub
+	queueFull bool
+}
+
+func (c *chatGPTWebModelsConcurrencyCache) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
+	return !c.queueFull, nil
+}
+
+// The scheduler can return a WaitPlan instead of an acquired slot. Web model
+// discovery must acquire that slot before making the upstream HTTP request.
+func TestChatGPTWebModelsAcquiresSlotBeforeUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		sequence  []bool
+		queueFull bool
+	}{
+		{"already acquired", []bool{true}, false},
+		{"wait plan quick acquire", []bool{false, true}, false},
+		{"wait queue full", []bool{false, false}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groupID := int64(42)
+			cache := &chatGPTWebModelsConcurrencyCache{helperConcurrencyCacheStub: helperConcurrencyCacheStub{accountSeq: tc.sequence}, queueFull: tc.queueFull}
+			concurrency := service.NewConcurrencyService(cache)
+			repo := codexModelsFailoverAccountRepo{accounts: []service.Account{{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token"},
+			}}}
+			upstream := &codexModelsFailoverHTTPUpstream{firstBody: `{"models":[{"slug":"gpt-5.6"}]}`}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg, nil, concurrency, nil, nil, nil, upstream, nil, nil, nil, nil, nil, nil, nil, nil)
+			h := &OpenAIGatewayHandler{gatewayService: svc, concurrencyHelper: NewConcurrencyHelper(concurrency, SSEPingFormatNone, 0)}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models/web", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI}})
+			h.ChatGPTWebModels(c)
+			if tc.queueFull {
+				require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
+				require.Empty(t, upstream.accountIDs)
+				require.Zero(t, cache.accountReleaseCalls)
+				return
+			}
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "gpt-5.6")
+			require.Equal(t, len(tc.sequence), cache.accountAcquireCalls)
+			require.Equal(t, 1, cache.accountReleaseCalls)
+			require.Equal(t, []int64{1}, upstream.accountIDs)
 		})
 	}
 }

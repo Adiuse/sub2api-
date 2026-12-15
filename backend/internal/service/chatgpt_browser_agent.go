@@ -1715,6 +1715,9 @@ func (session *browserAgentSession) wasCancelledRequest(requestID string) bool {
 }
 
 func (session *browserAgentSession) deliver(frame browserAgentFrame) bool {
+	if session.wasCancelledRequest(frame.RequestID) {
+		return false
+	}
 	session.pendingMu.Lock()
 	waiter := session.pending[frame.RequestID]
 	session.pendingMu.Unlock()

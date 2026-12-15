@@ -51,9 +51,37 @@ func (s *BrowserAgentService) fenceOwnership() {
 }
 
 func discardBrowserRegistry(conn *sql.Conn) {
+	if conn == nil {
+		return
+	}
 	// Never return a session with an advisory lock to the shared pool.
 	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	_ = conn.Close()
+}
+
+// releaseBrowserRegistry explicitly unlocks the advisory lock during graceful
+// shutdown. Closing a broken session remains the fallback when PostgreSQL is
+// unavailable or the session has already lost ownership.
+func releaseBrowserRegistry(conn *sql.Conn) {
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var unlocked bool
+	if err := conn.QueryRowContext(ctx, "SELECT pg_advisory_unlock(1937072741, 42004)").Scan(&unlocked); err != nil {
+		slog.Warn("browser agent gateway registry unlock failed; discarding database session", "error", err)
+		discardBrowserRegistry(conn)
+		return
+	}
+	if !unlocked {
+		slog.Warn("browser agent gateway stopped without holding the registry lock")
+		discardBrowserRegistry(conn)
+		return
+	}
+	if err := conn.Close(); err != nil {
+		slog.Warn("browser agent gateway database session close failed after registry unlock", "error", err)
+	}
 }
 
 func (s *BrowserAgentService) acquireBrowserRegistry(ctx context.Context) (*sql.Conn, error) {
@@ -130,9 +158,7 @@ func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *
 		select {
 		case <-ctx.Done():
 			s.fenceOwnership()
-			if conn != nil {
-				discardBrowserRegistry(conn)
-			}
+			releaseBrowserRegistry(conn)
 			return
 		case <-ticker.C:
 		}
@@ -171,6 +197,9 @@ func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *
 func (s *BrowserAgentService) Stop(ctx context.Context) error {
 	if s == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	s.ownerMu.Lock()
 	cancel, done := s.monitorCancel, s.monitorDone

@@ -419,6 +419,13 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
 	// Recreate the real Gateway service and SQL registry, keeping the persisted
 	// device binding. This is a service restart, not a full server binary restart.
 	require.NoError(t, svc.Stop(ctx))
+	require.Eventually(t, func() bool {
+		var locked bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+WHERE locktype='advisory' AND classid=1937072741 AND objid=42004
+  AND objsubid=2 AND granted)`).Scan(&locked)
+		return err == nil && !locked
+	}, 3*time.Second, 25*time.Millisecond, "graceful Stop must release the Browser Agent registry lock")
 	server.Close()
 	restarted, restartedServer := startBrowserRecoveryGateway(t, db, repo)
 	require.False(t, restarted.IsAvailable(account.ID))

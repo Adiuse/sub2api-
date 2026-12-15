@@ -162,7 +162,7 @@ func (s *OpenAIGatewayService) streamChatGPTWebWithAuthRetry(
 	}
 	if boundAccountID, hasBindingSnapshot := browserAgentBindingFromContext(ctx); hasBindingSnapshot {
 		if boundAccountID != credentialAccount.ID || s.browserAgentService == nil {
-			return errors.New("Browser Agent binding snapshot does not match the selected account")
+			return errors.New("browser agent binding snapshot does not match the selected account")
 		}
 		// Once a request starts on a bound account, revocation or ownership loss
 		// must fail this request rather than silently switching to OAuth.

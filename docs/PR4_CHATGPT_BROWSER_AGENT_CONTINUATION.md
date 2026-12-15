@@ -220,21 +220,21 @@ The following status reflects the Browser Agent implementation added to PR4 afte
 | Text conversation | `streamChatGPTWebWithAuthRetry` dispatches text-only conversation requests through the Agent and reuses the existing conversation payload builder | Implemented |
 | SSE relay | Browser response chunks are relayed through WSS and parsed by the existing ChatGPT Web SSE parser before the Gateway emits its OpenAI-compatible stream | Implemented in code; real Open WebUI stream acceptance remains |
 | Error mapping | Reauthentication and interaction-required results retain typed 401/403 upstream errors; identity mismatch and unbound states remain explicit | Implemented |
-| Existing OAuth transport | Accounts without a Browser Agent binding continue using the existing OAuth/Bearer transport and refresh path | Preserved |
+| Account creation | Admins can create a browser-only entry and bind it to a permitted OpenAI group without OAuth. Unbound legacy OAuth entries keep their Bearer path. | See A1 |
 | Browser profile settings UI | CLI supports User-Agent, locale and timezone overrides; per-profile configuration is not yet exposed in Admin UI | Partial |
 | Local Agent lifecycle | Linux CLI and local multi-profile supervisor exist; native service installation, upgrade and device-level management are not complete | Partial |
 | Cross-platform support | Current launcher and Agent runtime support Linux only | Not implemented for Windows/macOS |
-| Gateway horizontal scaling | WSS sessions are held in a process-local map. Shared Redis relay, node ownership and cross-replica dispatch are not implemented. | Not implemented; use one Gateway instance |
-| File uploads and multimodal | Contract v1 intentionally supports text-only conversation; upload and multimodal operations are not registered | Not implemented |
+| Gateway horizontal scaling | Multiple HTTPS ingress replicas relay to a PostgreSQL-elected WSS owner with automatic takeover. | See S2 for deployment and live verification |
+| File uploads and multimodal | V1 remains text-only. Opt-in V2 supports final-turn PNG/JPEG and plain text attachments. | See S4 for limits and outstanding live acceptance |
 | Live browser acceptance | Real sign-in, model discovery and streamed generation with an explicitly authorized test account | Not verified |
 | Operational benchmarks | RAM, CPU, startup time, idle cost and multi-profile throughput | Not measured |
 | Full regression and security acceptance | Race, reconnect, cancellation, failure-injection, full CI and live end-to-end coverage | In progress |
 
 ### 6.3 Important remaining constraints
 
-- **Single Gateway process:** the Agent WebSocket session registry is process-local. The Account Pool scheduler block is persisted and shared through the existing scheduler outbox, but a request reaching another Gateway replica cannot currently be relayed to the process holding the Agent connection. Do not deploy Browser-Agent-backed accounts behind multiple Gateway replicas until distributed dispatch or an explicitly supported routing/affinity design is implemented and tested.
+- **Cluster ownership.** Replicas accept ingress and relay to the elected WSS owner. Connections require a fresh handshake after takeover. Run the two-node S2 checklist before enabling production traffic.
 - **Live upstream contract:** `/api/auth/session`, `/backend-api/me`, `/backend-api/models` and `/backend-api/f/conversation` are ChatGPT Web internal endpoints, not stable public APIs. Their response schemas, authorization requirements and stream format must be verified with an authorized account. Any mismatch must fail closed.
-- **Text-only Contract v1:** attachments, file uploads, image input, audio, video, tool execution and other multimodal paths must not be reported as supported by the Browser Agent transport.
+- **Contract versions.** V1 is text-only. Opt-in V2 adds PNG/JPEG and plain text attachments under section 7.6. Audio, video, tools and media generation remain outside the approved operation set.
 - **Linux-only runtime:** browser discovery, process supervision and the current launcher have not been packaged or tested on Windows or macOS.
 - **No live success claim:** repository code, unit tests and CI do not prove that a real user can sign in, pair, discover models and complete a streamed Open WebUI conversation. That acceptance test remains mandatory before enabling the feature for production accounts.
 - **No implicit fallback:** once an account has a Browser Agent binding, offline, reauthentication and identity errors must not cause the Gateway to send that account's request through the OAuth Bearer transport or another profile.
@@ -257,7 +257,7 @@ An unconsumed pairing intent uses the five-minute pairing lifetime rather than a
 6. Close the browser or terminate the Agent during an idle period and during an active stream; verify lease expiry, scheduler exclusion, cancellation and successful reconnect.
 7. Test a mismatched ChatGPT identity and an expired/revoked pairing; both must fail closed without OAuth fallback.
 8. Verify that a pre-existing temporary scheduler block is restored after Agent readiness/revocation.
-9. Keep the feature restricted to one Gateway process until cross-replica dispatch is implemented and tested.
+9. Verify multi-replica dispatch and takeover with the [S2 checklist](chatgpt-browser-agent.md) before scaling out.
 
 ## 7. Required integration design
 

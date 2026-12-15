@@ -30,13 +30,13 @@ import (
 )
 
 const (
-	browserAgentPairingTTL = 5 * time.Minute
-	browserAgentLeaseTTL   = 45 * time.Second
-	browserAgentPingEvery  = 20 * time.Second
+	browserAgentPairingTTL              = 5 * time.Minute
+	browserAgentLeaseTTL                = 45 * time.Second
+	browserAgentPingEvery               = 20 * time.Second
 	browserAgentLeaseRefreshMinInterval = 10 * time.Second
-	browserAgentCancelledRequestTTL = 30 * time.Second
-	browserAgentMaxCancelledRequests = 64
-	browserAgentMaxFrame   = 128 << 10
+	browserAgentCancelledRequestTTL     = 30 * time.Second
+	browserAgentMaxCancelledRequests    = 64
+	browserAgentMaxFrame                = 128 << 10
 )
 
 type BrowserAgentPairing struct {
@@ -140,7 +140,7 @@ type browserAgentSession struct {
 	pendingMu           sync.Mutex
 	pending             map[string]chan browserAgentFrame
 	deliveryStops       map[string]chan struct{}
-	cancelled            map[string]time.Time
+	cancelled           map[string]time.Time
 	closed              chan struct{}
 	closeOnce           sync.Once
 	ready               atomic.Bool
@@ -1228,7 +1228,7 @@ func browserAgentLeaseRefreshDue(last int64, now time.Time) bool {
 
 func (s *BrowserAgentService) refreshBrowserAgentLease(ctx context.Context, session *browserAgentSession) error {
 	if s == nil || session == nil {
-		return errors.New("Browser Agent session is unavailable")
+		return errors.New("browser agent session is unavailable")
 	}
 	now := time.Now()
 	for {
@@ -1305,7 +1305,7 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 				return false
 			}
 		default:
-			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
 				return false
 			}
 		}
@@ -1890,7 +1890,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
-		!(operation == chatgptbrowseragent.MultimodalV2 && chatgptbrowseragent.MediaEnabled()) {
+		(operation != chatgptbrowseragent.MultimodalV2 || !chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")
 	}
 	remaining := chatgptbrowseragent.ResponseLimit(operation)

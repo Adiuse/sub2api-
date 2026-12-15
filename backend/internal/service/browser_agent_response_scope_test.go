@@ -27,9 +27,15 @@ func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
 		{"informational response status", func(f *browserAgentFrame) { f.Status = 101 }},
 		{"header frame with body", func(f *browserAgentFrame) { f.Data = "unexpected" }},
 		{"chunk frame with status", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 200 }},
-		{"chunk frame with headers", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 0; f.Headers = map[string]string{"x": "y"} }},
+		{"chunk frame with headers", func(f *browserAgentFrame) {
+			f.EventType = "chunk"
+			f.Status = 0
+			f.Headers = map[string]string{"x": "y"}
+		}},
 		{"unapproved response header", func(f *browserAgentFrame) { f.Headers = map[string]string{"set-cookie": "secret"} }},
-		{"response header injection", func(f *browserAgentFrame) { f.Headers = map[string]string{"content-type": "text/plain\r\nSet-Cookie: x"} }},
+		{"response header injection", func(f *browserAgentFrame) {
+			f.Headers = map[string]string{"content-type": "text/plain\r\nSet-Cookie: x"}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,7 +133,9 @@ func TestBrowserAgentInboundFrameBounds(t *testing.T) {
 		{"oversized device token", func(f *browserAgentFrame) { f.AgentToken = strings.Repeat("x", 257) }},
 		{"unexpected request body", func(f *browserAgentFrame) { f.BodyBase64 = "unexpected" }},
 		{"oversized data", func(f *browserAgentFrame) { f.Data = strings.Repeat("x", (64<<10)+1) }},
-		{"too many headers", func(f *browserAgentFrame) { f.Headers = map[string]string{"1":"", "2":"", "3":"", "4":"", "5":"", "6":"", "7":"", "8":"", "9":""} }},
+		{"too many headers", func(f *browserAgentFrame) {
+			f.Headers = map[string]string{"1":"", "2":"", "3":"", "4":"", "5":"", "6":"", "7":"", "8":"", "9":""}
+		}},
 		{"oversized identity email", func(f *browserAgentFrame) { f.Identity.Email = strings.Repeat("x", 321) }},
 	}
 	for _, tc := range cases {

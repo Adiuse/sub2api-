@@ -18,6 +18,26 @@ const input = {model, messages:[{role:'user',content:'Reply with OK'}]}
 const unary = await call('/chat/completions',input)
 assert.equal(unary.status,200)
 assert.ok((await unary.json()).choices[0].message.content)
+if (process.env.STAGING_MEDIA_V2 === 'true') {
+  const marker = crypto.randomUUID()
+  const file = 'data:text/plain;base64,' + btoa(marker)
+  const prompt = 'Return the UUID in the attachment exactly.'
+  const chat = await call('/chat/completions', {model, messages:[{role:'user', content:[
+    {type:'text', text:prompt}, {type:'file', file:{filename:'note.txt', file_data:file}}
+  ]}]})
+  assert.equal(chat.status,200)
+  assert.ok((await chat.json()).choices[0].message.content.includes(marker))
+  const second = crypto.randomUUID()
+  const response = await call('/responses', {model, input:[{role:'user',content:[
+    {type:'input_text',text:prompt}, {type:'input_file',filename:'note.txt',file_data:'data:text/plain;base64,'+btoa(second)}
+  ]}]})
+  assert.equal(response.status,200)
+  assert.ok((await response.json()).output.some(item => item.content?.some(part => part.text?.includes(second))))
+  const bad = await call('/chat/completions', {model, messages:[{role:'user',content:[
+    {type:'text',text:prompt}, {type:'image_url',image_url:{url:'data:image/png;base64,QQ=='}}
+  ]}]})
+  assert.equal(bad.status,400)
+}
 const denied = await call('/models',undefined,undefined,{})
 assert.ok([401,403].includes(denied.status))
 for (const cancel of [false,true]) {

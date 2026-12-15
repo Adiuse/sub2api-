@@ -30,7 +30,7 @@ func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		for _, expected := range []struct {
 			method string
 			result any
@@ -73,18 +73,18 @@ func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
 	if response != nil {
-		defer response.Body.Close()
+		defer func() { _ = response.Body.Close() }()
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	client := &cdpClient{
 		conn: conn, pending: make(map[uint64]chan cdpResult),
 		events: make(chan cdpMessage, 8), done: make(chan struct{}),
 	}
 	go client.readLoop()
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	agent := &Agent{cdp: client, hiddenSession: "hidden-session"}
 	contextID, err := agent.createAgentExecutionContext(context.Background())

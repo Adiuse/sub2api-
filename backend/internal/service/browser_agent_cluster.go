@@ -49,7 +49,7 @@ func (s *BrowserAgentService) configureCluster() error {
 		return err
 	}
 	if cluster != nil && len(s.identityHashKey) < 32 {
-		return errors.New("Browser Agent cluster requires a shared identity key")
+		return errors.New("browser agent cluster requires a shared identity key")
 	}
 	s.cluster = cluster
 	return nil
@@ -88,11 +88,11 @@ WHERE l.locktype='advisory' AND l.classid=1937072741 AND l.objid=42004
 	id, ok := strings.CutPrefix(label, "sub2api-ba/")
 	target := s.cluster.peers[id]
 	if !ok || target == nil {
-		return nil, errors.New("Browser Agent owner is not a configured peer")
+		return nil, errors.New("browser agent owner is not a configured peer")
 	}
 	if id == s.cluster.self {
 		if s.ownerLost.Load() {
-			return nil, errors.New("Browser Agent owner is reconciling")
+			return nil, errors.New("browser agent owner is reconciling")
 		}
 		return nil, nil
 	}

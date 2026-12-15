@@ -876,7 +876,7 @@ try {
         ids.add(id);
         const dest = new URL(created.upload_url);
         if (dest.protocol !== "https:" || dest.username || dest.password || dest.port || dest.hash ||
-            !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(dest.hostname) || dest.pathname === "/" || !dest.search) invalid();
+            !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(dest.hostname) || dest.pathname === "/" || dest.searchParams.getAll("sig").length !== 1 || !dest.searchParams.get("sig")) invalid();
         const put = await fetch(dest.href, {method:"PUT", body:bytes, mode:"cors", credentials:"omit", cache:"no-store", redirect:"error",
           referrerPolicy:"no-referrer", signal:controller.signal, headers:{"Content-Type":mime,"x-ms-blob-type":"BlockBlob"}});
         if (!put.ok) throw new Error("request failed");

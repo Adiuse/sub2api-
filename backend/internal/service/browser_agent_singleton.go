@@ -104,7 +104,7 @@ func (s *BrowserAgentService) startSingleGateway(ctx context.Context) error {
 	}
 	s.ownerLost.Store(true)
 	conn, err := s.acquireBrowserRegistry(ctx)
-	if err != nil && !(s.Clustered() && errors.Is(err, errBrowserRegistryBusy)) {
+	if err != nil && (!s.Clustered() || !errors.Is(err, errBrowserRegistryBusy)) {
 		return err
 	}
 	monitorCtx, cancel := context.WithCancel(context.Background())

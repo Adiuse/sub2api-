@@ -3,7 +3,7 @@
 
 فایل‌های مرجع در backend/internal/pkg/chatgptbrowseragent شامل supervisor.go، remote.go، agent.go، lock_windows.go، lock_darwin.go و media_contract.go هستند. کنترل Gateway در backend/internal/service شامل wire.go، browser_agent_singleton.go، chatgpt_browser_agent.go، browser_agent_content.go و chatgpt_web_{transport,responses}.go است. مدیریت دسکتاپ در scripts/browser-agent-service.py و برنامه ساخت در .github/workflows/browser-agent-platforms.yml است.
 
-انتخاب بخش ۱۰ مطابق تبصره سند اجرای تک‌Gateway است. قفل PostgreSQL به اتصال مستقیم و پایدار نیاز دارد. در بخش ۱۶ قرارداد آزمایشی به معنای ارائه قابلیت رسانه نیست. پذیرش واقعی هیچ‌کدام از پنج بخش هنوز کامل نشده است.
+بند ۱۰ با چند ورودی و مالک منتخب WSS و بند ۱۶ با پیوست اختیاری V2 به‌روز شده‌اند. نتیجه Node مربوط به مرورگر شبیه‌سازی‌شده است.
 
 |بند|خط|الزام|Producer|Binding|Validator|Acceptance|تست یا سناریو|نتیجه|
 |---|---|---|---|---|---|---|---|---|
@@ -18,16 +18,16 @@
 |9.9|313|تعریف محدودیت منابع برای هر پروفایل.|پروفایل و درخواست|requestSlots|سقف ۸ و ۴ و timeout|رد ظرفیت اضافه|RemoteProfileIsolation و S1|محدودیت منطقی|
 |9.10|314|تعریف سیاست توقف پروفایل‌های بدون استفاده.|idle-timeout|heartbeat|idleDue|errIdle|RemoteProfileIsolation|ایستا|
 |9.11|315|تست درخواست هم‌زمان از چند حساب.|دو نام|superviseRemote|استقلال اجرای دو تابع|بررسی هم‌زمانی حساب‌ها|RemoteProfileIsolation و S1|فقط شبیه‌سازی|
-|10.1|331|طراحی Distributed Agent Registry.|Registry|sessions|startSingleGateway|فقط یک پردازه|S2|جایگزین مجاز|
-|10.2|332|طراحی Session Ownership.|ProvideBrowserAgentService|sql.Conn|pg_try_advisory_lock|رد مالک دوم|BrowserAgentRejectsSecondGateway|ایستا|
-|10.3|333|تعریف ارتباط بین Gatewayها.|Gateway دوم|مسیر startup|قفل انحصاری|عدم راه‌اندازی|S2|ارتباط توزیع‌شده ندارد|
-|10.4|334|استفاده از Message Broker یا سازوکار معادل برای Dispatch.|Execute|sessions|IsAvailable|ارسال محلی|S2|Broker ندارد|
-|10.5|335|تعریف Lease توزیع‌شده.|pg_locks|ownsBrowserRegistry|پایش سه ثانیه‌ای|ownerLost|S2|قفل نشست|
-|10.6|336|مدیریت انتقال درخواست به Gateway مالک Session.|درخواست|Execute|lease و ready|همان مالک محلی|S2|انتقال بین Replica ندارد|
-|10.7|337|مدیریت Failover.|قطع اتصال DB|ownerLost|بررسی قفل|راه‌اندازی دستی|S2|خودکار نیست|
-|10.8|338|جلوگیری از انتخاب هم‌زمان یک Agent توسط چند Gateway.|Replica دوم|wire.go|startSingleGateway|رد پیش از ReconcileStartup|BrowserAgentRejectsSecondGateway|ایستا|
-|10.9|339|مدیریت قطع Gateway مالک.|قطع مالک|pg_locks|ownsBrowserRegistry|session.close|S2|عملی باز|
-|10.10|340|تست درخواست‌های هم‌زمان در چند Replica.|دو Replica|قفل سراسری|عدم دریافت قفل|رد دومین Replica|BrowserAgentRejectsSecondGateway و S2|چند Replica فعال نیست|
+|10.1|331|طراحی Distributed Agent Registry.|publishRegistryNode|نشست PostgreSQL|BrowserOwner|شناسایی مالک همه نشست‌ها|BrowserAgentClusterLeaseRouting|ایستا|
+|10.2|332|طراحی Session Ownership.|acquireBrowserRegistry|sql.Conn|pg_try_advisory_lock|فقط یک مالک WSS|BrowserClusterPostgresTakeover|اجرای PostgreSQL باز|
+|10.3|333|تعریف ارتباط بین Gatewayها.|parseBrowserCluster|BROWSER_AGENT_PEERS|HTTPS و شناسه مجاز|BrowserClusterIngress|BrowserAgentClusterLeaseRouting|ایستا|
+|10.4|334|استفاده از Message Broker یا سازوکار معادل برای Dispatch.|browserClusterRequest|BrowserOwner|مسیر و هدر|ReverseProxy|BrowserClusterRoutes|انتقال زنده باز|
+|10.5|335|تعریف Lease توزیع‌شده.|monitorBrowserRegistry|pg_locks|ownsBrowserRegistry|fenceOwnership|BrowserClusterPostgresTakeover و S2|ایستا|
+|10.6|336|مدیریت انتقال درخواست به Gateway مالک Session.|BrowserClusterIngress|نشانی مالک|کنترل حلقه و Origin|ارسال WSS و SSE|BrowserConcurrentPeerRelay و S2|اجرای شبکه باز|
+|10.7|337|مدیریت Failover.|monitorBrowserRegistry|انتخاب دوره‌ای|ReconcileStartup|publishOwnership|BrowserClusterPostgresTakeover|اجرای PostgreSQL باز|
+|10.8|338|جلوگیری از انتخاب هم‌زمان یک Agent توسط چند Gateway.|beginOwnershipUse|ownerLost|منع تغییر در پیرو|پذیرش فقط در مالک|BrowserClusterPostgresTakeover|ایستا|
+|10.9|339|مدیریت قطع Gateway مالک.|fenceOwnership|ownerCancel|ownerUsers.Wait|اتصال و Ready مجدد|BrowserAgentPostgresTransportOutageAndGatewayRestart و S2|اجرای قطع واقعی باز|
+|10.10|340|تست درخواست‌های هم‌زمان در چند Replica.|دو نمونهٔ سرویس|BrowserOwner|۳۲ خواندن هم‌زمان|مالک واحد و انتقال پس از توقف|BrowserClusterPostgresTakeover و S2|بار کامل شبکه باز|
 |11.1|356|طراحی Browser Launcher برای Windows.|Config.Browser|findBrowser|LookPath|exec.Command|S3 و workflow|اجرای Windows باز|
 |11.2|357|طراحی Browser Launcher برای macOS.|Config.Browser|Applications|LookPath|exec.Command|S3 و workflow|اجرای macOS باز|
 |11.3|358|تشخیص مرورگر نصب‌شده.|نام مرورگر|browserCommands|findBrowser|مسیر یا خطا|S3|ایستا|
@@ -53,15 +53,15 @@
 |14.10|435|مدیریت Idle Profile.|idle-timeout|last|idleDue|توقف اختیاری|RemoteProfileIsolation|ایستا|
 |14.11|436|جلوگیری از توقف پروفایل دارای درخواست فعال.|درخواست|requestsMu|len(requests)|تعویق توقف idle|RemoteProfileIsolation|ایستا|
 |14.12|437|بررسی Readiness پیش از ورود به Account Pool.|ready|consumeReady|activateIdentity و lease|IsAvailable|ReadyBoundToCurrentChallenge|ایستا|
-|16.1|486|طراحی Contract V2.|MediaManifest|MediaScope|Stream|فقط قرارداد آزمایشی|MediaContract|V2 فعال نیست|
-|16.2|487|تعریف Operation مستقل برای هر قابلیت.|هفت OperationID|media_contract.go|Operation و MIME|عدم ثبت در V1|MediaContract|شناسه‌ها تعریف شدند|
-|16.3|488|طراحی انتقال امن فایل از Agent.|داده حافظه|MediaScope|SHA256 و محدوده|عدم انتقال به upstream|MediaContract|انتقال عملی ندارد|
-|16.4|489|تعیین سقف حجم فایل.|Size|maxMediaBytes|اندازه واقعی و ۸ MiB|رد اضافه|MediaContract|در قرارداد|
-|16.5|490|مدیریت MIME Type.|MIME|DetectContentType|تطبیق دقیق|رد ناسازگار|MediaContract|در قرارداد|
-|16.6|491|اعتبارسنجی نوع فایل.|نوع عملیات|OperationID|فهرست مجاز|رد نوع دیگر|MediaContract|تحلیل کامل ساختار ندارد|
-|16.7|492|مدیریت Cancellation.|ctx|Stream|ctx.Err|قطع قطعه‌ها|MediaContract|در قرارداد|
-|16.8|493|مدیریت فایل‌های موقت.|buffer|کپی محدود|defer clear|بدون فایل موقت|MediaContract|در قرارداد|
-|16.9|494|جلوگیری از دسترسی به فایل‌های خارج از محدوده مجاز.|داده بایتی|رابط بدون path|scope|عدم دسترسی به مسیر|MediaContract|در قرارداد|
-|16.10|495|طراحی Streaming برای خروجی‌های چندرسانه‌ای.|Stream|emit و offset|maxMediaChunk|قطعه ۶۴ KiB|MediaContract|خروجی واقعی باز|
-|16.11|496|تست سازگاری با Gateway.|Chat و Responses|checkAgentContent|agentTextOnly|رد ۴۰۰ پیش از تبدیل|AgentTextOnly و S4|آزمون یکپارچه باز|
-|16.12|497|تست سازگاری با Open WebUI.|Open WebUI|اتصال Gateway|checkAgentContent|رد صریح مورد انتظار|S4|اجرای واقعی باز|
+|16.1|486|طراحی Contract V2.|browserTurn|BindMediaTurn|validateMediaTurn|Agent.Execute|BoundMediaTurn|ایستا|
+|16.2|487|تعریف Operation مستقل برای هر قابلیت.|MultimodalV2|ImageInputV2 و FileUploadV2|عملیات مجاز|آپلود ورودی و پاسخ متنی|BoundMediaTurn و contract.mjs|تولید رسانه غیرفعال|
+|16.3|488|طراحی انتقال امن فایل از Agent.|session.execute|MediaScope|SHA-256 و مقصد HTTPS|create و PUT و complete و status|contract.mjs|موفق در شبیه‌ساز Node|
+|16.4|489|تعیین سقف حجم فایل.|ValidateMessages|browserTurn|۱۰ فایل و مجموع ۸ MiB|رد مازاد|MediaContract|ایستا|
+|16.5|490|مدیریت MIME Type.|MediaManifest|MIME|تشخیص تصویر یا UTF-8|رد تناقض|MediaContract|ایستا|
+|16.6|491|اعتبارسنجی نوع فایل.|validateMediaTurn|MediaManifest.Stream|رمزگشایی کامل PNG و JPEG|رد تصویر ناقص|MediaContractDecodesImageBeforeEmission|ایستا|
+|16.7|492|مدیریت Cancellation.|ctx|requestID|ctx.Err و AbortController|قطع بدون ارسال مجدد|MediaContract و S4|لغو زنده باز|
+|16.8|493|مدیریت فایل‌های موقت.|MediaFile|حافظه محدود|clear و fill|بدون فایل موقت محلی|BoundMediaTurn و S4|بررسی ایستا|
+|16.9|494|جلوگیری از دسترسی به فایل‌های خارج از محدوده مجاز.|decodeTurn|MediaScope|رد مسیر و شناسه خارجی|پیوست در همان درخواست|BoundMediaTurn|ایستا|
+|16.10|495|طراحی Streaming برای خروجی‌های چندرسانه‌ای.|MediaManifest.Stream|offset|حد ۶۴ KiB|طراحی خروجی قطعه‌ای|MediaContract|پاسخ واقعی فقط متن|
+|16.11|496|تست سازگاری با Gateway.|checkAgentContent|Chat و Responses|browserTurn|WSS و SSE|BrowserMediaChatAndResponses و contract.mjs و STAGING_MEDIA_V2|شبیه‌ساز مرورگر موفق، اتصال کامل باز|
+|16.12|497|تست سازگاری با Open WebUI.|Open WebUI|هدر Web و گروه اختصاصی|فعال‌سازی دوطرفه|ورودی تصویر و فایل متنی|S4|اجرای زنده باز|

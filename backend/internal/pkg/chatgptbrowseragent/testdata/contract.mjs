@@ -108,7 +108,7 @@ async function mediaFixture(mode) {
       if (calls.length === 1) {
         if (mode === 'challenge') return new Response('private-value', {status:403})
         const host = mode === 'wrong-host' ? 'wrong.invalid' : 'safe.blob.core.windows.net'
-        return Response.json({file_id:'file-123',upload_url:'https://'+host+'/upload?sig=private-value'})
+        return Response.json({file_id:'file-123',upload_url:'https://'+host+'/upload?'+(mode === 'unsigned' ? 'x=1' : 'sig=private-value')})
       }
       if (calls.length === 2) return new Response(null, {status:201})
       if (calls.length === 3) return Response.json({status:mode === 'pending' ? 'pending' : 'ready',file_id:mode === 'wrong-id' ? 'other' : 'file-123'})
@@ -122,11 +122,11 @@ async function mediaFixture(mode) {
   return {events,calls}
 }
 
-for (const mode of ['ready','pending','wrong-host','wrong-id','challenge']) {
+for (const mode of ['ready','pending','unsigned','wrong-host','wrong-id','challenge']) {
   test('media v2 '+mode, async () => {
     const {events,calls} = await mediaFixture(mode)
     assert.equal(calls[0].path,'/backend-api/files')
-    if (mode === 'challenge' || mode === 'wrong-host') {
+    if (mode === 'challenge' || mode === 'unsigned' || mode === 'wrong-host') {
       assert.equal(calls.length,1)
       if (mode === 'challenge') assert.equal(events[0].status,403)
       assert.equal(events.at(-1).type,'error')

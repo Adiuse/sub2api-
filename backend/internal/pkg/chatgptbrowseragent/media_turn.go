@@ -130,7 +130,7 @@ func validateMediaTurn(ctx context.Context, raw []byte, expected MediaScope) (*M
 	var text strings.Builder
 	for _, part := range turn.Parts {
 		if part.Index == -1 {
-			text.WriteString(part.Text)
+			_, _ = text.WriteString(part.Text)
 		} else if !images[part.Index] || part.Text != "" {
 			return nil, errMediaTurn
 		} else {

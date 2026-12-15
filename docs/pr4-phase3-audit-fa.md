@@ -5,14 +5,14 @@
 
 |بند|خط|الزام|Producer|Binding|Validator|Acceptance|تست یا سناریو|نتیجه|
 |---|---|---|---|---|---|---|---|---|
-|7.1|257|تعیین قطعی مدل افزودن حساب.|فرم حساب|accountID|SupportsOpenAIEndpointCapability|Regular OAuth|RejectsNonRegularOAuth|ایستا|
-|7.2|258|مشخص‌کردن اینکه آیا ساخت حساب OAuth موجود الزامی است.|GetByID|CreatePairing|OAuth capability|رد PAT و shadow|RejectsNonRegularOAuth|ایستا|
-|7.3|259|اگر خیر، طراحی مسیر ایجاد Account Pool Entry بدون OAuth.|تصمیم OAuth|CreatePairing|شرط منفی برقرار نیست|بدون مسیر جایگزین|A1|غیرقابل اعمال|
-|7.4|260|اتصال هویت شناسایی‌شده ChatGPT به Account جدید.|identity|acceptIdentity|امضا و HMAC و تأیید مدیر|activateIdentity|ReadyBoundToCurrentChallenge|ایستا|
-|7.5|261|جلوگیری از ایجاد Account تکراری.|identity.ID|chatgpt_user_id_hash|uq_browser_agent_web_identity|رد ثبت دوم|A3|نیازمند PostgreSQL|
-|7.6|262|افزودن جریان مستقل Login و Pairing.|LoginAction|pairing_code|ServeConnection|ورود مستقل و اتصال اختصاصی|A3|ایستا|
-|7.7|263|نمایش وضعیت ورود و شناسایی هویت در پنل.|Status|agent و profile_id|ready و lease|statusLabel|admin.accounts.browserAgent|ایستا|
-|7.8|264|تست ایجاد حساب، لغو، ورود مجدد و Pairing.|فرم و Disconnect|Revoke|کنترل مالک|ابطال و ورود مجدد|A3 و SecurePairing|نیازمند اجرا|
+|7.1|257|تعیین قطعی مدل افزودن حساب.|AccountsView.vue|NewBrowserAccount|گروه فعال OpenAI و مدیر|ساخت browser_agent|BrowserIndependentPoolPairing|ایستا|
+|7.2|258|مشخص‌کردن اینکه آیا ساخت حساب OAuth موجود الزامی است.|CreatePairing|browser_owner|browserPairingAllowed|پذیرش حساب مستقل و OAuth قدیمی|BrowserAgentIndependentAccount|ایستا|
+|7.3|259|اگر خیر، طراحی مسیر ایجاد Account Pool Entry بدون OAuth.|NewBrowserAccount|account_groups|قفل تراکنش و نام یکتا|ثبت اتمی بدون توکن|BrowserIndependentPoolPairing|اجرای PostgreSQL باز|
+|7.4|260|اتصال هویت شناسایی‌شده ChatGPT به Account جدید.|acceptIdentity|accountID و profile|ConfirmIdentity|Ready و رفع تعلیق|ReadyBoundToCurrentChallenge|ایستا|
+|7.5|261|جلوگیری از ایجاد Account تکراری.|NewBrowserAccount|نام و شناسه مدیر|NOT EXISTS و uq_browser_agent_web_identity|رد نام یا هویت تکراری|BrowserIndependentPoolPairing و A3|اجرای هویت واقعی باز|
+|7.6|262|افزودن جریان مستقل Login و Pairing.|AccountsView.vue|CreatePairing|مالک و کد یک‌بارمصرف|ServeConnection|BrowserAgentSecurePairing و A3|ایستا|
+|7.7|263|نمایش وضعیت ورود و شناسایی هویت در پنل.|GetBrowserAgentStatus|agent و profile_id|ready و lease|statusLabel|A3|اجرای پنل باز|
+|7.8|264|تست ایجاد حساب، لغو، ورود مجدد و Pairing.|CreatePairing|Revoke|کنترل مالک|تعلیق تا اتصال مجدد|BrowserIndependentPoolPairing و A3|ورود مجدد واقعی باز|
 |8.1|278|مستندسازی `X-ChatGPT-Web-Models: true`.|اتصال B|X-ChatGPT-Web-Models|gateway.go|ChatGPTWebModels|catalog|ایستا|
 |8.2|279|مستندسازی `X-ChatGPT-Web-Transport: true`.|اتصال B|X-ChatGPT-Web-Transport|openai_chat_completions.go|ForwardChatGPTWeb|unary|ایستا|
 |8.3|280|مشخص‌کردن محل تنظیم Headerها در Open WebUI.|Connections|headers یا Nginx|بررسی هر دو مسیر|اعمال در اتصال ویژه|B|راهنما|

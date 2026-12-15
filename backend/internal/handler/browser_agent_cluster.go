@@ -4,12 +4,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+const browserRelayHop = "X-Sub2api-Browser-Hop"
 
 var agentAdminPath = regexp.MustCompile(`^/api/v1/admin/accounts/([1-9][0-9]*/browser-agent(/(pairing|confirm))?|browser-agent/new)$`)
 
@@ -47,19 +50,18 @@ func (h *OpenAIGatewayHandler) BrowserClusterIngress(c *gin.Context) {
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
-	const hop = "X-Sub2api-Browser-Hop"
 	if target == nil {
-		c.Request.Header.Del(hop)
+		c.Request.Header.Del(browserRelayHop)
 		c.Next()
 		return
 	}
 	c.Abort()
-	if c.GetHeader(hop) != "" || c.Request.URL.RawPath != "" {
+	if c.GetHeader(browserRelayHop) != "" || c.Request.URL.RawPath != "" {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
 	if c.Request.URL.Path == "/browser-agent/connect" {
-		if c.Request.TLS == nil && !(browserAgentTrustedProxy(c.Request, h.cfg) && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")) {
+		if c.Request.TLS == nil && (!browserAgentTrustedProxy(c.Request, h.cfg) || !strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")) {
 			c.Status(http.StatusUpgradeRequired)
 			return
 		}
@@ -69,12 +71,17 @@ func (h *OpenAIGatewayHandler) BrowserClusterIngress(c *gin.Context) {
 		}
 	}
 	ip := browserAgentConnectionIP(c.Request, h.cfg)
-	proxy := httputil.ReverseProxy{
-		Transport: browserPeerTransport, FlushInterval: -1,
+	proxy := browserOwnerProxy(target, ip, browserPeerTransport)
+	proxy.ServeHTTP(c.Writer, c.Request)
+}
+
+func browserOwnerProxy(target *url.URL, ip string, transport http.RoundTripper) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Transport: transport, FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
 			p.Out.Host = p.In.Host
-			p.Out.Header.Set(hop, "1")
+			p.Out.Header.Set(browserRelayHop, "1")
 			p.Out.Header.Del("X-Real-IP")
 			p.Out.Header.Set("X-Forwarded-For", ip)
 			p.Out.Header.Set("X-Forwarded-Proto", "https")
@@ -83,5 +90,4 @@ func (h *OpenAIGatewayHandler) BrowserClusterIngress(c *gin.Context) {
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
-	proxy.ServeHTTP(c.Writer, c.Request)
 }

@@ -48,7 +48,7 @@ func browserTurn(ctx context.Context, model string, messages []chatgptweb.Messag
 		}
 		total += len(file.Data)
 		if total > 8<<20 {
-			return "", nil, errors.New("Browser Agent attachment limit exceeded")
+			return "", nil, errors.New("browser agent attachment limit exceeded")
 		}
 		turn.Files = append(turn.Files, chatgptbrowseragent.MediaFile{
 			Name: file.Name, Data: file.Data,
@@ -62,6 +62,16 @@ func browserTurn(ctx context.Context, model string, messages []chatgptweb.Messag
 	}
 	for _, part := range last.Parts {
 		turn.Parts = append(turn.Parts, chatgptbrowseragent.MediaPart{Index: part.ImageIndex, Text: part.Text})
+	}
+	if len(last.Parts) == 0 {
+		for i, file := range turn.Files {
+			if file.Manifest.Operation == chatgptbrowseragent.ImageInputV2 {
+				turn.Parts = append(turn.Parts, chatgptbrowseragent.MediaPart{Index: i})
+			}
+		}
+		if len(turn.Parts) > 0 {
+			turn.Parts = append(turn.Parts, chatgptbrowseragent.MediaPart{Index: -1, Text: last.Content})
+		}
 	}
 	raw, err = json.Marshal(turn)
 	return chatgptbrowseragent.MultimodalV2, raw, err

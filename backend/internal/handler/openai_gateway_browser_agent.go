@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	maxBrowserAgentConnections = 512
+	maxBrowserAgentConnections      = 512
 	maxBrowserAgentConnectionsPerIP = 16
 )
 

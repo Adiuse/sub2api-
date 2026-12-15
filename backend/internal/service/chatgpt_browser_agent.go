@@ -1123,6 +1123,9 @@ WHERE id=$1::uuid`, agentID)
 		}
 		switch frame.Type {
 		case "heartbeat":
+			if !browserAgentFrameMatchesSession(frame, session) {
+				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			}
 			if err := s.withCurrentBrowserSession(session, func() error {
 				if _, err := s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents SET last_seen_at=NOW(), lease_expires_at=NOW()+($2 * INTERVAL '1 second'), updated_at=NOW()
@@ -1173,6 +1176,9 @@ WHERE id=$1::uuid`, agentID, int(browserAgentLeaseTTL.Seconds())); err != nil {
 		case "pong":
 			// A JSON heartbeat acknowledgement is accepted for clients that do not
 			// expose WebSocket control-frame handlers.
+			if !browserAgentFrameMatchesSession(frame, session) {
+				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+			}
 		default:
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}

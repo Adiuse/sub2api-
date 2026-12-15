@@ -960,7 +960,7 @@ func readRemoteFrame(conn *websocket.Conn) (remoteFrame, error) {
 		return frame, err
 	}
 	if frame.Type == "" {
-		return frame, NewConnectionError(CodeUnknown, nil, 0)
+		return frame, NewConnectionError(CodeProtocolIncompatible, nil, 0)
 	}
 	return frame, nil
 }

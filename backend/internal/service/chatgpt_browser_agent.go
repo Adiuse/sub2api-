@@ -1234,7 +1234,10 @@ WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds()))
 func validBrowserAgentInboundFrameBounds(frame browserAgentFrame) bool {
 	if len(frame.ErrorCode) > 64 || len(frame.Error) > 512 || len(frame.Nonce) > 64 ||
 		len(frame.Signature) > 128 || len(frame.RequestID) > 36 ||
-		len(frame.Data) > 64<<10 || len(frame.Headers) > 8 {
+		len(frame.PairingCode) > 128 || len(frame.AgentToken) > 256 ||
+		len(frame.DeviceID) > 128 || len(frame.PublicKey) > 128 ||
+		len(frame.ExpectedUserID) > 128 || len(frame.OperationID) > 64 ||
+		frame.BodyBase64 != "" || len(frame.Data) > 64<<10 || len(frame.Headers) > 8 {
 		return false
 	}
 	if frame.Identity != nil && (len(frame.Identity.ID) > 128 || len(frame.Identity.Email) > 320 || len(frame.Identity.Name) > 256) {
@@ -1328,8 +1331,11 @@ func readBrowserAgentFrame(conn *websocket.Conn) (browserAgentFrame, error) {
 	if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
 		return frame, err
 	}
+	if !validBrowserAgentInboundFrameBounds(frame) {
+		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+	}
 	if frame.Type == "" {
-		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, nil, 0)
+		return frame, chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 	}
 	return frame, nil
 }

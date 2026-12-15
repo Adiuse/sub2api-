@@ -1190,6 +1190,17 @@ func browserAgentFrameMatchesSession(frame browserAgentFrame, session *browserAg
 		frame.AccountID == session.accountID && frame.ProfileID == session.profileID
 }
 
+func validBrowserAgentResultErrorCode(code string) bool {
+	switch code {
+	case "", chatgptbrowseragent.CodeRateLimited, "response_too_large", "unsupported_upstream_version",
+		"reauth_required", chatgptbrowseragent.CodeInteractionRequired, chatgptbrowseragent.CodeIdentityMismatch,
+		"identity_not_bound":
+		return true
+	default:
+		return false
+	}
+}
+
 func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 	if len(frame.RequestID) != 36 {
 		return false
@@ -1211,11 +1222,11 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 			len(frame.Error) > 512 || frame.Status < 0 || frame.Status > 599 ||
 			(frame.Status > 0 && frame.Status < 400) ||
 			(frame.Status >= 400 && frame.Error == "" && frame.ErrorCode == "") ||
-			(frame.Error == "" && frame.ErrorCode == "" && frame.RetryAfterMS != 0) {
+			frame.RetryAfterMS != 0 || !validBrowserAgentResultErrorCode(frame.ErrorCode) {
 			return false
 		}
-		return !strings.ContainsAny(frame.Error, "\\r\\n\\x00") && len(frame.ErrorCode) <= 64 &&
-			!strings.ContainsAny(frame.ErrorCode, "\\r\\n\\x00")
+		return !strings.ContainsAny(frame.Error, "\r\n\x00") && len(frame.ErrorCode) <= 64 &&
+			!strings.ContainsAny(frame.ErrorCode, "\r\n\x00")
 	}
 	if frame.Type != "response" || (frame.EventType != "headers" && frame.EventType != "chunk") ||
 		frame.Error != "" || frame.ErrorCode != "" || frame.RetryAfterMS != 0 {

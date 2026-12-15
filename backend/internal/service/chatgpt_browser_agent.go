@@ -1207,10 +1207,18 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 		}
 	}
 	if frame.Type == "result" {
-		return frame.EventType == "" && len(frame.Data) == 0 && len(frame.Headers) == 0 &&
-			len(frame.Error) <= 512 && (frame.Status == 0 || (frame.Status >= 100 && frame.Status <= 599))
+		if frame.EventType != "" || len(frame.Data) != 0 || len(frame.Headers) != 0 ||
+			len(frame.Error) > 512 || frame.Status < 0 || frame.Status > 599 ||
+			(frame.Status > 0 && frame.Status < 400) ||
+			(frame.Status >= 400 && frame.Error == "" && frame.ErrorCode == "") ||
+			(frame.Error == "" && frame.ErrorCode == "" && frame.RetryAfterMS != 0) {
+			return false
+		}
+		return !strings.ContainsAny(frame.Error, "\\r\\n\\x00") && len(frame.ErrorCode) <= 64 &&
+			!strings.ContainsAny(frame.ErrorCode, "\\r\\n\\x00")
 	}
-	if frame.Type != "response" || (frame.EventType != "headers" && frame.EventType != "chunk") {
+	if frame.Type != "response" || (frame.EventType != "headers" && frame.EventType != "chunk") ||
+		frame.Error != "" || frame.ErrorCode != "" || frame.RetryAfterMS != 0 {
 		return false
 	}
 	if frame.EventType == "headers" {

@@ -21,6 +21,7 @@ func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
 		{"wrong profile", func(f *browserAgentFrame) { f.ProfileID = "other" }},
 		{"malformed request id", func(f *browserAgentFrame) { f.RequestID = "../bad" }},
 		{"unknown response event", func(f *browserAgentFrame) { f.EventType = "redirect" }},
+		{"informational response status", func(f *browserAgentFrame) { f.Status = 101 }},
 		{"header frame with body", func(f *browserAgentFrame) { f.Data = "unexpected" }},
 		{"chunk frame with status", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 200 }},
 		{"chunk frame with headers", func(f *browserAgentFrame) { f.EventType = "chunk"; f.Status = 0; f.Headers = map[string]string{"x": "y"} }},

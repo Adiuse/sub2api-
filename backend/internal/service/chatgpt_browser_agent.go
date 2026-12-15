@@ -1650,6 +1650,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		return errors.New("invalid browser operation")
 	}
 	remaining := chatgptbrowseragent.ResponseLimit(operation)
+	headersSeen := false
 	waiter := make(chan browserAgentFrame, 8)
 	session.pendingMu.Lock()
 	select {
@@ -1689,6 +1690,14 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 			}
 			switch response.Type {
 			case "response":
+				if response.EventType == "headers" {
+					if headersSeen {
+						return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+					}
+					headersSeen = true
+				} else if !headersSeen {
+					return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				}
 				event := chatgptbrowseragent.ResponseEvent{Type: response.EventType, Status: response.Status, Headers: response.Headers, Data: response.Data}
 				if err := chatgptbrowseragent.ConsumeResponse(&remaining, event.Data); err != nil {
 					_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
@@ -1699,6 +1708,9 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 					return err
 				}
 			case "result":
+				if response.Error == "" && response.ErrorCode == "" && response.Status < 400 && !headersSeen {
+					return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+				}
 				if err := browserAgentResultError(response); err != nil {
 					return err
 				}

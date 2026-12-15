@@ -33,6 +33,8 @@ const (
 	browserAgentLeaseTTL   = 45 * time.Second
 	browserAgentPingEvery  = 20 * time.Second
 	browserAgentLeaseRefreshMinInterval = 10 * time.Second
+	browserAgentCancelledRequestTTL = 30 * time.Second
+	browserAgentMaxCancelledRequests = 64
 	browserAgentMaxFrame   = 128 << 10
 )
 
@@ -136,6 +138,7 @@ type browserAgentSession struct {
 	writeMu             sync.Mutex
 	pendingMu           sync.Mutex
 	pending             map[string]chan browserAgentFrame
+	cancelled            map[string]time.Time
 	closed              chan struct{}
 	closeOnce           sync.Once
 	ready               atomic.Bool
@@ -1009,7 +1012,7 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 	session := &browserAgentSession{
 		conn: conn, accountID: accountID, agentID: agentID, profileID: profileID,
 		adminID: adminID, publicKey: append(ed25519.PublicKey(nil), publicKey...),
-		pending: make(map[string]chan browserAgentFrame), closed: make(chan struct{}),
+		pending: make(map[string]chan browserAgentFrame), cancelled: make(map[string]time.Time), closed: make(chan struct{}),
 	}
 	session.lastBeat.Store(time.Now().UnixNano())
 	session.lastLeaseRefresh.Store(time.Now().UnixNano())
@@ -1116,8 +1119,6 @@ WHERE id=$1::uuid`, agentID)
 		if !current {
 			return nil
 		}
-		session.lastBeat.Store(time.Now().UnixNano())
-		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
 		var frame browserAgentFrame
 		if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
 			return err
@@ -1165,7 +1166,10 @@ WHERE id=$1::uuid`, agentID)
 				return errors.New("oversized browser response frame")
 			}
 			if !session.deliver(frame) {
-				return chatgptBrowserAgentProtocolError()
+				if session.wasCancelledRequest(frame.RequestID) {
+					continue
+				}
+				return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 			}
 		case "pong":
 			// Legacy JSON acknowledgements are treated as scoped heartbeats.
@@ -1178,6 +1182,8 @@ WHERE id=$1::uuid`, agentID)
 		default:
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
 		}
+		session.lastBeat.Store(time.Now().UnixNano())
+		_ = conn.SetReadDeadline(time.Now().Add(browserAgentLeaseTTL))
 	}
 }
 
@@ -1654,20 +1660,69 @@ func (session *browserAgentSession) close() {
 	})
 }
 
-func (session *browserAgentSession) deliver(frame browserAgentFrame) {
+func (session *browserAgentSession) markCancelledRequest(requestID string) {
+	if session == nil || requestID == "" {
+		return
+	}
+	now := time.Now()
+	session.pendingMu.Lock()
+	defer session.pendingMu.Unlock()
+	if session.cancelled == nil {
+		session.cancelled = make(map[string]time.Time)
+	}
+	for id, expiresAt := range session.cancelled {
+		if !now.Before(expiresAt) {
+			delete(session.cancelled, id)
+		}
+	}
+	if len(session.cancelled) >= browserAgentMaxCancelledRequests {
+		var oldestID string
+		var oldestExpiry time.Time
+		for id, expiresAt := range session.cancelled {
+			if oldestID == "" || expiresAt.Before(oldestExpiry) {
+				oldestID, oldestExpiry = id, expiresAt
+			}
+		}
+		delete(session.cancelled, oldestID)
+	}
+	session.cancelled[requestID] = now.Add(browserAgentCancelledRequestTTL)
+}
+
+func (session *browserAgentSession) wasCancelledRequest(requestID string) bool {
+	if session == nil || requestID == "" {
+		return false
+	}
+	now := time.Now()
+	session.pendingMu.Lock()
+	defer session.pendingMu.Unlock()
+	expiresAt, ok := session.cancelled[requestID]
+	if !ok {
+		return false
+	}
+	if !now.Before(expiresAt) {
+		delete(session.cancelled, requestID)
+		return false
+	}
+	return true
+}
+
+func (session *browserAgentSession) deliver(frame browserAgentFrame) bool {
 	session.pendingMu.Lock()
 	waiter := session.pending[frame.RequestID]
 	session.pendingMu.Unlock()
 	if waiter == nil {
-		return
+		return false
 	}
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
 	case waiter <- frame:
+		return true
 	case <-session.closed:
+		return false
 	case <-timer.C:
 		session.close()
+		return false
 	}
 }
 
@@ -1761,10 +1816,12 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				}
 				event := chatgptbrowseragent.ResponseEvent{Type: response.EventType, Status: response.Status, Headers: response.Headers, Data: response.Data}
 				if err := chatgptbrowseragent.ConsumeResponse(&remaining, event.Data); err != nil {
+					session.markCancelledRequest(requestID)
 					_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 					return err
 				}
 				if err := emit(event); err != nil {
+					session.markCancelledRequest(requestID)
 					_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 					return err
 				}
@@ -1778,6 +1835,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				return nil
 			}
 		case <-ctx.Done():
+			session.markCancelledRequest(requestID)
 			_ = session.write(browserAgentFrame{Type: "cancel", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID})
 			return ctx.Err()
 		case <-session.closed:

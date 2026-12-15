@@ -1191,21 +1191,39 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 	for i, r := range frame.RequestID {
 		switch i {
 		case 8, 13, 18, 23:
-			if r != '-' { return false }
+			if r != '-' {
+				return false
+			}
 		default:
-			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) { return false }
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+				return false
+			}
 		}
 	}
 	if frame.Type == "result" {
-		return frame.EventType == "" && len(frame.Data) == 0 && len(frame.Headers) == 0
+		return frame.EventType == "" && len(frame.Data) == 0 && len(frame.Headers) == 0 &&
+			len(frame.Error) <= 512 && (frame.Status == 0 || (frame.Status >= 100 && frame.Status <= 599))
 	}
 	if frame.Type != "response" || (frame.EventType != "headers" && frame.EventType != "chunk") {
 		return false
 	}
 	if frame.EventType == "headers" {
-		return frame.Status >= 100 && frame.Status <= 599 && len(frame.Data) == 0
+		if frame.Status < 100 || frame.Status > 599 || len(frame.Data) != 0 || len(frame.Headers) > 8 {
+			return false
+		}
+		for name, value := range frame.Headers {
+			switch name {
+			case "content-type", "retry-after", "x-request-id", "openai-processing-ms", "openai-model":
+			default:
+				return false
+			}
+			if len(value) > 4096 || strings.ContainsAny(name+value, "\\r\\n\\x00") {
+				return false
+			}
+		}
+		return true
 	}
-	return frame.Status == 0 && len(frame.Headers) == 0
+	return frame.Status == 0 && len(frame.Headers) == 0 && len(frame.Data) <= 64<<10
 }
 
 func writeBrowserAgentFrame(conn *websocket.Conn, frame browserAgentFrame) error {

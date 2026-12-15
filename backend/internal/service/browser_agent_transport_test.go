@@ -28,6 +28,9 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	svc := NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{}, []byte(strings.Repeat("k", 32)))
+	if !svc.publishOwnership(context.Background()) {
+		t.Fatal("test Browser Agent service could not publish exclusive ownership")
+	}
 	results := make(chan error, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{}

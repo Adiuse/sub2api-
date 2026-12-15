@@ -1223,10 +1223,6 @@ WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds())); err !
 	}
 }
 
-func chatgptBrowserAgentProtocolError() error {
-	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
-}
-
 func browserAgentFrameMatchesSession(frame browserAgentFrame, session *browserAgentSession) bool {
 	return session != nil && frame.AgentID == session.agentID &&
 		frame.AccountID == session.accountID && frame.ProfileID == session.profileID

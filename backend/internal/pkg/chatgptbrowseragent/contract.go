@@ -17,6 +17,9 @@ var (
 )
 
 func ResponseLimit(id OperationID) int {
+	if id == MultimodalV2 && MediaEnabled() {
+		id = OperationConversationCreate
+	}
 	return operationSpecs[id].maxResponseBytes
 }
 

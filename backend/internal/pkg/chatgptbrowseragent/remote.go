@@ -842,6 +842,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					return
 				}
 				err := agent.Execute(requestCtx, OperationRequest{
+					Scope: MediaScope{welcome.AccountID, welcome.AgentID, welcome.ProfileID, request.RequestID},
 					AccountID: welcome.AccountID, ProfileID: welcome.ProfileID,
 					ID: OperationID(request.OperationID), Body: body,
 				}, func(event ResponseEvent) error {

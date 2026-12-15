@@ -88,3 +88,67 @@ test('login and challenge responses preserve HTTP status without emitting privat
     assert.ok(!events.some(event => event.type === 'chunk'))
   }
 })
+
+async function mediaFixture(mode) {
+  const events = [], calls = []
+  const input = {
+    operation_id: 'conversation.create_stream', request_id: 'm', method: 'POST', path: '/backend-api/f/conversation',
+    body_base64: btoa(JSON.stringify({messages:[{metadata:{}, content:{parts:['hi']}}]})),
+    media: {files:[{name:'a.png',width:2,height:2,manifest:{MIME:'image/png'},data:btoa('abc')}],
+      parts:[{index:-1,text:'hi'},{index:0}]}
+  }
+  const expression = '(async () => {' + script
+    .replace('` + quotedInput + `', () => JSON.stringify(JSON.stringify(input)))
+    .replace('` + bindingName + `', '__sub2apiAgentEmit') + '})()'
+  const context = {
+    Headers, AbortController, TextDecoder, atob, URL, setTimeout, clearTimeout,
+    __sub2apiAgentEmit: raw => events.push(JSON.parse(raw)),
+    fetch: async (path, opts) => {
+      calls.push({path, opts})
+      if (calls.length === 1) {
+        if (mode === 'challenge') return new Response('private-value', {status:403})
+        const host = mode === 'wrong-host' ? 'wrong.invalid' : 'safe.blob.core.windows.net'
+        return Response.json({file_id:'file-123',upload_url:'https://'+host+'/upload?sig=private-value'})
+      }
+      if (calls.length === 2) return new Response(null, {status:201})
+      if (calls.length === 3) return Response.json({status:mode === 'pending' ? 'pending' : 'ready',file_id:mode === 'wrong-id' ? 'other' : 'file-123'})
+      if (path === '/backend-api/files/file-123') return Response.json({status:'processed'})
+      return new Response('data: [DONE]\n\n', {headers:{'content-type':'text/event-stream'}})
+    }
+  }
+  await runInNewContext(expression, context)
+  assert.equal(context.__sub2apiAgentRequests.size, 0)
+  assert.ok(!JSON.stringify(events).includes('private-value'))
+  return {events,calls}
+}
+
+for (const mode of ['ready','pending','wrong-host','wrong-id','challenge']) {
+  test('media v2 '+mode, async () => {
+    const {events,calls} = await mediaFixture(mode)
+    assert.equal(calls[0].path,'/backend-api/files')
+    if (mode === 'challenge' || mode === 'wrong-host') {
+      assert.equal(calls.length,1)
+      if (mode === 'challenge') assert.equal(events[0].status,403)
+      assert.equal(events.at(-1).type,'error')
+      return
+    }
+    const put = calls[1].opts
+    assert.equal(put.credentials,'omit')
+    assert.equal(put.referrerPolicy,'no-referrer')
+    assert.equal(put.redirect,'error')
+    assert.deepEqual(Object.keys(put.headers).sort(),['Content-Type','x-ms-blob-type'])
+    assert.equal(calls[2].path,'/backend-api/files/file-123/uploaded')
+    if (mode === 'wrong-id') {
+      assert.equal(calls.length,3)
+      assert.equal(events.at(-1).type,'error')
+      return
+    }
+    if (mode === 'pending') assert.equal(calls[3].path,'/backend-api/files/file-123')
+    assert.equal(calls.at(-1).path,'/backend-api/f/conversation')
+    const last = JSON.parse(calls.at(-1).opts.body).messages[0]
+    assert.equal(last.content.parts[0],'hi')
+    assert.equal(last.content.parts[1].asset_pointer,'file-service://file-123')
+    assert.equal(last.metadata.attachments[0].id,'file-123')
+    assert.equal(events.at(-1).type,'done')
+  })
+}

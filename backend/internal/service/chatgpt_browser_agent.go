@@ -1587,7 +1587,7 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
 	s.mu.RUnlock()
-	if operation == chatgptbrowseragent.OperationConversationCreate {
+	if operation == chatgptbrowseragent.OperationConversationCreate || operation == chatgptbrowseragent.MultimodalV2 {
 		// Pin discovery and generation to the same authenticated session. Never
 		// reuse another account's catalog or dispatch after a reconnect.
 		var request struct {
@@ -1655,14 +1655,19 @@ func readBrowserCatalog(ctx context.Context, dispatch func(context.Context, chat
 	return models, nil
 }
 
-func (s *BrowserAgentService) Stream(ctx context.Context, accountID int64, model string, messages []chatgptweb.Message, emit func(chatgptweb.Event) error) error {
-	payload, err := chatgptweb.BuildConversationPayload(model, messages, "UTC", 0)
+func (s *BrowserAgentService) Stream(ctx context.Context, accountID int64, model string, messages []chatgptweb.Message, emit func(chatgptweb.Event) error) (result error) {
+	op, body, err := browserTurn(ctx, model, messages)
 	if err != nil {
-		return err
+		return &chatgptweb.UpstreamError{StatusCode: http.StatusBadRequest}
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	defer clear(body)
+	if op == chatgptbrowseragent.MultimodalV2 {
+		// Once the Agent can start uploading, never replay on another account.
+		defer func() {
+			if result != nil {
+				result = &chatgptweb.AttachmentTurnError{Err: result}
+			}
+		}()
 	}
 	reader, writer := io.Pipe()
 	parseDone := make(chan error, 1)
@@ -1673,7 +1678,7 @@ func (s *BrowserAgentService) Stream(ctx context.Context, accountID int64, model
 	}()
 	status := 0
 	var errorBytes int
-	err = s.Execute(ctx, accountID, chatgptbrowseragent.OperationConversationCreate, body, func(event chatgptbrowseragent.ResponseEvent) error {
+	err = s.Execute(ctx, accountID, op, body, func(event chatgptbrowseragent.ResponseEvent) error {
 		switch event.Type {
 		case "headers":
 			status = event.Status
@@ -1884,7 +1889,8 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate {
+	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
+		!(operation == chatgptbrowseragent.MultimodalV2 && chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")
 	}
 	remaining := chatgptbrowseragent.ResponseLimit(operation)
@@ -1918,6 +1924,15 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		session.pendingMu.Unlock()
 	}()
 	frame := browserAgentFrame{Type: "request", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID, OperationID: string(operation)}
+	if operation == chatgptbrowseragent.MultimodalV2 {
+		body, err = chatgptbrowseragent.BindMediaTurn(body, chatgptbrowseragent.MediaScope{
+			Account: session.accountID, Agent: session.agentID, Profile: session.profileID, Request: requestID,
+		})
+		if err != nil {
+			return err
+		}
+		defer clear(body)
+	}
 	if len(body) > 0 {
 		frame.BodyBase64 = base64.StdEncoding.EncodeToString(body)
 	}

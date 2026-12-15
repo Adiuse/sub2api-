@@ -6,13 +6,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"image"
-	_ "image/jpeg" // Register the two raster formats allowed by the staging contract.
+	_ "image/jpeg" // Register the two raster formats allowed by the media contract.
 	_ "image/png"
 	"net/http"
+	"unicode/utf8"
 )
 
-// V2 is a staging contract. It must not be advertised in the V1 operation
-// registry until both peers and the upstream support the requested operation.
+// V2 file and image input use a separate opt-in operation. Reserved output
+// identifiers are never advertised as supported browser endpoints.
 const (
 	FileUploadV2  OperationID = "v2.file.upload"
 	ImageInputV2  OperationID = "v2.image.input"
@@ -51,12 +52,16 @@ func (m MediaManifest) Stream(ctx context.Context, expected MediaScope, data []b
 	}
 	buf := append([]byte(nil), data...)
 	defer clear(buf)
-	if sha256.Sum256(buf) != m.Digest || http.DetectContentType(buf) != m.MIME {
+	if m.Operation == FileUploadV2 && m.MIME == "text/plain" {
+		if sha256.Sum256(buf) != m.Digest || !utf8.Valid(buf) || bytes.IndexByte(buf, 0) >= 0 {
+			return errors.New("invalid UTF-8 media attachment")
+		}
+	} else if sha256.Sum256(buf) != m.Digest || http.DetectContentType(buf) != m.MIME {
 		return errors.New("media digest or MIME mismatch")
 	}
 	raster := m.MIME == "image/png" || m.MIME == "image/jpeg"
 	switch {
-	case m.Operation == FileUploadV2 && m.MIME == "application/pdf":
+	case m.Operation == FileUploadV2 && (m.MIME == "application/pdf" || m.MIME == "text/plain"):
 	case (m.Operation == ImageInputV2 || m.Operation == ImageOutputV2) && raster:
 		// Check dimensions before allocating pixels. A signature and a matching
 		// digest alone cannot distinguish a truncated image from a complete one.

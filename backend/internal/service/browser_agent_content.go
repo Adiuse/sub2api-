@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 	"github.com/gin-gonic/gin"
 )
@@ -47,8 +48,15 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 		return ctx, false, nil
 	}
 	ctx = withBrowserAgentBinding(ctx, account.ID)
-	if !agentTextOnly(body) {
-		const message = "Browser Agent v1 accepts text only. Files, images, audio, video and tools are unsupported."
+	allowed := agentTextOnly(body)
+	if !allowed && chatgptbrowseragent.MediaEnabled() {
+		allowed = agentContentAllowed(body, true)
+	}
+	if !allowed {
+		message := "Browser Agent v1 accepts text only. Files, images, audio, video and tools are unsupported."
+		if chatgptbrowseragent.MediaEnabled() {
+			message = "Browser Agent accepts text, inline PNG/JPEG and plain text attachments only."
+		}
 		writeChatGPTWebClientError(c, http.StatusBadRequest, message)
 		return ctx, true, errors.New(strings.TrimSuffix(message, "."))
 	}
@@ -56,6 +64,10 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 }
 
 func agentTextOnly(body []byte) bool {
+	return agentContentAllowed(body, false)
+}
+
+func agentContentAllowed(body []byte, media bool) bool {
 	// Walk tokens so duplicate JSON fields cannot hide an unsupported part.
 	d := json.NewDecoder(bytes.NewReader(body))
 	nodes := 0
@@ -101,7 +113,11 @@ func agentTextOnly(body []byte) bool {
 					if d.Decode(&raw) != nil {
 						return false
 					}
-				case "function_call", "tool_choice", "tool_call_id", "parallel_tool_calls", "file", "files", "file_id", "file_data", "image_url", "image", "images", "audio", "video", "input_audio", "modalities":
+				case "file", "file_data", "image_url":
+					if !media || !walk(depth+1) {
+						return false
+					}
+				case "function_call", "tool_choice", "tool_call_id", "parallel_tool_calls", "files", "file_id", "image", "images", "audio", "video", "input_audio", "modalities":
 					return false
 				case "type", "role":
 					value, err := d.Token()
@@ -117,6 +133,10 @@ func agentTextOnly(body []byte) bool {
 					} else {
 						switch value {
 						case "text", "message", "input_text", "output_text", "json_object", "json_schema":
+						case "image_url", "input_image", "input_file", "file":
+							if !media {
+								return false
+							}
 						default:
 							return false
 						}

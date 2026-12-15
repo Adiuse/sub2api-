@@ -35,6 +35,7 @@ var (
 )
 
 type OperationRequest struct {
+	Scope     MediaScope
 	AccountID int64
 	ProfileID string
 	ID        OperationID
@@ -231,6 +232,23 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	if emit == nil {
 		return errors.New("browser agent response callback is nil")
 	}
+	var media *MediaTurn
+	if request.ID == MultimodalV2 {
+		if request.Scope.Account != request.AccountID || request.Scope.Profile != request.ProfileID {
+			return errMediaTurn
+		}
+		var err error
+		media, err = validateMediaTurn(ctx, request.Body, request.Scope)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, file := range media.Files {
+				clear(file.Data)
+			}
+		}()
+		request.ID, request.Body = OperationConversationCreate, media.Payload
+	}
 	if request.ID != OperationModelsList && request.ID != OperationConversationCreate {
 		return errors.New("identity operations must use the dedicated identity verification methods")
 	}
@@ -241,6 +259,7 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 		return errors.New("browser operation profile does not match the local Agent profile")
 	}
 	browserRequest, spec, err := buildOperationRequest(request.ID, request.Body, a.deviceID)
+	browserRequest.Media = media
 	if err != nil {
 		return err
 	}

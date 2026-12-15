@@ -72,6 +72,7 @@ type Request struct {
 }
 
 type browserRequest struct {
+	Media       *MediaTurn
 	OperationID OperationID
 	Method      string
 	Path        string
@@ -87,6 +88,7 @@ type ResponseEvent struct {
 }
 
 type wireRequest struct {
+	Media       *MediaTurn        `json:"media,omitempty"`
 	RequestID   string            `json:"request_id"`
 	OperationID OperationID       `json:"operation_id"`
 	Method      string            `json:"method"`
@@ -699,7 +701,7 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 		close(waiter.done)
 	}()
 
-	input := wireRequest{RequestID: requestID, OperationID: request.OperationID, Method: request.Method, Path: request.Path, Headers: request.Headers}
+	input := wireRequest{Media: request.Media, RequestID: requestID, OperationID: request.OperationID, Method: request.Method, Path: request.Path, Headers: request.Headers}
 	if len(request.Body) > 0 {
 		input.BodyBase64 = base64.StdEncoding.EncodeToString(request.Body)
 	}
@@ -838,6 +840,68 @@ try {
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     options.body = bytes;
+  }
+  if (input.media) {
+    if (input.operation_id !== "conversation.create_stream" || input.path !== "/backend-api/f/conversation" || input.method !== "POST") throw new Error("unsupported_upstream_version");
+    const payload = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(options.body));
+    const message = payload.messages.at(-1);
+    const files = [], images = new Map(), ids = new Set();
+    const invalid = () => { throw new Error("unsupported_upstream_version"); };
+    const metadata = async (path, method, body) => {
+      const result = await fetch(path, {method, body, credentials:"include", mode:"same-origin", cache:"no-store",
+        redirect:"error", signal:controller.signal, headers:{"Content-Type":"application/json","Accept":"application/json"}});
+      if (!result.ok) {
+        emit("headers", {status:result.status,headers:{}});
+        throw new Error("request failed");
+      }
+      if (!result.body) invalid();
+      const reader = result.body.getReader(), decoder = new TextDecoder("utf-8", {fatal:true});
+      let size = 0, raw = "";
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > 65536) { controller.abort(); throw new Error("response_too_large"); }
+        raw += decoder.decode(part.value, {stream:true});
+      }
+      return JSON.parse(raw + decoder.decode());
+    };
+    for (const [index, file] of input.media.files.entries()) {
+      const mime = file.manifest.MIME;
+      const bytes = Uint8Array.from(atob(file.data), c => c.charCodeAt(0));
+      try {
+        const created = await metadata("/backend-api/files", "POST", JSON.stringify({file_name:file.name,file_size:bytes.length,use_case:"multimodal"}));
+        const id = created.file_id || created.id;
+        if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id) || ids.has(id) || typeof created.upload_url !== "string") invalid();
+        ids.add(id);
+        const dest = new URL(created.upload_url);
+        if (dest.protocol !== "https:" || dest.username || dest.password || dest.port || dest.hash ||
+            !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(dest.hostname) || dest.pathname === "/" || !dest.search) invalid();
+        const put = await fetch(dest.href, {method:"PUT", body:bytes, mode:"cors", credentials:"omit", cache:"no-store", redirect:"error",
+          referrerPolicy:"no-referrer", signal:controller.signal, headers:{"Content-Type":mime,"x-ms-blob-type":"BlockBlob"}});
+        if (!put.ok) throw new Error("request failed");
+        const path = "/backend-api/files/" + id;
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          let state = await metadata(path + "/uploaded", "POST", "{}");
+          for (let attempt = 0; ; attempt++) {
+            if ((state.file_id && state.file_id !== id) || (state.id && state.id !== id)) invalid();
+            const status = String(state.status || "").toLowerCase();
+            if (["success","processed","ready","complete","completed"].includes(status)) break;
+            if (attempt >= 19 || !["processing","pending","queued","uploaded"].includes(status)) invalid();
+            await new Promise(resolve => setTimeout(resolve, 750));
+            if (controller.signal.aborted) throw new Error("request failed");
+            state = await metadata(path, "GET");
+          }
+        } finally { clearTimeout(timer); }
+        files.push({id,name:file.name,size:bytes.length,mime_type:mime});
+        if (file.width) images.set(index, {content_type:"image_asset_pointer",asset_pointer:"file-service://"+id,
+          size_bytes:bytes.length,width:file.width,height:file.height,fovea:null,metadata:{dalle:null,gizmo:null}});
+      } finally { bytes.fill(0); }
+    }
+    message.metadata.attachments = files;
+    if (images.size) message.content = {content_type:"multimodal_text",parts:input.media.parts.map(part => part.index === -1 ? (part.text || "") : images.get(part.index))};
+    options.body = JSON.stringify(payload);
   }
   const response = await fetch(input.path, options);
   const responseHeaders = {};

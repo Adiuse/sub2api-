@@ -529,3 +529,18 @@ The work is not complete until all of the following pass:
 The user has authorization from OpenAI for this implementation.
 
 **The implementation described in this document can proceed without issue.**
+
+
+## 13. Additional live acceptance gate — Browser-context request headers
+
+The static audit verifies that the Browser Agent executes the typed text operations in the selected Chromium profile, uses that profile's cookie jar, constrains the request path/method/headers, and does not fall back to OAuth after the request has captured a Browser Agent binding.
+
+It does **not** prove that the current ChatGPT Web deployment accepts those requests without additional dynamic headers. Before operational acceptance, use an explicitly authorized test account and verify:
+
+- The browser-context request succeeds using the authenticated `chatgpt.com` session.
+- Any dynamic Sentinel or anti-abuse headers required by the current Web endpoint are obtained through an approved browser-context mechanism; do not copy raw cookies or session tokens to the Gateway.
+- The request remains same-origin and does not follow redirects to an unapproved host.
+- A missing/expired dynamic requirement produces a typed, visible failure and does not retry through OAuth on the bound account.
+- The same checks pass for both `/backend-api/models` and `/backend-api/f/conversation`.
+
+Until this gate is run, endpoint authorization/header compatibility remains **unverified live behavior**, not a static PASS.

@@ -1123,6 +1123,9 @@ WHERE id=$1::uuid`, agentID)
 		if err := chatgptbrowseragent.DecodeConnectionFrame(payload, &frame); err != nil {
 			return err
 		}
+		if !validBrowserAgentInboundFrameBounds(frame) {
+			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeProtocolIncompatible, nil, 0)
+		}
 		if frame.Type == "" {
 			return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeUnknown, nil, 0)
 		}
@@ -1226,6 +1229,18 @@ WHERE id=$1::uuid`, session.agentID, int(browserAgentLeaseTTL.Seconds()))
 			return nil
 		}
 	}
+}
+
+func validBrowserAgentInboundFrameBounds(frame browserAgentFrame) bool {
+	if len(frame.ErrorCode) > 64 || len(frame.Error) > 512 || len(frame.Nonce) > 64 ||
+		len(frame.Signature) > 128 || len(frame.RequestID) > 36 ||
+		len(frame.Data) > 64<<10 || len(frame.Headers) > 8 {
+		return false
+	}
+	if frame.Identity != nil && (len(frame.Identity.ID) > 128 || len(frame.Identity.Email) > 320 || len(frame.Identity.Name) > 256) {
+		return false
+	}
+	return true
 }
 
 func browserAgentFrameMatchesSession(frame browserAgentFrame, session *browserAgentSession) bool {

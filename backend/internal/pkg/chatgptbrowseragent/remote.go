@@ -439,7 +439,7 @@ func randomHex(count int) (string, error) {
 
 func remoteHandshakeError(frame remoteFrame) error {
 	if frame.Type != "error" || frame.Protocol != BindingProtocol {
-		return NewConnectionError(CodeUnknown, errRemoteProtocol, 0)
+		return NewConnectionError(CodeProtocolIncompatible, errRemoteProtocol, 0)
 	}
 	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
@@ -447,7 +447,10 @@ func remoteHandshakeError(frame remoteFrame) error {
 // Once a session is bound, the error producer must identify that exact scope.
 // Missing or conflicting scope cannot trigger permanent credential deletion.
 func remoteActiveError(frame, welcome remoteFrame) error {
-	if frame.Protocol != welcome.Protocol || welcome.Protocol != BindingProtocol || !remoteFrameMatchesScope(frame, welcome) {
+	if frame.Protocol != welcome.Protocol || welcome.Protocol != BindingProtocol {
+		return NewConnectionError(CodeProtocolIncompatible, errRemoteProtocol, 0)
+	}
+	if !remoteFrameMatchesScope(frame, welcome) {
 		return NewConnectionError(CodeUnknown, nil, 0)
 	}
 	return remoteHandshakeError(frame)

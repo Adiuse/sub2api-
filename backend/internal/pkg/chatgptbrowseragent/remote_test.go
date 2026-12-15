@@ -125,8 +125,8 @@ func TestRemoteHandshakeErrorClassification(t *testing.T) {
 		{Type: "error", Protocol: BindingProtocol - 1, ErrorCode: CodeCredentialRejected},
 		{Type: "welcome", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected},
 	} {
-		if got := remoteHandshakeError(bad); errors.Is(got, errRemoteCredentialRejected) || ClassifyConnectionError(got, CodeUnknown).Code != CodeUnknown {
-			t.Fatalf("untrusted handshake error was classified as credential rejection: %#v", bad)
+		if got := remoteHandshakeError(bad); errors.Is(got, errRemoteCredentialRejected) || ClassifyConnectionError(got, CodeUnknown).Code != CodeProtocolIncompatible {
+			t.Fatalf("protocol-invalid handshake error was not classified as protocol incompatible: %#v", bad)
 		}
 	}
 }

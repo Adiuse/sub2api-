@@ -68,7 +68,7 @@ func (s *BrowserAgentService) acquireBrowserRegistry(ctx context.Context) (*sql.
 	}
 	if !acquired {
 		discardBrowserRegistry(conn)
-		return nil, errors.New("another Browser Agent gateway owns this database, deploy exactly one replica")
+		return nil, errBrowserRegistryBusy
 	}
 	if err := s.ReconcileStartup(ctx); err != nil {
 		discardBrowserRegistry(conn)
@@ -77,6 +77,10 @@ func (s *BrowserAgentService) acquireBrowserRegistry(ctx context.Context) (*sql.
 	if !ownsBrowserRegistry(ctx, conn) {
 		discardBrowserRegistry(conn)
 		return nil, errors.New("browser agent ownership lost during reconciliation")
+	}
+	if err := s.publishRegistryNode(ctx, conn); err != nil {
+		discardBrowserRegistry(conn)
+		return nil, err
 	}
 	return conn, nil
 }
@@ -92,16 +96,15 @@ func (s *BrowserAgentService) publishOwnership(ctx context.Context) bool {
 	return true
 }
 
-// The gateway is single-owner until cross-replica dispatch is implemented.
-// Initial startup rejects another owner; recovery waits for the same exclusive
-// PostgreSQL lock and never dispatches while it is absent.
+// Standalone nodes require ownership. Cluster followers accept ingress and
+// relay it to the elected session owner while competing for failover.
 func (s *BrowserAgentService) startSingleGateway(ctx context.Context) error {
 	if s.db.Stats().MaxOpenConnections == 1 {
 		return errors.New("browser agent requires a second database connection for the gateway lock")
 	}
 	s.ownerLost.Store(true)
 	conn, err := s.acquireBrowserRegistry(ctx)
-	if err != nil {
+	if err != nil && !(s.Clustered() && errors.Is(err, errBrowserRegistryBusy)) {
 		return err
 	}
 	monitorCtx, cancel := context.WithCancel(context.Background())
@@ -109,7 +112,7 @@ func (s *BrowserAgentService) startSingleGateway(ctx context.Context) error {
 	s.ownerMu.Lock()
 	s.monitorCancel, s.monitorDone = cancel, done
 	s.ownerMu.Unlock()
-	if !s.publishOwnership(monitorCtx) {
+	if conn != nil && !s.publishOwnership(monitorCtx) {
 		discardBrowserRegistry(conn)
 		cancel()
 		close(done)
@@ -149,7 +152,9 @@ func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *
 		recovered, err := s.acquireBrowserRegistry(attemptCtx)
 		cancel()
 		if err != nil {
-			slog.Info("browser agent gateway ownership recovery deferred")
+			if !errors.Is(err, errBrowserRegistryBusy) {
+				slog.Info("browser agent gateway ownership recovery deferred")
+			}
 			continue
 		}
 		if !s.publishOwnership(ctx) {

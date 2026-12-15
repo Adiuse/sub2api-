@@ -373,6 +373,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.PUT("/ollama-cloud-usage/settings", h.Admin.Account.UpdateOllamaCloudUsageSettings)
 		accounts.GET("/opencode-go-usage/settings", h.Admin.Account.GetOpenCodeGoUsageSettings)
 		accounts.PUT("/opencode-go-usage/settings", h.Admin.Account.UpdateOpenCodeGoUsageSettings)
+		accounts.POST("/browser-agent/new", h.OpenAIGateway.NewBrowserAccount)
 		accounts.POST("/:id/browser-agent/pairing", h.OpenAIGateway.CreateBrowserAgentPairing)
 		accounts.GET("/:id/browser-agent", h.OpenAIGateway.GetBrowserAgentStatus)
 		accounts.POST("/:id/browser-agent/confirm", h.OpenAIGateway.ConfirmBrowserAgentIdentity)

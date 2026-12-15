@@ -165,6 +165,7 @@ const browserAgentUnavailableReasonPrefix = "browser_agent:"
 var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
 
 type BrowserAgentService struct {
+	cluster         *browserCluster
 	ownerLost       atomic.Bool
 	ownerMu         sync.Mutex
 	ownerUsers      sync.WaitGroup
@@ -263,6 +264,11 @@ WHERE expires_at > NOW()
 		return err
 	}
 	for _, pairing := range pendingPairings {
+		if a, err := s.accountRepo.GetByID(ctx, pairing.accountID); err != nil {
+			return err
+		} else if a.IsBrowserOnly() {
+			pairing.expiresAt = browserAgentUnavailableUntil
+		}
 		if err := s.markAccountUnavailableUntil(ctx, pairing.accountID, "pairing_pending", pairing.expiresAt); err != nil {
 			return fmt.Errorf("exclude account %d during Browser Agent pairing: %w", pairing.accountID, err)
 		}
@@ -272,6 +278,7 @@ WHERE expires_at > NOW()
 SELECT a.id
 FROM accounts a
 WHERE a.deleted_at IS NULL
+  AND a.type <> 'browser_agent'
   AND a.temp_unschedulable_reason LIKE 'browser_agent:%'
   AND NOT EXISTS (SELECT 1 FROM chatgpt_browser_agents ba WHERE ba.account_id=a.id)
   AND NOT EXISTS (
@@ -408,8 +415,8 @@ func (s *BrowserAgentService) CreatePairing(ctx context.Context, accountID int64
 	if err != nil {
 		return nil, err
 	}
-	if account == nil || !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
-		return nil, errors.New("browser agent pairing requires a regular OpenAI OAuth account; PAT, shadow and non-OpenAI accounts are not supported")
+	if !account.browserPairingAllowed(adminID) {
+		return nil, errors.New("select your browser-only account or a regular OpenAI OAuth account")
 	}
 	code, err := browserAgentRandomToken(32)
 	if err != nil {
@@ -471,7 +478,11 @@ VALUES ($1, $2, $3, $4, $5, $6::jsonb)`, accountID, profileID, adminID, hash[:],
 	if old != nil {
 		old.revoke()
 	}
-	if err := s.markAccountUnavailableUntil(ctx, accountID, "pairing_pending", expiresAt); err != nil {
+	holdUntil := expiresAt
+	if account.IsBrowserOnly() {
+		holdUntil = browserAgentUnavailableUntil
+	}
+	if err := s.markAccountUnavailableUntil(ctx, accountID, "pairing_pending", holdUntil); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _ = s.db.ExecContext(cleanupCtx, `
@@ -604,6 +615,15 @@ SELECT EXISTS(SELECT 1 FROM chatgpt_browser_agents WHERE account_id=$1),
 	if ownershipErr != nil || s.ownerLost.Load() {
 		return exists, nil
 	}
+	if !registered {
+		account, accountErr := s.accountRepo.GetByID(ctx, accountID)
+		if accountErr != nil {
+			return false, accountErr
+		}
+		if account.IsBrowserOnly() {
+			return true, s.markAccountUnavailableUntil(ctx, accountID, "unpaired", browserAgentUnavailableUntil)
+		}
+	}
 	if !exists {
 		if err := s.clearAccountUnavailable(ctx, accountID); err != nil {
 			return false, fmt.Errorf("restore account scheduling after an expired or revoked Browser Agent pairing: %w", err)
@@ -653,8 +673,8 @@ func (s *BrowserAgentService) ConfirmIdentity(ctx context.Context, accountID int
 	if accountID <= 0 || adminID <= 0 || decodeErr != nil || len(providedHash) != sha256.Size {
 		return errors.New("a valid detected ChatGPT identity fingerprint is required")
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	session := s.sessions[accountID]
 	if session == nil || session.adminID != adminID {
 		return errors.New("agent offline")
@@ -670,6 +690,9 @@ UPDATE chatgpt_browser_agents SET status='identity_pending', identity_confirmed_
     state_changed_at=NOW(), updated_at=NOW()
 WHERE account_id=$1 AND created_by_admin_id=$2 AND id=$3::uuid AND profile_id=$4
   AND chatgpt_user_id_hash=$5 AND identity_key_version=$6 AND lease_expires_at>NOW()
+  AND NOT EXISTS (SELECT 1 FROM chatgpt_browser_agents other JOIN accounts a ON a.id=other.account_id
+      WHERE other.account_id<>$1 AND other.chatgpt_user_id_hash=$5 AND other.identity_confirmed_at IS NOT NULL
+        AND a.deleted_at IS NULL)
   AND status IN ('pending_confirmation','interaction_required')`,
 		accountID, adminID, session.agentID, session.profileID, s.hashIdentityID(session.identityID), s.keyVersion)
 	if err != nil {
@@ -731,6 +754,13 @@ func (s *BrowserAgentService) Revoke(ctx context.Context, accountID int64, admin
 	}
 	if session != nil {
 		session.revoke()
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if account.IsBrowserOnly() {
+		return s.markAccountUnavailable(ctx, accountID, "unpaired")
 	}
 	return s.clearAccountUnavailable(ctx, accountID)
 }

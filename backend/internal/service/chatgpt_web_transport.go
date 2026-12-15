@@ -33,13 +33,13 @@ func IsChatGPTWebTransport(ctx context.Context) bool {
 
 func (s *OpenAIGatewayService) chatGPTWebCredentialAccount(_ context.Context, account *Account) (*Account, error) {
 	if !account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
-		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
+		return nil, errors.New("ChatGPT Web requires an eligible OpenAI account")
 	}
 	return account, nil
 }
 
 func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context, credentialAccount *Account) (*chatgptweb.Client, string, error) {
-	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+	if credentialAccount.IsBrowserOnly() || !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return nil, "", errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	token, authMode, err := s.GetAccessToken(ctx, credentialAccount)
@@ -54,7 +54,7 @@ func (s *OpenAIGatewayService) newChatGPTWebClientForAccount(ctx context.Context
 }
 
 func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context, credentialAccount *Account, token string) (*chatgptweb.Client, error) {
-	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+	if credentialAccount.IsBrowserOnly() || !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return nil, errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	if strings.TrimSpace(token) == "" {
@@ -97,7 +97,7 @@ func (s *OpenAIGatewayService) newChatGPTWebClientWithToken(ctx context.Context,
 }
 
 func (s *OpenAIGatewayService) refreshChatGPTWebAccessToken(ctx context.Context, credentialAccount *Account, rejectedToken string) (string, error) {
-	if !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
+	if credentialAccount.IsBrowserOnly() || !credentialAccount.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatGPTWeb) {
 		return "", errors.New("ChatGPT Web transport requires a regular OpenAI OAuth account")
 	}
 	if s.openAITokenProvider == nil {

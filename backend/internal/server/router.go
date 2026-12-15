@@ -38,6 +38,9 @@ func SetupRouter(
 	redisClient *redis.Client,
 ) *gin.Engine {
 	middleware2.SetIngressRejectRecorder(opsService)
+	if handlers != nil && handlers.OpenAIGateway != nil {
+		r.Use(handlers.OpenAIGateway.BrowserClusterIngress)
+	}
 	// 缓存 iframe 页面的 origin 列表，用于动态注入 CSP frame-src
 	var cachedFrameOrigins atomic.Pointer[[]string]
 	emptyOrigins := []string{}

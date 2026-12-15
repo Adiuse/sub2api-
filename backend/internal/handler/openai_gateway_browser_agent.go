@@ -324,3 +324,31 @@ func browserAgentTrustedProxy(request *http.Request, cfg *config.Config) bool {
 	}
 	return false
 }
+
+// NewBrowserAccount provisions an unpaired pool entry without a bearer token.
+func (h *OpenAIGatewayHandler) NewBrowserAccount(c *gin.Context) {
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	admin, err := browserAgentAdminID(c)
+	if err != nil {
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		GroupID int64  `json:"group_id"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	if localDecode(c, &req) != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	id, err := agent.NewBrowserAccount(c.Request.Context(), admin, req.GroupID, req.Name)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Check the account name, active OpenAI group and Browser Agent configuration."}})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"id": id})
+}

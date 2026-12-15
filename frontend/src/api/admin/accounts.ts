@@ -1176,6 +1176,11 @@ export interface ChatGPTBrowserAgentPairing {
   one_time: boolean
 }
 
+export async function newBrowserAccount(name: string, groupId: number): Promise<number> {
+  const { data } = await apiClient.post<{ id: number }>('/admin/accounts/browser-agent/new', { name, group_id: groupId })
+  return data.id
+}
+
 export async function createBrowserAgentPairing(id: number, profileId: string, settings: BrowserLaunch): Promise<ChatGPTBrowserAgentPairing> {
   const { data } = await apiClient.post<ChatGPTBrowserAgentPairing>(`/admin/accounts/${id}/browser-agent/pairing`, {
     profile_id: profileId,
@@ -1269,6 +1274,7 @@ export const accountsAPI = {
   getOpenCodeGoUsage,
   setOpenCodeGoUsageAutoRefresh,
   refreshOpenCodeGoUsage,
+  newBrowserAccount,
   createBrowserAgentPairing,
   getBrowserAgentStatus,
   confirmBrowserAgentIdentity,

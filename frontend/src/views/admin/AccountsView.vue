@@ -160,6 +160,9 @@
               </div>
             </template>
             <template #afterCreate>
+              <button type="button" class="btn btn-primary" @click="showWebAccount = true">
+                {{ t('admin.accounts.chatgptBrowserAgent.add') }}
+              </button>
               <ChatGPTWebLoginAction
                 :show-profile-settings="showChatGPTBrowserProfile"
                 @update:show-profile-settings="showChatGPTBrowserProfile = $event"
@@ -480,6 +483,23 @@
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
     <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" @pair-browser-agent="handlePairBrowserAgent" />
+    <BaseDialog :show="showWebAccount" :title="t('admin.accounts.chatgptBrowserAgent.add')" @close="showWebAccount = false">
+      <form class="space-y-4" @submit.prevent="createWebAccount">
+        <label class="block">{{ t('admin.accounts.chatgptBrowserAgent.label') }}
+          <input v-model.trim="webName" class="input" required maxlength="96" />
+        </label>
+        <label class="block">{{ t('admin.accounts.chatgptBrowserAgent.group') }}
+          <select v-model="webGroup" class="input" required>
+            <option disabled :value="0">—</option>
+            <option v-for="group in webGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
+          </select>
+        </label>
+        <p>{{ t('admin.accounts.chatgptBrowserAgent.pending') }}</p>
+        <button type="submit" class="btn btn-primary" :disabled="webBusy || !webName || !webGroup">
+          {{ t('admin.accounts.chatgptBrowserAgent.continue') }}
+        </button>
+      </form>
+    </BaseDialog>
     <BrowserAgentPairingModal :show="showBrowserAgentModal" :account="browserAgentAcc" @close="showBrowserAgentModal = false" @updated="reload" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
@@ -534,6 +554,7 @@ import ChatGPTWebLoginAction from '@/components/admin/account/ChatGPTWebLoginAct
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import BrowserAgentPairingModal from '@/components/admin/account/BrowserAgentPairingModal.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
@@ -627,6 +648,28 @@ const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
 const showCreateShadowDialog = ref(false)
+const showWebAccount = ref(false)
+const webName = ref('')
+const webGroup = ref(0)
+const webBusy = ref(false)
+const webGroups = computed(() => groups.value.filter(g => g.platform === 'openai' && g.status === 'active'))
+async function createWebAccount() {
+  if (webBusy.value || !webName.value || !webGroups.value.some(g => g.id === webGroup.value)) return
+  webBusy.value = true
+  try {
+    const id = await adminAPI.accounts.newBrowserAccount(webName.value, webGroup.value)
+    const open = showWebAccount.value
+    showWebAccount.value = false
+    webName.value = ''
+    webGroup.value = 0
+    void reload()
+    if (open) handlePairBrowserAgent(await adminAPI.accounts.getById(id))
+  } catch (error) {
+    appStore.showError(extractApiErrorMessage(error, t('common.error')))
+  } finally {
+    webBusy.value = false
+  }
+}
 const showBrowserAgentModal = ref(false)
 const browserAgentAcc = ref<Account | null>(null)
 const showReAuth = ref(false)

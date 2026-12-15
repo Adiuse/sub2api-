@@ -56,3 +56,23 @@ func TestBrowserAgentResultFrameRequiresTerminalShape(t *testing.T) {
 		t.Fatal("result frame with invalid status accepted")
 	}
 }
+
+func TestBrowserAgentControlFramesRequireExactSessionScope(t *testing.T) {
+	session := &browserAgentSession{agentID: "agent-1", accountID: 42, profileID: "work"}
+	valid := browserAgentFrame{Type: "heartbeat", AgentID: "agent-1", AccountID: 42, ProfileID: "work"}
+	if !browserAgentFrameMatchesSession(valid, session) {
+		t.Fatal("valid heartbeat scope rejected")
+	}
+	for _, mutate := range []func(*browserAgentFrame){
+		func(f *browserAgentFrame) { f.AgentID = "other" },
+		func(f *browserAgentFrame) { f.AccountID++ },
+		func(f *browserAgentFrame) { f.ProfileID = "other" },
+		func(f *browserAgentFrame) { f.AgentID = "" },
+	} {
+		frame := valid
+		mutate(&frame)
+		if browserAgentFrameMatchesSession(frame, session) {
+			t.Fatal("unscoped or cross-session heartbeat accepted")
+		}
+	}
+}

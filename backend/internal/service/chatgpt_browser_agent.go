@@ -1372,7 +1372,7 @@ WHERE id=$1::uuid AND chatgpt_user_id_hash IS NULL`,
 		if err := s.markAccountUnavailable(ctx, session.accountID, "pending_user_confirmation"); err != nil {
 			return fmt.Errorf("exclude Browser Agent account pending user confirmation: %w", err)
 		}
-		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
+		return session.write(browserAgentFrame{Type: "identity_received", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID})
 	}
 	if version != s.keyVersion || len(storedHash) != sha256.Size || subtle.ConstantTimeCompare(storedHash, identityHash) != 1 {
 		if _, err := s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agents SET status='identity_mismatch', identity_confirmed_at=NULL, blocked_reason='identity_mismatch', state_changed_at=NOW(), updated_at=NOW() WHERE id=$1::uuid", session.agentID); err != nil {
@@ -1398,7 +1398,7 @@ WHERE id=$1::uuid AND (identity_confirmed_at IS NULL OR status='interaction_requ
 		if err := s.markAccountUnavailable(ctx, session.accountID, "pending_user_confirmation"); err != nil {
 			return fmt.Errorf("exclude Browser Agent account pending user confirmation: %w", err)
 		}
-		return session.write(browserAgentFrame{Type: "identity_received", AccountID: session.accountID, ProfileID: session.profileID})
+		return session.write(browserAgentFrame{Type: "identity_received", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID})
 	}
 	_, err = s.db.ExecContext(ctx, `
 UPDATE chatgpt_browser_agents

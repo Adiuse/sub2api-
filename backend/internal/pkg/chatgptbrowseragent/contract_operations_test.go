@@ -106,6 +106,8 @@ func TestContractV1RejectsOperationMethodPathAndBodyConfusion(t *testing.T) {
 
 func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) {
 	valid := string(validContractV1Conversation())
+	message := strings.Split(strings.Split(valid, `"messages":[`)[1], `],"parent_message_id"`)[0]
+	duplicateMessage := strings.Replace(valid, `],"parent_message_id"`, `,`+message+`],"parent_message_id"`, 1)
 	cases := []struct {
 		name string
 		body string
@@ -117,7 +119,7 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 		{"multiple content parts", strings.Replace(valid, `"parts":["hello"]`, `"parts":["hello","world"]`, 1)},
 		{"invalid timezone", strings.Replace(valid, `"timezone":"UTC"`, `"timezone":"Invalid/Zone"`, 1)},
 		{"history not disabled", strings.Replace(valid, `"history_and_training_disabled":true`, `"history_and_training_disabled":false`, 1)},
-		{"duplicate message id", strings.Replace(valid, `"messages":[{`, `"messages":[{`, 1) + ` `,
+		{"duplicate message id", duplicateMessage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

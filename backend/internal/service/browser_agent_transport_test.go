@@ -195,6 +195,7 @@ func TestGatewayCancelsOversizedStream(t *testing.T) {
 		if err := client.ReadJSON(&request); err != nil {
 			return
 		}
+		session.deliver(browserAgentFrame{Type: "response", EventType: "headers", RequestID: request.RequestID, Status: http.StatusOK})
 		data := strings.Repeat("x", 64<<10)
 		for i := 0; i <= 64; i++ {
 			session.deliver(browserAgentFrame{Type: "response", EventType: "chunk", RequestID: request.RequestID, Data: data})

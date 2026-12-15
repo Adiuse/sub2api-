@@ -277,7 +277,7 @@ func TestRemoteProtocolValidators(t *testing.T) {
 }
 
 func TestActiveErrorValidationPrecedesMutation(t *testing.T) {
-	welcome := remoteFrame{AgentID: "agent", AccountID: 42, ProfileID: "work"}
+	welcome := remoteFrame{Protocol: BindingProtocol, AgentID: "agent", AccountID: 42, ProfileID: "work"}
 	for _, code := range []string{CodeIdentityMismatch, CodeInteractionRequired} {
 		health := &remoteSessionHealth{}
 		health.confirmReady(time.Now())

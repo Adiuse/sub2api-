@@ -25,6 +25,9 @@ func TestBrowserAgentConnectionLimiterBoundsGlobalAndPerIPSessions(t *testing.T)
 	} else {
 		release()
 	}
+	for _, release := range releases {
+		release()
+	}
 	globalReleases := make([]func(), 0, maxBrowserAgentConnections)
 	for i := 0; i < maxBrowserAgentConnections; i++ {
 		release, ok := limiter.acquire("198.51.100." + strconv.Itoa(i%250+1) + "-" + strconv.Itoa(i))

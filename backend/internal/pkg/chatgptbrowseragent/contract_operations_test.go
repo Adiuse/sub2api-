@@ -107,7 +107,7 @@ func TestContractV1RejectsOperationMethodPathAndBodyConfusion(t *testing.T) {
 func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) {
 	valid := string(validContractV1Conversation())
 	messageStart := strings.Index(valid, `"messages":[`) + len(`"messages":[`)
-	messageEnd := strings.Index(valid[messageStart:], "],\\n\\t\\t\\"parent_message_id\\"") + messageStart
+	messageEnd := strings.Index(valid[messageStart:], "],\n\t\t\"parent_message_id\"") + messageStart
 	message := strings.TrimSpace(valid[messageStart:messageEnd])
 	duplicateMessage := valid[:messageEnd] + "," + message + valid[messageEnd:]
 	cases := []struct {

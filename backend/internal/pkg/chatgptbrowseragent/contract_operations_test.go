@@ -126,6 +126,7 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 		{"invalid timezone", strings.Replace(valid, `"timezone":"UTC"`, `"timezone":"Invalid/Zone"`, 1)},
 		{"history not disabled", strings.Replace(valid, `"history_and_training_disabled":true`, `"history_and_training_disabled":false`, 1)},
 		{"duplicate message id", duplicateMessage},
+		{"excessive JSON nesting", strings.Replace(valid, `"action":"next",`, `"action":"next","unknown":`+strings.Repeat("[", 70)+`0`+strings.Repeat("]", 70)+`, 1)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

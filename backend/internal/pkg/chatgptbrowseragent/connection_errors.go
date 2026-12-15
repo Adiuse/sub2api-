@@ -105,42 +105,99 @@ func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *Connectio
 // fields before JSON unmarshalling. Malformed input is never a credential error.
 func DecodeConnectionFrame(payload []byte, target any) error {
 	unknown := func(err error) error { return NewConnectionError(CodeUnknown, err, 0) }
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	token, err := decoder.Token()
-	if err != nil {
-		return unknown(err)
-	}
-	if token != json.Delim('{') {
+	if len(payload) == 0 || len(payload) > maxRemoteFrameBytes {
 		return unknown(nil)
 	}
-	seen := make(map[string]bool)
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return unknown(err)
+	}
+	nodes := 0
+	hasType := false
+	var walk func(int, bool) error
+	walk = func(depth int, topLevel bool) error {
+		nodes++
+		if depth > 64 || nodes > 100000 {
+			return errors.New("browser agent frame complexity limit")
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'):
+			seen := make(map[string]bool)
+			for decoder.More() {
+				keyToken, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return errors.New("invalid browser agent frame key")
+				}
+				key = strings.ToLower(key)
+				if seen[key] {
+					return errors.New("duplicate browser agent frame field")
+				}
+				seen[key] = true
+				if topLevel && key == "type" {
+					hasType = true
+				}
+				if err := walk(depth+1, false); err != nil {
+					return err
+				}
+			}
+			closing, err := decoder.Token()
+			if err != nil || closing != json.Delim('}') {
+				return errors.New("invalid browser agent frame object")
+			}
+		case json.Delim('['):
+			for decoder.More() {
+				if err := walk(depth+1, false); err != nil {
+					return err
+				}
+			}
+			closing, err := decoder.Token()
+			if err != nil || closing != json.Delim(']') {
+				return errors.New("invalid browser agent frame array")
+			}
+		case json.Delim('}'), json.Delim(']'):
+			return errors.New("unexpected browser agent frame delimiter")
+		}
+		return nil
+	}
+	// The root object was already opened above; walk its members without
+	// consuming a second opening token.
+	rootSeen := make(map[string]bool)
 	for decoder.More() {
-		token, err = decoder.Token()
+		keyToken, err := decoder.Token()
 		if err != nil {
 			return unknown(err)
 		}
-		key, ok := token.(string)
+		key, ok := keyToken.(string)
 		if !ok {
 			return unknown(nil)
 		}
 		key = strings.ToLower(key)
-		if seen[key] {
+		if rootSeen[key] {
 			return unknown(nil)
 		}
-		seen[key] = true
-		var field json.RawMessage
-		if err := decoder.Decode(&field); err != nil {
+		rootSeen[key] = true
+		if key == "type" {
+			hasType = true
+		}
+		if err := walk(1, false); err != nil {
 			return unknown(err)
 		}
 	}
-	if _, err := decoder.Token(); err != nil {
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') || !hasType {
 		return unknown(err)
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		return unknown(err)
-	}
-	if !seen["type"] {
-		return unknown(nil)
 	}
 	strictDecoder := json.NewDecoder(bytes.NewReader(payload))
 	strictDecoder.DisallowUnknownFields()

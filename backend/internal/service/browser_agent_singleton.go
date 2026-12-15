@@ -168,7 +168,11 @@ func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *
 			}
 			slog.Warn("browser agent gateway ownership lost")
 			s.fenceOwnership()
-			discardBrowserRegistry(conn)
+			// The probe can fail because of a transient database error even when
+			// the session still owns the advisory lock. Try an explicit unlock
+			// before discarding the connection so a subsequent local restart does
+			// not race PostgreSQL session cleanup.
+			releaseBrowserRegistry(conn)
 			conn = nil
 		}
 		// A temporary outage is not permanent loss of the device credentials.
@@ -183,11 +187,15 @@ func (s *BrowserAgentService) monitorBrowserRegistry(ctx context.Context, conn *
 			}
 			continue
 		}
+		// Publish the connection to the monitor before publishing ownership.
+		// If shutdown races this point, the next cancellation path can still
+		// release the exact session that acquired the advisory lock.
+		conn = recovered
 		if !s.publishOwnership(ctx) {
-			discardBrowserRegistry(recovered)
+			releaseBrowserRegistry(conn)
+			conn = nil
 			continue
 		}
-		conn = recovered
 		slog.Info("browser agent gateway ownership recovered")
 	}
 }

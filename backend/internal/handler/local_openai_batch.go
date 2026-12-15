@@ -334,8 +334,36 @@ func dispatchLocalBatch(parent context.Context, router http.Handler, claim local
 	if w.overflow {
 		return localopenai.BatchResult{ErrorCode: "batch_output_limit"}
 	}
-	if !json.Valid(w.body.Bytes()) {
+	if !validLocalBatchResponse(claim.Endpoint, w.status, w.body.Bytes()) {
 		return localopenai.BatchResult{ErrorCode: "invalid_response"}
 	}
 	return localopenai.BatchResult{Status: w.status, RequestID: w.header.Get("X-Client-Request-ID"), Body: append(json.RawMessage(nil), w.body.Bytes()...)}
+}
+
+func validLocalBatchResponse(endpoint string, status int, body []byte) bool {
+	if !localJSONNoDuplicateKeys(body) {
+		return false
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(body, &object); err != nil || object == nil {
+		return false
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return true
+	}
+	var id, kind string
+	if len(object["id"]) == 0 || json.Unmarshal(object["id"], &id) != nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	if len(object["object"]) == 0 || json.Unmarshal(object["object"], &kind) != nil {
+		return false
+	}
+	switch endpoint {
+	case "/v1/responses":
+		return kind == "response"
+	case "/v1/chat/completions":
+		return kind == "chat.completion"
+	default:
+		return false
+	}
 }

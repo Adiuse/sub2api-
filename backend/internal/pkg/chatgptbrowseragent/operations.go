@@ -650,7 +650,7 @@ func consumeJSONValue(decoder *json.Decoder, depth int, nodes *int) error {
 		}
 	case '[':
 		for decoder.More() {
-			if err := consumeJSONValue(decoder); err != nil {
+			if err := consumeJSONValue(decoder, depth+1, nodes); err != nil {
 				return err
 			}
 		}

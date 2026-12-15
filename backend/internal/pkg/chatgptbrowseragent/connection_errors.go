@@ -142,7 +142,12 @@ func DecodeConnectionFrame(payload []byte, target any) error {
 	if !seen["type"] {
 		return unknown(nil)
 	}
-	if err := json.Unmarshal(payload, target); err != nil {
+	strictDecoder := json.NewDecoder(bytes.NewReader(payload))
+	strictDecoder.DisallowUnknownFields()
+	if err := strictDecoder.Decode(target); err != nil {
+		return unknown(err)
+	}
+	if _, err := strictDecoder.Token(); err != io.EOF {
 		return unknown(err)
 	}
 	return nil

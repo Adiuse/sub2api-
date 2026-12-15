@@ -95,3 +95,43 @@ python3 scripts/browser-agent-service-test.py
 | عملیات Contract v1 هم مسیر مثبت و هم منفی داشته باشند | `operationSpecs` و `buildOperationRequest` | OperationID به Method/Path ثابت | `validateOperationRequest` و `validateConversationPayload` | `TestEveryContractV1OperationHasExactPositiveBinding`، `TestContractV1RejectsOperationMethodPathAndBodyConfusion`، `TestConversationPayloadRejectsAmbiguousAndUnsupportedContent` | PASS در کد؛ اجرای Go تأیید نشده |
 
 **مرزبندی وضعیت:** PASS در این جدول یعنی مسیر استاتیکی و آزمون بازگشتی به مخزن اضافه شده‌اند؛ تا زمان اجرای تست‌های Go روی همین head، نتیجهٔ اجرایی تست‌ها PASS اعلام نمی‌شود. آزمون مرورگر واقعی، حساب مجاز ChatGPT، PostgreSQL، Race و بار منابع همچنان پذیرش زنده/زیرساختی هستند و نباید به‌عنوان نقص استاتیکی کد طبقه‌بندی شوند.
+
+
+## ممیزی چهارم — کنترل Producer، Binding، Validator و مسیرهای شکست
+
+مبنای این گزارش: `d780e8c006d4ccbd77f9bbfee5e27070777db60f`. این بخش، اصلاحات بعد از ممیزی Binding برگشت WSS را ثبت می‌کند. «تست افزوده شد» به معنی «تست اجرا و قبول شد» نیست.
+
+| الزام | Producer | Binding | Validator / مصرف‌کننده | آزمون افزوده‌شده | وضعیت |
+|---|---|---|---|---|---|
+| انتخاب Browser Agent پس از شروع درخواست نباید با تغییر Binding به OAuth تبدیل شود | `checkAgentContent` | Snapshot حساب در Context درخواست | `streamChatGPTWebWithAuthRetry` در صورت از دست رفتن مالکیت فقط Browser Agent را اجرا می‌کند و Fail-Closed می‌شود | `TestBrowserAgentBindingSnapshotIsAccountScoped` | اصلاح کد؛ اجرای Go در انتظار |
+| پاسخ WSS فقط برای درخواست معلق همان نشست پذیرفته شود | `remoteScopeFrame` | Agent/Account/Profile/RequestID | تطبیق نشست، UUID و `deliver`؛ شناسه ناشناخته خطای پروتکل است | `TestBrowserAgentResponseFrameRequiresExactSessionScope`، `TestBrowserAgentDeliverRejectsUnknownRequestIDs` | اصلاح کد؛ اجرای Go در انتظار |
+| پاسخ دیررس درخواست لغوشده نباید نشست را زنده نگه دارد یا درخواست دیگری را آلوده کند | مسیر Cancel در `session.execute` | Tombstone محدود و ۳۰ثانیه‌ای زیر همان قفل Pending | حذف اتمیک Tombstone و Waiter پیش از تحویل | `TestBrowserAgentCancelledRequestTombstonesAreBoundedAndExpire` | اصلاح کد؛ اجرای Go در انتظار |
+| پاسخ SSE باید ترتیب و شکل معتبر داشته باشد | Agent.Execute | RequestID و Scope نشست | فقط یک Headers، سپس Chunk؛ نتیجه موفق بدون Headers، Header نامجاز و ErrorCode ناشناخته رد می‌شوند | `TestBrowserAgentResponseFrameRequiresExactSessionScope`، `TestBrowserAgentResultFrameRequiresTerminalShape` | اصلاح کد؛ اجرای Go در انتظار |
+| تمام فریم‌های ورودی WSS باید اندازه محدود داشته باشند | Remote Agent | فیلدهای شناسه، خطا، هویت و بدنه | `validBrowserAgentInboundFrameBounds` در Handshake و اتصال فعال | `TestBrowserAgentInboundFrameBounds` | اصلاح کد؛ اجرای Go در انتظار |
+| خطای پروتکل فعال باید به همان نشست اعلام و اتصال بسته شود | Gateway | Error frame با Agent/Account/Profile همان نشست | Remote آن را به `protocol_incompatible` طبقه‌بندی می‌کند | تست‌های Decoder و Error Classification | اصلاح کد؛ اجرای Go در انتظار |
+| Heartbeat نباید PostgreSQL را با نرخ نامحدود به‌روزرسانی کند | Agent JSON heartbeat | Lease همان Agent | حداقل فاصله ۱۰ثانیه‌ای، کنترل RowsAffected و عدم اتکا به WebSocket Pong برای تمدید Lease | `TestBrowserAgentLeaseRefreshIsThrottled` | اصلاح کد؛ اجرای Go در انتظار |
+| اتصال‌های WSS نباید بدون سقف باز بمانند | درخواست Upgrade | IP معتبر مستقیم یا IP دریافتی از Proxy مورد اعتماد | سقف ۵۱۲ اتصال کل و ۱۶ اتصال برای هر IP | `TestBrowserAgentConnectionLimiterBoundsGlobalAndPerIPSessions` | اصلاح کد؛ اجرای Go در انتظار |
+| پس از شروع آپلود فایل، خطای 401 نباید باعث ارسال مجدد همان Turn شود | ChatGPT Web attachment upload | `AttachmentTurnError` تا پایان Turn | `shouldRetryChatGPTWebUnauthorized` | `TestChatGPTWebAuthRetryDoesNotReplayAttachmentTurns` | اصلاح کد؛ اجرای Go در انتظار |
+| پاسخ SSE بالادست باید سقف کل داشته باشد | ChatGPT Web HTTP client | محدودکننده ۳۲ MiB روی بدنه بازشده | `parseLimitedSSE` | `TestParseLimitedSSEEnforcesTotalResponseLimit` | اصلاح کد؛ اجرای Go در انتظار |
+| Batch فقط پاسخ JSON معتبر و متناسب با Endpoint را موفق تلقی کند | پاسخ داخلی `/v1/responses` یا `/v1/chat/completions` | شناسه و نوع شیء پاسخ | رد آرایه، null، کلید تکراری، ID خالی و Object ناسازگار | `TestLocalBatchResponseValidationRejectsFalseSuccess` | اصلاح کد؛ اجرای Go در انتظار |
+| JSON ورودی در مسیرهای محلی و Contract v1 نباید کلید تکراری یا عمق نامحدود داشته باشد | ورودی API و Batch | ساختار JSON اصلی | Decoderهای سخت‌گیر با سقف عمق و تعداد Node | تست‌های Duplicate Key، Nested Duplicate و Payload منفی | اصلاح کد؛ اجرای Go در انتظار |
+| هر Operation قرارداد باید Binding مثبت و رد مسیرهای نامعتبر داشته باشد | `operationSpecs` | OperationID → Method/Path/Body | `validateOperationRequest` و `validateConversationPayload` | `TestEveryContractV1OperationHasExactPositiveBinding` و تست‌های منفی Contract v1 | اصلاح کد؛ اجرای Go در انتظار |
+
+### وضعیت واقعی پذیرش
+
+- موارد جدول بالا از نظر کد اصلاح شده‌اند و تست‌های متناظر به مخزن اضافه شده‌اند.
+- هیچ‌کدام را تا دریافت نتیجه CI روی همین Commit، «تست اجرایی PASS» اعلام نمی‌کنم.
+- آخرین وضعیت قابل مشاهده در زمان ثبت این گزارش: CI، Browser Agent platforms و Security Scan در وضعیت `queued` بوده‌اند.
+- تا سبز شدن این سه Workflow، بازبینی گزارش خطاهای آن‌ها و اجرای تست‌های باقی‌مانده، وضعیت PR همچنان Draft است.
+
+### مواردی که با ممیزی استاتیکی قابل PASS قطعی نیستند
+
+1. ورود واقعی به `chatgpt.com` و اثبات هویت حساب با پروفایل مرورگر.
+2. سازگاری زنده Endpointهای داخلی و Headerهای پویای موردنیاز ChatGPT Web، از جمله Sentinel در صورت مطالبه سرویس.
+3. اجرای واقعی `/v1/models` و مکالمه Stream در Open WebUI.
+4. لغو درخواست در حین تولید و اثبات رسیدن Cancel به مرورگر.
+5. جداسازی دو حساب واقعی در درخواست‌های هم‌زمان.
+6. اجرای Migrationها و آزمون‌های PostgreSQL، Race و بازیابی پس از قطع اتصال.
+7. سنجش RAM/CPU در تعداد پروفایل‌های مورد پشتیبانی.
+
+این موارد نقص استاتیکی محسوب نمی‌شوند، اما تا انجام آزمون مربوطه، **قبولی عملیاتی ندارند**. محدودیت‌های اعلام‌شده در PR — تک‌Gateway، Linux-only و Contract v1 متنی — نیز همچنان برقرارند.

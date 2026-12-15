@@ -25,11 +25,18 @@ func TestBrowserAgentConnectionLimiterBoundsGlobalAndPerIPSessions(t *testing.T)
 	} else {
 		release()
 	}
+	globalReleases := make([]func(), 0, maxBrowserAgentConnections)
 	for i := 0; i < maxBrowserAgentConnections; i++ {
 		release, ok := limiter.acquire("198.51.100." + strconv.Itoa(i%250+1) + "-" + strconv.Itoa(i))
 		if !ok {
 			t.Fatalf("global connection %d unexpectedly rejected", i)
 		}
+		globalReleases = append(globalReleases, release)
+	}
+	if _, ok := limiter.acquire("203.0.113.1"); ok {
+		t.Fatal("global connection limit was not enforced")
+	}
+	for _, release := range globalReleases {
 		release()
 	}
 }

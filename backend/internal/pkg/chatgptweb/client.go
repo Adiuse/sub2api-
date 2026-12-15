@@ -357,12 +357,12 @@ func parseModels(body []byte) ([]Model, error) {
 
 func modelUnavailable(record map[string]any) bool {
 	for _, key := range []string{"enabled", "available"} {
-		if value, ok := record[key].(bool); ok && !value {
+		if value, present := record[key]; present && value != true {
 			return true
 		}
 	}
 	for _, key := range []string{"disabled", "is_disabled", "hidden", "is_hidden", "internal", "is_internal"} {
-		if value, ok := record[key].(bool); ok && value {
+		if value, present := record[key]; present && value != false {
 			return true
 		}
 	}

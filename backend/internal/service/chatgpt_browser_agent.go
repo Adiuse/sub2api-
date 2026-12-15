@@ -25,6 +25,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 	"github.com/gorilla/websocket"
 )
 
@@ -1549,20 +1550,57 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 		s.mu.RUnlock()
 		return errors.New("browser agent gateway ownership lost")
 	}
-	if !browserSessionAvailable(session) {
+	if !browserSessionAvailable(session) || session.accountID != accountID || session.revoked.Load() {
 		// HasBinding and the session lifecycle own scheduler mutations.
 		// A stale dispatch after Revoke must not recreate a removed block.
 		s.mu.RUnlock()
 		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
 	}
 	s.mu.RUnlock()
+	if operation == chatgptbrowseragent.OperationConversationCreate {
+		// Pin discovery and generation to the same authenticated session. Never
+		// reuse another account's catalog or dispatch after a reconnect.
+		var request struct {
+			Model string `json:"model"`
+		}
+		if !strictjson.Object(body) || json.Unmarshal(body, &request) != nil ||
+			request.Model == "" || strings.TrimSpace(request.Model) != request.Model {
+			return &chatgptweb.UpstreamError{StatusCode: http.StatusBadRequest}
+		}
+		models, err := readBrowserCatalog(ctx, session.execute)
+		if err != nil {
+			return err
+		}
+		s.mu.RLock()
+		current := s.sessions[accountID] == session && !s.ownerLost.Load() && browserSessionAvailable(session) && !session.revoked.Load()
+		s.mu.RUnlock()
+		if !current {
+			return errors.New("browser session changed during model admission")
+		}
+		allowed := false
+		for _, model := range models {
+			if model.ID == request.Model {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return &chatgptweb.UpstreamError{StatusCode: http.StatusBadRequest}
+		}
+	}
 	return session.execute(ctx, operation, body, emit)
 }
 
 func (s *BrowserAgentService) Models(ctx context.Context, accountID int64) ([]chatgptweb.Model, error) {
+	return readBrowserCatalog(ctx, func(ctx context.Context, op chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+		return s.Execute(ctx, accountID, op, body, emit)
+	})
+}
+
+func readBrowserCatalog(ctx context.Context, dispatch func(context.Context, chatgptbrowseragent.OperationID, []byte, func(chatgptbrowseragent.ResponseEvent) error) error) ([]chatgptweb.Model, error) {
 	var body bytes.Buffer
 	status := 0
-	err := s.Execute(ctx, accountID, chatgptbrowseragent.OperationModelsList, nil, func(event chatgptbrowseragent.ResponseEvent) error {
+	err := dispatch(ctx, chatgptbrowseragent.OperationModelsList, nil, func(event chatgptbrowseragent.ResponseEvent) error {
 		if event.Type == "headers" {
 			status = event.Status
 		}
@@ -1577,7 +1615,7 @@ func (s *BrowserAgentService) Models(ctx context.Context, accountID int64) ([]ch
 	if err != nil {
 		return nil, err
 	}
-	if status < 200 || status >= 300 {
+	if status != http.StatusOK {
 		return nil, &chatgptweb.UpstreamError{StatusCode: status}
 	}
 	models, err := chatgptweb.ParseModels(body.Bytes())

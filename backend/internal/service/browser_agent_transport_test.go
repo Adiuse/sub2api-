@@ -373,3 +373,86 @@ func TestBrowserAgentCancellationReleasesBlockedDelivery(t *testing.T) {
 		t.Fatal("unrelated request lost")
 	}
 }
+
+func TestBrowserAgentCatalogAdmissionPinsSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, catalog string
+		replace, pass bool
+	}{
+		{"allowed", `{"models":[{"slug":"fixture"}]}`, false, true},
+		{"different model", `{"models":[{"slug":"other"}]}`, false, false},
+		{"disabled", `{"models":[{"slug":"fixture","enabled":false}]}`, false, false},
+		{"invalid availability", `{"models":[{"slug":"fixture","enabled":"false"}]}`, false, false},
+		{"ambiguous", `{"models":[],"models":[{"slug":"fixture"}]}`, false, false},
+		{"reconnected", `{"models":[{"slug":"fixture"}]}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opened := make(chan *websocket.Conn, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrader := websocket.Upgrader{}
+				socket, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				opened <- socket
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client, resp, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+			session := &browserAgentSession{
+				conn: <-opened, accountID: 42, agentID: "device", profileID: "work",
+				closed: make(chan struct{}), pending: make(map[string]chan browserAgentFrame),
+			}
+			defer session.close()
+			session.ready.Store(true)
+			session.lastBeat.Store(time.Now().UnixNano())
+			svc := &BrowserAgentService{sessions: map[int64]*browserAgentSession{42: session}}
+			done := make(chan error, 1)
+			go func() {
+				done <- svc.Execute(ctx, 42, chatgptbrowseragent.OperationConversationCreate, []byte(`{"model":"fixture"}`), func(chatgptbrowseragent.ResponseEvent) error { return nil })
+			}()
+			deadline, _ := ctx.Deadline()
+			if err := client.SetReadDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			var req browserAgentFrame
+			if err := client.ReadJSON(&req); err != nil || req.OperationID != string(chatgptbrowseragent.OperationModelsList) || req.BodyBase64 != "" {
+				t.Fatalf("first operation was not catalog-only: %v", err)
+			}
+			if tc.replace {
+				svc.mu.Lock()
+				delete(svc.sessions, 42)
+				svc.mu.Unlock()
+			}
+			reply := func(id, data string) {
+				session.deliver(browserAgentFrame{Type: "response", EventType: "headers", RequestID: id, Status: http.StatusOK})
+				session.deliver(browserAgentFrame{Type: "response", EventType: "chunk", RequestID: id, Data: data})
+				session.deliver(browserAgentFrame{Type: "result", RequestID: id})
+			}
+			reply(req.RequestID, tc.catalog)
+			if tc.pass {
+				if err := client.ReadJSON(&req); err != nil || req.OperationID != string(chatgptbrowseragent.OperationConversationCreate) || req.AccountID != 42 {
+					t.Fatalf("authorized generation missing: %v", err)
+				}
+				reply(req.RequestID, "ok")
+			}
+			select {
+			case err := <-done:
+				if (err == nil) != tc.pass || ctx.Err() != nil {
+					t.Fatalf("unexpected admission outcome: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("model admission stalled or dispatched a disallowed request")
+			}
+		})
+	}
+}

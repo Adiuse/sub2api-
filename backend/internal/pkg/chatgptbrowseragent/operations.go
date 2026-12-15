@@ -600,7 +600,8 @@ func validateConversationPayload(body []byte) error {
 func rejectDuplicateJSONKeys(body []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
-	if err := consumeJSONValue(decoder); err != nil {
+	nodes := 0
+	if err := consumeJSONValue(decoder, 0, &nodes); err != nil {
 		return errors.New("conversation operation payload contains invalid or duplicate JSON keys")
 	}
 	if _, err := decoder.Token(); err != io.EOF {
@@ -609,7 +610,11 @@ func rejectDuplicateJSONKeys(body []byte) error {
 	return nil
 }
 
-func consumeJSONValue(decoder *json.Decoder) error {
+func consumeJSONValue(decoder *json.Decoder, depth int, nodes *int) error {
+	*nodes = *nodes + 1
+	if depth > 64 || *nodes > 100000 {
+		return errors.New("JSON complexity limit")
+	}
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -635,7 +640,7 @@ func consumeJSONValue(decoder *json.Decoder) error {
 				return errors.New("duplicate JSON object key")
 			}
 			seen[normalized] = struct{}{}
-			if err := consumeJSONValue(decoder); err != nil {
+			if err := consumeJSONValue(decoder, depth+1, nodes); err != nil {
 				return err
 			}
 		}

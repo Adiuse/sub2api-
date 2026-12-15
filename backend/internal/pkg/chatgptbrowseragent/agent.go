@@ -27,6 +27,7 @@ const (
 	chatGPTOrigin                = "https://chatgpt.com"
 	chatGPTURL                   = chatGPTOrigin + "/"
 	bindingName                  = "__sub2apiAgentEmit"
+	agentWorldName               = "sub2api-browser-agent"
 	maxRequestBodyBytes          = 16 << 20
 	maxRequestHeader             = 64 << 10
 	maxConcurrentBrowserRequests = 4
@@ -108,8 +109,9 @@ type wireEvent struct {
 }
 
 type requestWaiter struct {
-	events chan wireEvent
-	done   chan struct{}
+	events    chan wireEvent
+	done      chan struct{}
+	contextID int64
 }
 
 type Agent struct {
@@ -479,7 +481,9 @@ func (a *Agent) createPageTarget(ctx context.Context, hidden bool) (string, erro
 		return "", err
 	}
 	if hidden {
-		if err := a.cdp.command(ctx, session, "Runtime.addBinding", map[string]any{"name": bindingName}, nil); err != nil {
+		if err := a.cdp.command(ctx, session, "Runtime.addBinding", map[string]any{
+			"name": bindingName, "executionContextName": agentWorldName,
+		}, nil); err != nil {
 			return "", fmt.Errorf("install browser fetch event binding: %w", err)
 		}
 	}
@@ -622,8 +626,9 @@ func (a *Agent) dispatchEvents() {
 			continue
 		}
 		var params struct {
-			Name    string `json:"name"`
-			Payload string `json:"payload"`
+			Name               string `json:"name"`
+			Payload            string `json:"payload"`
+			ExecutionContextID int64  `json:"executionContextId"`
 		}
 		if err := json.Unmarshal(message.Params, &params); err != nil || params.Name != bindingName {
 			continue
@@ -635,7 +640,7 @@ func (a *Agent) dispatchEvents() {
 		a.requestsMu.RLock()
 		waiter := a.requests[event.RequestID]
 		a.requestsMu.RUnlock()
-		if waiter == nil {
+		if waiter == nil || params.ExecutionContextID == 0 || params.ExecutionContextID != waiter.contextID {
 			continue
 		}
 		select {
@@ -679,11 +684,15 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 	if err := a.ensureChatGPTOrigin(ctx); err != nil {
 		return err
 	}
+	contextID, err := a.createAgentExecutionContext(ctx)
+	if err != nil {
+		return err
+	}
 	requestID, err := randomID()
 	if err != nil {
 		return err
 	}
-	waiter := &requestWaiter{events: make(chan wireEvent, 32), done: make(chan struct{})}
+	waiter := &requestWaiter{events: make(chan wireEvent, 32), done: make(chan struct{}), contextID: contextID}
 	a.requestsMu.Lock()
 	a.requests[requestID] = waiter
 	a.requestsMu.Unlock()
@@ -715,6 +724,7 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 		}
 		err := a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
 			"expression":    fetchExpression(string(quotedInput)),
+			"contextId":     contextID,
 			"awaitPromise":  true,
 			"returnByValue": true,
 			"userGesture":   true,
@@ -737,13 +747,13 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 			switch event.Type {
 			case "headers":
 				if err := emit(ResponseEvent{Type: event.Type, Status: event.Status, Headers: filterResponseHeaders(event.Headers)}); err != nil {
-					a.abortFetch(requestID)
+					a.abortFetch(requestID, contextID)
 					return err
 				}
 			case "chunk":
 				if event.Data != "" {
 					if err := emit(ResponseEvent{Type: event.Type, Data: event.Data}); err != nil {
-						a.abortFetch(requestID)
+						a.abortFetch(requestID, contextID)
 						return err
 					}
 				}
@@ -764,7 +774,7 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 				return err
 			}
 		case <-ctx.Done():
-			a.abortFetch(requestID)
+			a.abortFetch(requestID, contextID)
 			return ctx.Err()
 		case <-a.done:
 			return errors.New("browser process exited")
@@ -772,6 +782,34 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 			return errors.New("browser debugging connection closed")
 		}
 	}
+}
+
+func (a *Agent) createAgentExecutionContext(ctx context.Context) (int64, error) {
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if err := a.cdp.command(ctx, a.hiddenSession, "Page.getFrameTree", map[string]any{}, &tree); err != nil {
+		return 0, fmt.Errorf("resolve ChatGPT main frame for isolated Agent execution: %w", err)
+	}
+	if tree.FrameTree.Frame.ID == "" {
+		return 0, errors.New("ChatGPT main frame is unavailable for isolated Agent execution")
+	}
+	var world struct {
+		ExecutionContextID int64 `json:"executionContextId"`
+	}
+	if err := a.cdp.command(ctx, a.hiddenSession, "Page.createIsolatedWorld", map[string]any{
+		"frameId": tree.FrameTree.Frame.ID, "worldName": agentWorldName, "grantUniveralAccess": false,
+	}, &world); err != nil {
+		return 0, fmt.Errorf("create isolated Browser Agent execution world: %w", err)
+	}
+	if world.ExecutionContextID <= 0 {
+		return 0, errors.New("browser returned an invalid isolated execution context")
+	}
+	return world.ExecutionContextID, nil
 }
 
 func fetchExpression(quotedInput string) string {
@@ -862,7 +900,7 @@ try {
 })()`
 }
 
-func (a *Agent) abortFetch(requestID string) {
+func (a *Agent) abortFetch(requestID string, contextID int64) {
 	if a == nil || a.cdp == nil || a.hiddenSession == "" {
 		return
 	}
@@ -874,6 +912,7 @@ func (a *Agent) abortFetch(requestID string) {
 	defer cancel()
 	_ = a.cdp.command(ctx, a.hiddenSession, "Runtime.evaluate", map[string]any{
 		"expression":    `globalThis.__sub2apiAgentRequests?.get(` + string(encoded) + `)?.abort()`,
+		"contextId":     contextID,
 		"returnByValue": true,
 	}, nil)
 }

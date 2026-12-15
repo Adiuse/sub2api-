@@ -444,7 +444,7 @@ func remoteHandshakeError(frame remoteFrame) error {
 // Once a session is bound, the error producer must identify that exact scope.
 // Missing or conflicting scope cannot trigger permanent credential deletion.
 func remoteActiveError(frame, welcome remoteFrame) error {
-	if !remoteFrameMatchesScope(frame, welcome) {
+	if frame.Protocol != welcome.Protocol || welcome.Protocol != BindingProtocol || !remoteFrameMatchesScope(frame, welcome) {
 		return NewConnectionError(CodeUnknown, nil, 0)
 	}
 	return remoteHandshakeError(frame)

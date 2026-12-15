@@ -287,6 +287,11 @@ func TestActiveErrorValidationPrecedesMutation(t *testing.T) {
 			t.Fatal("invalid scope mutated readiness or identity")
 		}
 		bad.AccountID = welcome.AccountID
+		bad.Protocol = BindingProtocol - 1
+		if got := ClassifyConnectionError(applyRemoteActiveError(bad, welcome, health, func() { invalidations++ }), CodeUnknown); got.Code != CodeUnknown || invalidations != 0 || health.readyAt.Load() == 0 {
+			t.Fatal("wrong-protocol identity error mutated readiness")
+		}
+		bad.Protocol = BindingProtocol
 		if got := ClassifyConnectionError(applyRemoteActiveError(bad, welcome, health, func() { invalidations++ }), CodeUnknown); string(got.Code) != code || invalidations != 1 || health.readyAt.Load() != 0 {
 			t.Fatal("valid identity error did not suspend readiness")
 		}

@@ -738,7 +738,8 @@ func validateBrowserAgentCredentialReceipt(frame browserAgentFrame, agentID stri
 func browserAgentConnectionErrorFrame(err error) browserAgentFrame {
 	classified := chatgptbrowseragent.ClassifyConnectionError(err, chatgptbrowseragent.CodeRetryable)
 	return browserAgentFrame{
-		Type: "error", ErrorCode: string(classified.Code), Error: "browser agent connection unavailable",
+		Type: "error", Protocol: chatgptbrowseragent.BindingProtocol,
+		ErrorCode: string(classified.Code), Error: "browser agent connection unavailable",
 		RetryAfterMS: classified.RetryAfter.Milliseconds(),
 	}
 }

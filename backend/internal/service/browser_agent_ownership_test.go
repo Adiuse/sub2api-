@@ -73,8 +73,8 @@ func TestBrowserAgentGatewayErrorProducer(t *testing.T) {
 	} {
 		err := chatgptbrowseragent.NewConnectionError(code, cause, 3*time.Second)
 		frame := browserAgentConnectionErrorFrame(err)
-		if frame.Type != "error" || frame.ErrorCode != string(code) || frame.RetryAfterMS != 3000 ||
-			frame.Error == cause.Error() {
+		if frame.Type != "error" || frame.Protocol != chatgptbrowseragent.BindingProtocol ||
+			frame.ErrorCode != string(code) || frame.RetryAfterMS != 3000 || frame.Error == cause.Error() {
 			t.Fatalf("incorrect producer frame for %s", code)
 		}
 	}

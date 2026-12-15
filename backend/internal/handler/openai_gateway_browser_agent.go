@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
@@ -16,6 +17,77 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+const (
+	maxBrowserAgentConnections = 512
+	maxBrowserAgentConnectionsPerIP = 16
+)
+
+type browserAgentConnectionLimiter struct {
+	mu     sync.Mutex
+	active int
+	byIP   map[string]int
+}
+
+func newBrowserAgentConnectionLimiter() *browserAgentConnectionLimiter {
+	return &browserAgentConnectionLimiter{byIP: make(map[string]int)}
+}
+
+func (l *browserAgentConnectionLimiter) acquire(ip string) (func(), bool) {
+	if l == nil {
+		return nil, false
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+	l.mu.Lock()
+	if l.active >= maxBrowserAgentConnections || l.byIP[ip] >= maxBrowserAgentConnectionsPerIP {
+		l.mu.Unlock()
+		return nil, false
+	}
+	l.active++
+	l.byIP[ip]++
+	l.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.active--
+			l.byIP[ip]--
+			if l.byIP[ip] <= 0 {
+				delete(l.byIP, ip)
+			}
+			l.mu.Unlock()
+		})
+	}, true
+}
+
+var browserAgentConnections = newBrowserAgentConnectionLimiter()
+
+func browserAgentConnectionIP(request *http.Request, cfg *config.Config) string {
+	if request == nil {
+		return "unknown"
+	}
+	if browserAgentTrustedProxy(request, cfg) {
+		forwarded := strings.Split(request.Header.Get("X-Forwarded-For"), ",")
+		if len(forwarded) > 0 {
+			if ip := net.ParseIP(strings.TrimSpace(forwarded[0])); ip != nil {
+				return ip.String()
+			}
+		}
+		if ip := net.ParseIP(strings.TrimSpace(request.Header.Get("X-Real-IP"))); ip != nil {
+			return ip.String()
+		}
+	}
+	host, _, err := net.SplitHostPort(request.RemoteAddr)
+	if err != nil {
+		host = strings.Trim(request.RemoteAddr, "[]")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return "unknown"
+}
 
 var browserAgentUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
@@ -204,6 +276,13 @@ func (h *OpenAIGatewayHandler) BrowserAgentConnect(c *gin.Context) {
 			return
 		}
 	}
+	releaseConnection, allowed := browserAgentConnections.acquire(browserAgentConnectionIP(c.Request, h.cfg))
+	if !allowed {
+		c.Header("Retry-After", "5")
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many Browser Agent connections"})
+		return
+	}
+	defer releaseConnection()
 	conn, err := browserAgentUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return

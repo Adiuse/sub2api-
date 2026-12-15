@@ -2,8 +2,37 @@ package handler
 
 import (
 	"net/http/httptest"
+	"strconv"
 	"testing"
 )
+
+func TestBrowserAgentConnectionLimiterBoundsGlobalAndPerIPSessions(t *testing.T) {
+	limiter := newBrowserAgentConnectionLimiter()
+	releases := make([]func(), 0, maxBrowserAgentConnectionsPerIP)
+	for i := 0; i < maxBrowserAgentConnectionsPerIP; i++ {
+		release, ok := limiter.acquire("192.0.2.10")
+		if !ok {
+			t.Fatalf("connection %d unexpectedly rejected", i)
+		}
+		releases = append(releases, release)
+	}
+	if _, ok := limiter.acquire("192.0.2.10"); ok {
+		t.Fatal("per-IP connection limit was not enforced")
+	}
+	releases[0]()
+	if release, ok := limiter.acquire("192.0.2.10"); !ok {
+		t.Fatal("released per-IP slot was not reusable")
+	} else {
+		release()
+	}
+	for i := 0; i < maxBrowserAgentConnections; i++ {
+		release, ok := limiter.acquire("198.51.100." + strconv.Itoa(i%250+1) + "-" + strconv.Itoa(i))
+		if !ok {
+			t.Fatalf("global connection %d unexpectedly rejected", i)
+		}
+		release()
+	}
+}
 
 func TestBrowserAgentOrigin(t *testing.T) {
 	req := httptest.NewRequest("GET", "https://gateway.example/browser-agent/connect", nil)

@@ -15,11 +15,11 @@ import (
 )
 
 type identityCDPFixture struct {
-	mu             sync.Mutex
-	sessionID      string
-	profileID      string
-	sessionReads   int
-	profileReads   int
+	mu           sync.Mutex
+	sessionID    string
+	profileID    string
+	sessionReads int
+	profileReads int
 }
 
 func (f *identityCDPFixture) identityFor(operation OperationID) string {
@@ -49,7 +49,7 @@ func (f *identityCDPFixture) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	for {
 		_, payload, err := conn.ReadMessage()
 		if err != nil {

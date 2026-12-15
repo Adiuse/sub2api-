@@ -640,7 +640,7 @@ func (a *Agent) dispatchEvents() {
 		a.requestsMu.RLock()
 		waiter := a.requests[event.RequestID]
 		a.requestsMu.RUnlock()
-		if waiter == nil || params.ExecutionContextID == 0 || params.ExecutionContextID != waiter.contextID {
+		if waiter == nil || !matchesAgentExecutionContext(waiter.contextID, params.ExecutionContextID) {
 			continue
 		}
 		select {
@@ -782,6 +782,10 @@ func (a *Agent) fetch(ctx context.Context, request browserRequest, emit func(Res
 			return errors.New("browser debugging connection closed")
 		}
 	}
+}
+
+func matchesAgentExecutionContext(expected, actual int64) bool {
+	return expected > 0 && actual > 0 && expected == actual
 }
 
 func (a *Agent) createAgentExecutionContext(ctx context.Context) (int64, error) {

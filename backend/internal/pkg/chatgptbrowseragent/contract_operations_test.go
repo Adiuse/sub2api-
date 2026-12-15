@@ -106,7 +106,7 @@ func TestContractV1RejectsOperationMethodPathAndBodyConfusion(t *testing.T) {
 
 func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) {
 	valid := string(validContractV1Conversation())
-	messageStart := strings.Index(valid, \`"messages":[\`) + len(\`"messages":[\`)
+	messageStart := strings.Index(valid, `"messages":[`) + len(`"messages":[`)
 	messageEnd := strings.Index(valid[messageStart:], "],\n\t\t\"parent_message_id\"") + messageStart
 	if messageEnd < messageStart {
 		t.Fatal("could not locate message array boundary in valid fixture")
@@ -117,13 +117,13 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 		name string
 		body string
 	}{
-		{"duplicate top-level key", strings.Replace(valid, \`"action":"next",\`, \`"action":"next","action":"next",\`, 1)},
-		{"unknown field", strings.Replace(valid, \`"action":"next",\`, \`"action":"next","unexpected":true,\`, 1)},
-		{"tool role", strings.Replace(valid, \`"role":"user"\`, \`"role":"tool"\`, 1)},
-		{"non-text content", strings.Replace(valid, \`"content_type":"text"\`, \`"content_type":"image"\`, 1)},
-		{"multiple content parts", strings.Replace(valid, \`"parts":["hello"]\`, \`"parts":["hello","world"]\`, 1)},
-		{"invalid timezone", strings.Replace(valid, \`"timezone":"UTC"\`, \`"timezone":"Invalid/Zone"\`, 1)},
-		{"history not disabled", strings.Replace(valid, \`"history_and_training_disabled":true\`, \`"history_and_training_disabled":false\`, 1)},
+		{"duplicate top-level key", strings.Replace(valid, `"action":"next",`, `"action":"next","action":"next",`, 1)},
+		{"unknown field", strings.Replace(valid, `"action":"next",`, `"action":"next","unexpected":true,`, 1)},
+		{"tool role", strings.Replace(valid, `"role":"user"`, `"role":"tool"`, 1)},
+		{"non-text content", strings.Replace(valid, `"content_type":"text"`, `"content_type":"image"`, 1)},
+		{"multiple content parts", strings.Replace(valid, `"parts":["hello"]`, `"parts":["hello","world"]`, 1)},
+		{"invalid timezone", strings.Replace(valid, `"timezone":"UTC"`, `"timezone":"Invalid/Zone"`, 1)},
+		{"history not disabled", strings.Replace(valid, `"history_and_training_disabled":true`, `"history_and_training_disabled":false`, 1)},
 		{"duplicate message id", duplicateMessage},
 	}
 	for _, tc := range cases {

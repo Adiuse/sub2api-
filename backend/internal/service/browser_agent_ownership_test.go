@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,6 +116,12 @@ func TestBrowserAgentGatewayErrorProducer(t *testing.T) {
 
 func TestBrowserAgentStaleSessionCannotMutate(t *testing.T) {
 	svc := NewBrowserAgentService(nil, nil, nil)
+	ownerCtx, cancelOwner := context.WithCancel(t.Context())
+	defer cancelOwner()
+	if !svc.publishOwnership(ownerCtx) {
+		t.Fatal("test gateway ownership could not be published")
+	}
+
 	old := &browserAgentSession{accountID: 42}
 	current := &browserAgentSession{accountID: 42}
 	svc.sessions[42] = current
@@ -127,7 +134,21 @@ func TestBrowserAgentStaleSessionCannotMutate(t *testing.T) {
 	if svc.acceptIdentity(t.Context(), old, browserAgentFrame{}) == nil || svc.suspendIdentity(t.Context(), old, browserAgentFrame{}) == nil {
 		t.Fatal("old session changed identity")
 	}
+
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseMutation := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	waitForMutation := func() bool {
+		select {
+		case <-finished:
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}
+
 	go func() {
 		_ = svc.withCurrentBrowserSession(current, func() error {
 			close(entered)
@@ -136,15 +157,29 @@ func TestBrowserAgentStaleSessionCannotMutate(t *testing.T) {
 		})
 		close(finished)
 	}()
-	<-entered
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		releaseMutation()
+		if !waitForMutation() {
+			t.Error("mutation goroutine did not stop after releasing its test barrier")
+		}
+		t.Fatal("timed out waiting for the current-session mutation to enter")
+	}
 	if svc.mu.TryLock() {
 		svc.mu.Unlock()
-		close(release)
-		<-finished
+		releaseMutation()
+		if !waitForMutation() {
+			t.Error("mutation goroutine did not stop after releasing its test barrier")
+		}
 		t.Fatal("replacement can race an in-flight mutation")
 	}
-	close(release)
-	<-finished
+	releaseMutation()
+	if !waitForMutation() {
+		t.Fatal("timed out waiting for the current-session mutation to finish")
+	}
+
 	svc.mu.Lock()
 	delete(svc.sessions, 42)
 	svc.mu.Unlock()

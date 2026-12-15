@@ -41,3 +41,14 @@ func TestMalformedConnectionFrameIsTerminalProtocolIncompatibility(t *testing.T)
 		t.Fatalf("malformed protocol frame was not classified as terminal incompatibility: %v", err)
 	}
 }
+
+func TestRemoteFrameRequiresNonEmptyType(t *testing.T) {
+	if err := validateRemoteFrameType(remoteFrame{Type: "heartbeat"}); err != nil {
+		t.Fatalf("valid frame type rejected: %v", err)
+	}
+	err := validateRemoteFrameType(remoteFrame{})
+	var connectionErr *ConnectionError
+	if !errors.As(err, &connectionErr) || connectionErr.Code != CodeProtocolIncompatible {
+		t.Fatalf("empty frame type was not terminal protocol incompatibility: %v", err)
+	}
+}

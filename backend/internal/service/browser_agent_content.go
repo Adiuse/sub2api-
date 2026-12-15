@@ -50,13 +50,19 @@ func agentTextOnly(body []byte) bool {
 				}
 			}
 		case json.Delim('{'):
+			seen := make(map[string]bool)
 			for d.More() {
 				field, err := d.Token()
 				key, ok := field.(string)
 				if err != nil || !ok {
 					return false
 				}
-				switch strings.ToLower(key) {
+				key = strings.ToLower(key)
+				if seen[key] {
+					return false
+				}
+				seen[key] = true
+				switch key {
 				case "tools", "functions", "tool_calls", "attachments":
 					var entries []json.RawMessage
 					if d.Decode(&entries) != nil || len(entries) != 0 {

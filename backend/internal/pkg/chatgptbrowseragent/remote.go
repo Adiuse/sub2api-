@@ -438,6 +438,9 @@ func randomHex(count int) (string, error) {
 }
 
 func remoteHandshakeError(frame remoteFrame) error {
+	if frame.Type != "error" || frame.Protocol != BindingProtocol {
+		return NewConnectionError(CodeUnknown, errRemoteProtocol, 0)
+	}
 	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
 

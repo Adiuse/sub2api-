@@ -107,19 +107,27 @@ func TestGenericFetchIsDisabled(t *testing.T) {
 }
 
 func TestRemoteHandshakeErrorClassification(t *testing.T) {
-	terminal := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: "credential_rejected", Error: "device credential rejected"})
+	terminal := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: "credential_rejected", Error: "device credential rejected"})
 	if !errors.Is(terminal, errRemoteCredentialRejected) {
 		t.Fatalf("credential rejection should be terminal: %v", terminal)
 	}
 
-	transient := remoteHandshakeError(remoteFrame{Type: "error", ErrorCode: "retryable", Error: "temporary database failure"})
+	transient := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: "retryable", Error: "temporary database failure"})
 	if errors.Is(transient, errRemoteCredentialRejected) {
 		t.Fatalf("transient handshake failures must remain reconnectable: %v", transient)
 	}
 
-	legacy := remoteHandshakeError(remoteFrame{Type: "error", Error: "legacy server rejection"})
+	legacy := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, Error: "legacy server rejection"})
 	if !errors.Is(legacy, errRemoteUnknown) {
 		t.Fatalf("unknown errors must preserve credentials: %v", legacy)
+	}
+	for _, bad := range []remoteFrame{
+		{Type: "error", Protocol: BindingProtocol - 1, ErrorCode: CodeCredentialRejected},
+		{Type: "welcome", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected},
+	} {
+		if got := remoteHandshakeError(bad); errors.Is(got, errRemoteCredentialRejected) || ClassifyConnectionError(got, CodeUnknown).Code != CodeUnknown {
+			t.Fatalf("untrusted handshake error was classified as credential rejection: %#v", bad)
+		}
 	}
 }
 

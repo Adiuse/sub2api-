@@ -1,0 +1,30 @@
+package chatgptbrowseragent
+
+import "testing"
+
+func TestDecodeConnectionFrameRejectsUnknownAndAmbiguousFields(t *testing.T) {
+	valid := `{"type":"heartbeat","agent_id":"agent-1","account_id":42,"profile_id":"work"}`
+	var frame remoteFrame
+	if err := DecodeConnectionFrame([]byte(valid), &frame); err != nil {
+		t.Fatalf("valid known frame rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"unknown top-level field", `{"type":"heartbeat","unexpected":true}`},
+		{"unknown nested field", `{"type":"identity","identity":{"id":"user-1","unexpected":"secret"}}`},
+		{"case-folded duplicate", `{"type":"heartbeat","TYPE":"pong"}`},
+		{"trailing JSON object", `{"type":"heartbeat"}{}`},
+		{"non-object frame", `["heartbeat"]`},
+		{"missing type", `{"agent_id":"agent-1"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got remoteFrame
+			if err := DecodeConnectionFrame([]byte(tc.body), &got); err == nil {
+				t.Fatal("invalid protocol frame was accepted")
+			}
+		})
+	}
+}

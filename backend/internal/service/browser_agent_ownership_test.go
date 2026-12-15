@@ -12,6 +12,19 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 )
 
+func TestBrowserAgentLeaseRefreshIsThrottled(t *testing.T) {
+	now := time.Now()
+	if !browserAgentLeaseRefreshDue(0, now) {
+		t.Fatal("first lease refresh should be due")
+	}
+	if browserAgentLeaseRefreshDue(now.Add(-5*time.Second).UnixNano(), now) {
+		t.Fatal("lease refresh inside the throttle window should be skipped")
+	}
+	if !browserAgentLeaseRefreshDue(now.Add(-browserAgentLeaseRefreshMinInterval).UnixNano(), now) {
+		t.Fatal("lease refresh at the interval boundary should be due")
+	}
+}
+
 func TestBrowserAgentServiceStartsFencedBeforeRegistryOwnership(t *testing.T) {
 	s := NewBrowserAgentService(nil, nil, make([]byte, 32))
 	if _, _, err := s.beginOwnershipUse(t.Context()); err == nil {

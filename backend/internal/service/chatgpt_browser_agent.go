@@ -1237,7 +1237,7 @@ func validBrowserAgentRequestFrame(frame browserAgentFrame) bool {
 		return false
 	}
 	if frame.EventType == "headers" {
-		if frame.Status < 100 || frame.Status > 599 || len(frame.Data) != 0 || len(frame.Headers) > 8 {
+		if frame.Status < 200 || frame.Status > 599 || len(frame.Data) != 0 || len(frame.Headers) > 8 {
 			return false
 		}
 		for name, value := range frame.Headers {

@@ -13,21 +13,45 @@ import (
 
 // Reject unsupported content before local compatibility conversion, file resolution
 // or billing. Only bound accounts are subject to the Agent V1 contract.
-func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Context, account *Account, body []byte) error {
+type browserAgentBindingContextKey struct{}
+
+func withBrowserAgentBinding(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, browserAgentBindingContextKey{}, accountID)
+}
+
+func browserAgentBindingFromContext(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	accountID, ok := ctx.Value(browserAgentBindingContextKey{}).(int64)
+	return accountID, ok && accountID > 0
+}
+
+func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Context, account *Account, body []byte) (context.Context, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s == nil || s.browserAgentService == nil || account == nil {
-		return nil
+		return ctx, false, nil
 	}
 	bound, err := s.browserAgentService.HasBinding(ctx, account.ID)
 	if err != nil {
 		writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Browser Agent binding unavailable")
-		return err
+		return ctx, false, err
 	}
-	if bound && !agentTextOnly(body) {
+	if !bound {
+		return ctx, false, nil
+	}
+	ctx = withBrowserAgentBinding(ctx, account.ID)
+	if !agentTextOnly(body) {
 		const message = "Browser Agent v1 accepts text only. Files, images, audio, video and tools are unsupported."
 		writeChatGPTWebClientError(c, http.StatusBadRequest, message)
-		return errors.New(strings.TrimSuffix(message, "."))
+		return ctx, true, errors.New(strings.TrimSuffix(message, "."))
 	}
-	return nil
+	return ctx, true, nil
 }
 
 func agentTextOnly(body []byte) bool {

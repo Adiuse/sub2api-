@@ -134,6 +134,8 @@ func TestLocalStoredResponseStreamRejectsInvalidTerminalSequences(t *testing.T) 
 		{"truncated terminal", strings.TrimSuffix(localResponseTerminalFrame, "\n\n"), "invalid_terminal_sequence"},
 		{"late error", localResponseTerminalFrame + lateError, "upstream_failure"},
 		{"early error", lateError + localResponseTerminalFrame, "upstream_failure"},
+		{"terminal labeled as delta", strings.Replace(localResponseTerminalFrame, "event: response.completed", "event: response.output_text.delta", 1), "invalid_terminal_sequence"},
+		{"delta after terminal", localResponseTerminalFrame + localResponseDeltaFrame, "invalid_terminal_sequence"},
 		{"duplicate terminal", localResponseTerminalFrame + localResponseTerminalFrame, "invalid_terminal_sequence"},
 		{"mismatched response status", strings.Replace(localResponseTerminalFrame, `"status":"completed"`, `"status":"failed"`, 1), "invalid_terminal_response"},
 		{"mismatched envelope type", strings.Replace(localResponseTerminalFrame, `"type":"response.completed"`, `"type":"response.failed"`, 1), "invalid_terminal_sequence"},

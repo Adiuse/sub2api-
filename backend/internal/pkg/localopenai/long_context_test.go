@@ -42,6 +42,12 @@ func TestLocalLongContextRejectsIncompleteOutput(t *testing.T) {
 		valid          bool
 	}{
 		{"/v1/responses", `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"result"}]}]}`, true},
+		{"/v1/responses", `{"status":"completed","output":[{"type":"message","status":"incomplete","content":[{"type":"output_text","text":"partial"}]}]}`, false},
+		{"/v1/responses", `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"partial"},{"type":"refusal"}]}]}`, false},
+		{"/v1/responses", `{"status":"completed","output":[{"type":"function_call"},{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}`, false},
+		{"/v1/responses", `{"status":"completed","output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"result"}]}]}`, true},
+		{"/v1/chat/completions", `{"choices":[{"finish_reason":"stop","message":{"content":"partial","refusal":"denied"}}]}`, false},
+		{"/v1/chat/completions", `{"choices":[{"finish_reason":"stop","message":{"content":"partial","tool_calls":[{}]}}]}`, false},
 		{"/v1/responses", `{"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}`, false},
 		{"/v1/chat/completions", `{"choices":[{"finish_reason":"stop","message":{"content":"result"}}]}`, true},
 		{"/v1/chat/completions", `{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}`, false},

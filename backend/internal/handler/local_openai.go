@@ -56,13 +56,14 @@ func localOwner(c *gin.Context) (localopenai.Owner, bool) {
 }
 
 func localDecode(c *gin.Context, v any) error {
-	d := json.NewDecoder(io.LimitReader(c.Request.Body, localopenai.MaxMetadataBytes+1))
+	limited := &io.LimitedReader{R: c.Request.Body, N: localopenai.MaxMetadataBytes + 1}
+	d := json.NewDecoder(limited)
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		return localopenai.ErrInvalid
 	}
 	var extra any
-	if d.Decode(&extra) != io.EOF {
+	if d.Decode(&extra) != io.EOF || limited.N == 0 {
 		return localopenai.ErrInvalid
 	}
 	return nil

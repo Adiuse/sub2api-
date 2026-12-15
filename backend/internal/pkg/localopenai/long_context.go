@@ -119,11 +119,16 @@ func chunkResultText(endpoint string, line []byte) (string, error) {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content string `json:"content"`
+				Content      string            `json:"content"`
+				Refusal      string            `json:"refusal"`
+				ToolCalls    []json.RawMessage `json:"tool_calls"`
+				FunctionCall *json.RawMessage  `json:"function_call"`
+				Audio        *json.RawMessage  `json:"audio"`
 			} `json:"message"`
 		} `json:"choices"`
 		Output []struct {
 			Type    string `json:"type"`
+			Status  string `json:"status"`
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -138,20 +143,32 @@ func chunkResultText(endpoint string, line []byte) (string, error) {
 		if len(output.Choices) != 1 || output.Choices[0].FinishReason != "stop" || strings.TrimSpace(output.Choices[0].Message.Content) == "" {
 			return "", ErrInvalid
 		}
-		return output.Choices[0].Message.Content, nil
+		msg := output.Choices[0].Message
+		if msg.Refusal != "" || len(msg.ToolCalls) != 0 || msg.FunctionCall != nil || msg.Audio != nil {
+			return "", ErrInvalid
+		}
+		return msg.Content, nil
 	case "/v1/responses":
 		if output.Status != "completed" {
 			return "", ErrInvalid
 		}
 		var text strings.Builder
 		for _, item := range output.Output {
-			if item.Type == "message" {
-				for _, p := range item.Content {
-					if p.Type == "output_text" {
-						_, _ = text.WriteString(p.Text)
-						_ = text.WriteByte('\n')
-					}
+			if item.Status != "" && item.Status != "completed" {
+				return "", ErrInvalid
+			}
+			if item.Type == "reasoning" {
+				continue
+			}
+			if item.Type != "message" || len(item.Content) == 0 {
+				return "", ErrInvalid
+			}
+			for _, p := range item.Content {
+				if p.Type != "output_text" {
+					return "", ErrInvalid
 				}
+				_, _ = text.WriteString(p.Text)
+				_ = text.WriteByte('\n')
 			}
 		}
 		if strings.TrimSpace(text.String()) == "" {

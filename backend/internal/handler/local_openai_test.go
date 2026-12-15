@@ -26,6 +26,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLocalDecodeMetadataBoundary(t *testing.T) {
+	body := "{}" + strings.Repeat(" ", localopenai.MaxMetadataBytes-2)
+	for _, suffix := range []string{"", " ", " {}"} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body+suffix))
+		var value struct{}
+		if suffix == "" {
+			require.NoError(t, localDecode(c, &value))
+		} else {
+			require.ErrorIs(t, localDecode(c, &value), localopenai.ErrInvalid)
+		}
+	}
+}
+
 func TestLocalUploadAssembly(t *testing.T) {
 	u := localUpload{Status: "pending", Bytes: 6, Parts: []localUploadPart{
 		{ID: "a", Offset: 0, Bytes: 3}, {ID: "b", Offset: 3, Bytes: 3},

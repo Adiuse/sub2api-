@@ -6,7 +6,7 @@ assert.ok(process.env.STAGING_KEY && !base.username && !base.password)
 const headers = {Authorization: 'Bearer '+process.env.STAGING_KEY, 'Content-Type':'application/json'}
 async function call(path, body, signal, auth=headers) {
   return fetch(base.href.replace(/\/$/,'')+path, {
-    headers:auth, redirect:'error', method:body?'POST':'GET',
+    headers:{...auth, 'X-ChatGPT-Web-Models':'true', 'X-ChatGPT-Web-Transport':'true'}, redirect:'error', method:body?'POST':'GET',
     body:body && JSON.stringify(body), signal:signal || AbortSignal.timeout(60000)
   })
 }
@@ -25,14 +25,33 @@ for (const cancel of [false,true]) {
   const res = await call('/chat/completions',{...input,stream:true},AbortSignal.any([controller.signal,AbortSignal.timeout(60000)]))
   assert.equal(res.status,200)
   assert.match(res.headers.get('content-type'),/^text\/event-stream/)
-  let seen = ''
+  let pending = ''
+  let textSeen = false
+  let done = false
   for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
-    seen += chunk
-    if (cancel && seen.includes('data:')) {
+    pending += chunk
+    const frames = pending.split(/\r?\n\r?\n/)
+    pending = frames.pop()
+    for (const frame of frames) {
+      const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+      if (!data) continue
+      assert.ok(!done, 'Unexpected data after terminal marker')
+      if (data === '[DONE]') {
+        assert.ok(textSeen && !cancel, 'Premature stream termination')
+        done = true
+        continue
+      }
+      let event
+      try { event = JSON.parse(data) } catch { throw new Error('Malformed streaming event') }
+      assert.ok(event && !event.error, 'Gateway streaming error')
+      const content = event.choices?.[0]?.delta?.content
+      if (typeof content === 'string' && content.length) textSeen = true
+    }
+    if (cancel && textSeen) {
       controller.abort()
       break
     }
   }
-  assert.ok(cancel ? controller.signal.aborted : seen.includes('data: [DONE]') && seen.includes('"delta"'))
+  assert.ok(cancel ? controller.signal.aborted : done && !pending.trim())
 }
-console.log('Catalog, unary, denied request, SSE and client abort verified. Check upstream cancellation and account IDs separately.')
+console.log('Web headers, catalog, unary, denied request, SSE and client abort verified. Check upstream cancellation and account IDs separately.')

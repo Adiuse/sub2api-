@@ -687,7 +687,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 				return
 			case <-ticker.C:
 				requestsMu.Lock()
-				stop := idleDue(remote.IdleTimeout, last, len(requests)) || (len(requests) == 0 && profilePaused(remote.ControlDir, welcome.ProfileID))
+				stop := health.idleDue(remote.IdleTimeout, last, len(requests)) || (len(requests) == 0 && profilePaused(remote.ControlDir, welcome.ProfileID))
 				stopping = stop
 				requestsMu.Unlock()
 				if stop {

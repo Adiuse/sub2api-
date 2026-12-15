@@ -73,7 +73,16 @@ func superviseRemote(ctx context.Context, base Config, names []string, remote Re
 	return errors.Join(failures...)
 }
 
-func idleDue(limit time.Duration, last time.Time, active int) bool {
+// Authentication and administrator confirmation are not idle time.
+// A new ready acknowledgement starts a fresh inactivity interval.
+func (h *remoteSessionHealth) idleDue(limit time.Duration, last time.Time, active int) bool {
+	ready := h.readyAt.Load()
+	if ready == 0 {
+		return false
+	}
+	if since := time.Unix(0, ready); since.After(last) {
+		last = since
+	}
 	return limit > 0 && active == 0 && time.Since(last) >= limit
 }
 

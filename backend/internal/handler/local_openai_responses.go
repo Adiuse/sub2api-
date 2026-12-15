@@ -163,11 +163,13 @@ func (w *responseStreamCaptureWriter) processFrames() error {
 			w.ResponseWriter.Flush()
 			continue
 		}
-		if terminal && (decodeErr != nil || (envelope.Type != "" && envelope.Type != eventType)) {
+		// Both the SSE event and JSON type are visible to clients. A delta
+		// label must never allow a terminal payload to bypass storage.
+		if (terminal && decodeErr != nil) || (envelope.Type != "" && envelope.Type != eventType) {
 			return errInvalidResponseStream
 		}
 		if w.terminalSeen {
-			if terminal {
+			if terminal || (!doneMarker && len(data) > 0) {
 				return errInvalidResponseStream
 			}
 			if len(w.trailing)+len(frame) > localopenai.MaxMetadataBytes {

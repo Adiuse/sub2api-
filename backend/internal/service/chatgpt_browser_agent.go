@@ -1165,7 +1165,7 @@ WHERE id=$1::uuid`, agentID)
 				return errors.New("oversized browser response frame")
 			}
 			if !session.deliver(frame) {
-				return chatgptbrowserbrowserAgentProtocolError()
+				return chatgptBrowserAgentProtocolError()
 			}
 		case "pong":
 			// Legacy JSON acknowledgements are treated as scoped heartbeats.

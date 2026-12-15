@@ -1,9 +1,13 @@
 package chatgptbrowseragent
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"image"
+	_ "image/jpeg" // Register the two raster formats allowed by the staging contract.
+	_ "image/png"
 	"net/http"
 )
 
@@ -37,7 +41,7 @@ type MediaManifest struct {
 // No paths, URLs or temporary files cross this interface. The input must be
 // buffered within the transport limit. The consumer must discard partial streams.
 func (m MediaManifest) Stream(ctx context.Context, expected MediaScope, data []byte, emit func(int, []byte) error) error {
-	if m.Scope != expected || expected.Account <= 0 || expected.Agent == "" || expected.Request == "" ||
+	if ctx == nil || m.Scope != expected || expected.Account <= 0 || expected.Agent == "" || expected.Request == "" ||
 		!profileNamePattern.MatchString(expected.Profile) || m.Size <= 0 || m.Size > maxMediaBytes ||
 		len(data) != m.Size || emit == nil {
 		return errors.New("invalid media scope or size")
@@ -50,10 +54,24 @@ func (m MediaManifest) Stream(ctx context.Context, expected MediaScope, data []b
 	if sha256.Sum256(buf) != m.Digest || http.DetectContentType(buf) != m.MIME {
 		return errors.New("media digest or MIME mismatch")
 	}
-	image := m.MIME == "image/png" || m.MIME == "image/jpeg"
+	raster := m.MIME == "image/png" || m.MIME == "image/jpeg"
 	switch {
 	case m.Operation == FileUploadV2 && m.MIME == "application/pdf":
-	case (m.Operation == ImageInputV2 || m.Operation == ImageOutputV2) && image:
+	case (m.Operation == ImageInputV2 || m.Operation == ImageOutputV2) && raster:
+		// Check dimensions before allocating pixels. A signature and a matching
+		// digest alone cannot distinguish a truncated image from a complete one.
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(buf))
+		if err != nil || "image/"+format != m.MIME || cfg.Width < 1 || cfg.Height < 1 ||
+			cfg.Width > 8192 || cfg.Height > 8192 || int64(cfg.Width)*int64(cfg.Height) > 40_000_000 {
+			return errors.New("invalid or oversized media image")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		decoded, actual, err := image.Decode(bytes.NewReader(buf))
+		if err != nil || actual != format || decoded.Bounds().Dx() != cfg.Width || decoded.Bounds().Dy() != cfg.Height {
+			return errors.New("incomplete media image")
+		}
 	case m.Operation == AudioV2 && m.MIME == "audio/wave":
 	case m.Operation == VideoV2 && m.MIME == "video/mp4":
 	default:

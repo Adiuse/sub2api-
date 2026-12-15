@@ -341,3 +341,35 @@ func TestBrowserAgentDeliverRejectsUnknownRequestIDs(t *testing.T) {
 		t.Fatal("frame for a pending request was not delivered")
 	}
 }
+
+func TestBrowserAgentCancellationReleasesBlockedDelivery(t *testing.T) {
+	full := make(chan browserAgentFrame, 1)
+	full <- browserAgentFrame{}
+	other := make(chan browserAgentFrame, 1)
+	stop := make(chan struct{})
+	session := &browserAgentSession{
+		pending:       map[string]chan browserAgentFrame{"slow": full, "other": other},
+		deliveryStops: map[string]chan struct{}{"slow": stop},
+		closed:        make(chan struct{}),
+	}
+	result := make(chan bool, 1)
+	go func() { result <- session.deliver(browserAgentFrame{RequestID: "slow"}) }()
+	session.markCancelledRequest("slow")
+	session.markCancelledRequest("slow")
+	select {
+	case <-stop:
+	default:
+		t.Fatal("cancellation did not signal the blocked delivery")
+	}
+	select {
+	case accepted := <-result:
+		if accepted {
+			t.Fatal("cancelled reply accepted")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled queue stalled the session")
+	}
+	if !session.deliver(browserAgentFrame{RequestID: "other"}) {
+		t.Fatal("unrelated request lost")
+	}
+}

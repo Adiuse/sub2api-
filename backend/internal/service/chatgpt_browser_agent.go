@@ -138,6 +138,7 @@ type browserAgentSession struct {
 	writeMu             sync.Mutex
 	pendingMu           sync.Mutex
 	pending             map[string]chan browserAgentFrame
+	deliveryStops       map[string]chan struct{}
 	cancelled            map[string]time.Time
 	closed              chan struct{}
 	closeOnce           sync.Once
@@ -1702,6 +1703,10 @@ func (session *browserAgentSession) markCancelledRequest(requestID string) {
 	now := time.Now()
 	session.pendingMu.Lock()
 	defer session.pendingMu.Unlock()
+	if stop := session.deliveryStops[requestID]; stop != nil {
+		close(stop)
+		delete(session.deliveryStops, requestID)
+	}
 	if session.cancelled == nil {
 		session.cancelled = make(map[string]time.Time)
 	}
@@ -1752,6 +1757,7 @@ func (session *browserAgentSession) deliver(frame browserAgentFrame) bool {
 		delete(session.cancelled, frame.RequestID)
 	}
 	waiter := session.pending[frame.RequestID]
+	stop := session.deliveryStops[frame.RequestID]
 	session.pendingMu.Unlock()
 	if waiter == nil {
 		return false
@@ -1761,9 +1767,14 @@ func (session *browserAgentSession) deliver(frame browserAgentFrame) bool {
 	select {
 	case waiter <- frame:
 		return true
+	case <-stop:
+		return false
 	case <-session.closed:
 		return false
 	case <-timer.C:
+		if session.wasCancelledRequest(frame.RequestID) {
+			return false
+		}
 		session.close()
 		return false
 	}
@@ -1822,11 +1833,20 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		session.pendingMu.Unlock()
 		return errors.New("browser agent unavailable or busy")
 	}
+	// A full reply queue must not stall other requests after its caller cancels.
+	if session.deliveryStops == nil {
+		session.deliveryStops = make(map[string]chan struct{})
+	}
+	session.deliveryStops[requestID] = make(chan struct{})
 	session.pending[requestID] = waiter
 	session.pendingMu.Unlock()
 	defer func() {
 		session.pendingMu.Lock()
 		delete(session.pending, requestID)
+		if stop := session.deliveryStops[requestID]; stop != nil {
+			close(stop)
+			delete(session.deliveryStops, requestID)
+		}
 		session.pendingMu.Unlock()
 	}()
 	frame := browserAgentFrame{Type: "request", AgentID: session.agentID, AccountID: session.accountID, ProfileID: session.profileID, RequestID: requestID, OperationID: string(operation)}

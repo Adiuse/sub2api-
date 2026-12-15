@@ -1,6 +1,9 @@
 package service
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestBrowserAgentResponseFrameRequiresExactSessionScope(t *testing.T) {
 	session := &browserAgentSession{agentID: "agent-1", accountID: 42, profileID: "work"}
@@ -97,3 +100,40 @@ func TestBrowserAgentControlFramesRequireExactSessionScope(t *testing.T) {
 		}
 	}
 }
+func TestBrowserAgentInboundFrameBounds(t *testing.T) {
+	valid := browserAgentFrame{
+		Type: "identity", ErrorCode: "identity_mismatch", Error: "identity changed",
+		Nonce: strings.Repeat("n", 43), Signature: strings.Repeat("s", 88),
+		Identity: &browserAgentIdentity{ID: "user-1", Email: "user@example.com", Name: "User"},
+	}
+	if !validBrowserAgentInboundFrameBounds(valid) {
+		t.Fatal("valid identity frame rejected")
+	}
+	cases := []struct {
+		name string
+		mutate func(*browserAgentFrame)
+	}{
+		{"oversized error code", func(f *browserAgentFrame) { f.ErrorCode = strings.Repeat("x", 65) }},
+		{"oversized error", func(f *browserAgentFrame) { f.Error = strings.Repeat("x", 513) }},
+		{"oversized nonce", func(f *browserAgentFrame) { f.Nonce = strings.Repeat("x", 65) }},
+		{"oversized signature", func(f *browserAgentFrame) { f.Signature = strings.Repeat("x", 129) }},
+		{"oversized request ID", func(f *browserAgentFrame) { f.RequestID = strings.Repeat("x", 37) }},
+		{"oversized data", func(f *browserAgentFrame) { f.Data = strings.Repeat("x", (64<<10)+1) }},
+		{"too many headers", func(f *browserAgentFrame) { f.Headers = map[string]string{"1":"", "2":"", "3":"", "4":"", "5":"", "6":"", "7":"", "8":"", "9":""} }},
+		{"oversized identity email", func(f *browserAgentFrame) { f.Identity.Email = strings.Repeat("x", 321) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := valid
+			if valid.Identity != nil {
+				identity := *valid.Identity
+				frame.Identity = &identity
+			}
+			tc.mutate(&frame)
+			if validBrowserAgentInboundFrameBounds(frame) {
+				t.Fatal("oversized inbound frame was accepted")
+			}
+		})
+	}
+}
+

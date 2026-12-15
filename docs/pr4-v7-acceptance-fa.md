@@ -79,3 +79,19 @@ python3 scripts/browser-agent-service-test.py
 ```
 
 ابزار Go 1.27.5 و سرویس‌های زنده در محیط بررسی فراهم نبودند. برای پذیرش عملیاتی، اجرای Go با برچسب‌های پروژه، آزمون race، PostgreSQL، ظرفیت کامل آپلود و نگهداری، مرورگر واقعی و [سناریوهای استقرار](chatgpt-browser-agent.md) باقی است. برای اتصال مستقل حساب، فقط مجوز پشتیبانی‌شدهٔ Web قابل قبول است. ورود محلی یا تأیید مدیر جای آن را نمی‌گیرد.
+
+
+## پیگیری ممیزی استاتیکی تکمیلی — Binding برگشت WSS و Contract v1
+
+مبنای این پیگیری head پس از اصلاحات پاسخ WSS است. این بخش مواردی را ثبت می‌کند که در کنترل دوم از روی کد شناسایی و اصلاح شدند؛ این نتایج جایگزین پذیرش زنده یا اجرای Go نیستند.
+
+| الزام | Producer | Binding | Validator | آزمون بازگشتی | نتیجه استاتیکی |
+|---|---|---|---|---|---|
+| پاسخ و نتیجه باید به همان Agent/Account/Profile درخواست متصل باشند | `remoteScopeFrame` در `remote.go` | `AgentID/AccountID/ProfileID` در تمام `response/result`ها | `browserAgentFrameMatchesSession` در Gateway | `TestRemoteResponseFramesCarryAuthenticatedSessionScope` و `TestBrowserAgentResponseFrameRequiresExactSessionScope` | PASS در کد |
+| پیام‌های identity_required و identity_unavailable باید scope داشته باشند | تولیدکننده چالش در `remote.go` | شناسه‌های همان challenge | بررسی scope پیش از `suspendIdentity` | مسیر scope در تست Gateway | PASS در کد |
+| شناسه درخواست پاسخ باید UUID معتبر باشد | Gateway request ID | `RequestID` | `validBrowserAgentRequestFrame` | `TestBrowserAgentResponseFrameRequiresExactSessionScope` | PASS در کد |
+| رویداد پاسخ فقط headers/chunk و با ترتیب صحیح پذیرفته شود | `Agent.Execute` | رویدادهای همان درخواست | فقط یک headers؛ chunk پس از headers؛ موفقیت نهایی بدون headers رد می‌شود | `TestGatewayCancelsOversizedStream` با headers صریح | PASS در کد |
+| Headerهای برگشتی allowlist و بدون CR/LF باشند | فیلتر پاسخ Chromium و WSS | Header map | نام مجاز، سقف تعداد/اندازه و کنترل نویسه | `TestBrowserAgentResponseFrameRequiresExactSessionScope` | PASS در کد |
+| عملیات Contract v1 هم مسیر مثبت و هم منفی داشته باشند | `operationSpecs` و `buildOperationRequest` | OperationID به Method/Path ثابت | `validateOperationRequest` و `validateConversationPayload` | `TestEveryContractV1OperationHasExactPositiveBinding`، `TestContractV1RejectsOperationMethodPathAndBodyConfusion`، `TestConversationPayloadRejectsAmbiguousAndUnsupportedContent` | PASS در کد؛ اجرای Go تأیید نشده |
+
+**مرزبندی وضعیت:** PASS در این جدول یعنی مسیر استاتیکی و آزمون بازگشتی به مخزن اضافه شده‌اند؛ تا زمان اجرای تست‌های Go روی همین head، نتیجهٔ اجرایی تست‌ها PASS اعلام نمی‌شود. آزمون مرورگر واقعی، حساب مجاز ChatGPT، PostgreSQL، Race و بار منابع همچنان پذیرش زنده/زیرساختی هستند و نباید به‌عنوان نقص استاتیکی کد طبقه‌بندی شوند.

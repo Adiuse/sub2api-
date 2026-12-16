@@ -519,7 +519,17 @@ func (h *LocalOpenAIHandler) persistLocalResponse(c *gin.Context, owner localope
 		if store {
 			created := time.Now().UTC()
 			expires := created.Add(30 * 24 * time.Hour)
-			if err := tx.Put(localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}); err != nil {
+			obj := localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}
+			if input, ok := c.Get(browserResponseInputKey); ok && result.Status == "completed" {
+				replay := input.(browserResponseInput)
+				replay.Items = append(replay.Items, result.Output...)
+				var err error
+				obj.Content, err = json.Marshal(replay)
+				if err != nil || len(replay.Items) > 1000 || len(obj.Content) > localopenai.MaxMetadataBytes {
+					return localopenai.ErrLimit
+				}
+			}
+			if err := tx.Put(obj); err != nil {
 				return err
 			}
 		}
@@ -700,6 +710,12 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 			convID = ref.ID
 		}
 		localConv := strings.HasPrefix(convID, "conv_local_")
+		if pin, pinned := service.PinnedBrowserAccount(c.Request.Context()); pinned && !localConv {
+			if err := h.prepareBrowserResponseInput(c, req, pin, store); err != nil {
+				localError(c, err)
+				return
+			}
+		}
 		if localConv && c.GetHeader(localLongContextHeader) != "" {
 			localError(c, localopenai.ErrInvalid)
 			return

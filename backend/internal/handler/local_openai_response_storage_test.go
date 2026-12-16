@@ -53,6 +53,10 @@ func localStorageTestRouter(t *testing.T) (*gin.Engine, *LocalOpenAIHandler, sql
 }
 
 func expectLocalResponseStorage(mock sqlmock.Sqlmock, persistError error) {
+	expectLocalResponseStorageWithContent(mock, persistError, []byte{})
+}
+
+func expectLocalResponseStorageWithContent(mock sqlmock.Sqlmock, persistError error, content driver.Value) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
@@ -61,7 +65,7 @@ func expectLocalResponseStorage(mock sqlmock.Sqlmock, persistError error) {
 	mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_storage", int64(10), "response").
 		WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
 	insert := mock.ExpectExec("INSERT INTO local_openai_objects").
-		WithArgs("resp_storage", int64(7), int64(10), "response", localStoredResponse, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{})
+		WithArgs("resp_storage", int64(7), int64(10), "response", localStoredResponse, content, sqlmock.AnyArg(), localResponseExpiryMatcher{})
 	if persistError == nil {
 		insert.WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectCommit()
@@ -84,6 +88,54 @@ func TestLocalStoredResponseDefaultAllowsGatewaySizedInput(t *testing.T) {
 	body := `{"model":"gpt-test","input":"` + strings.Repeat("x", localopenai.MaxMetadataBytes+1) + `"}`
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.JSONEq(t, localStoredResponse, w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBrowserStoredCallContinuation(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}`
+	const request = `{"model":"fixture","store":false,"previous_response_id":"resp_parent","input":[{"type":"function_call_output","call_id":"call_1","output":"fixture data"}]}`
+	for _, account := range []int64{42, 43} {
+		r, h, mock := localStorageTestRouter(t)
+		replay := browserResponseInput{AccountID: 42, Items: []json.RawMessage{json.RawMessage(`{"role":"user","content":"read"}`), json.RawMessage(call)}}
+		content, err := json.Marshal(replay)
+		require.NoError(t, err)
+		mock.ExpectQuery("SELECT id, kind, metadata, content").WithArgs(int64(7), int64(10), "response", "resp_parent").WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow("resp_parent", "response", []byte(`{}`), content, time.Now(), nil))
+		r.Use(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(service.WithBrowserAgentPolicy(c.Request.Context(), service.BrowserAgentPolicy{AccountID: account, LocalTools: true}))
+			c.Next()
+		})
+		r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+			require.Equal(t, int64(42), account, "wrong account dispatched")
+			body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+			require.NoError(t, err)
+			require.NotContains(t, string(body), "previous_response_id")
+			require.Contains(t, string(body), "fixture data")
+			require.NoError(t, service.ValidateChatGPTWebResponses(body))
+			c.Status(200)
+		}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(request)))
+		if account == 42 {
+			require.Equal(t, 200, w.Code)
+		} else {
+			require.Equal(t, 404, w.Code)
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestBrowserStoredInputPrivateAndAtomic(t *testing.T) {
+	r, h, mock := localStorageTestRouter(t)
+	r.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(service.WithBrowserAgentPolicy(c.Request.Context(), service.BrowserAgentPolicy{AccountID: 42, LocalTools: true}))
+		c.Next()
+	})
+	expectLocalResponseStorageWithContent(mock, nil, []byte(`{"account_id":42,"items":[{"content":"private fixture input","role":"user","type":"message"}]}`))
+	r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) { c.Data(200, "application/json", []byte(localStoredResponse)) }))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"fixture","input":"private fixture input"}`)))
+	require.Equal(t, 200, w.Code)
 	require.JSONEq(t, localStoredResponse, w.Body.String())
 	require.NoError(t, mock.ExpectationsWereMet())
 }

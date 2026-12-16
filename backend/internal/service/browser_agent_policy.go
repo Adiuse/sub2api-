@@ -22,3 +22,9 @@ func browserAgentPolicy(ctx context.Context) (BrowserAgentPolicy, bool) {
 	policy, ok := ctx.Value(browserAgentPolicyKey{}).(BrowserAgentPolicy)
 	return policy, ok
 }
+
+// PinnedBrowserAccount identifies the owner for local Responses continuation.
+func PinnedBrowserAccount(ctx context.Context) (int64, bool) {
+	policy, ok := browserAgentPolicy(ctx)
+	return policy.AccountID, ok
+}

@@ -74,9 +74,14 @@ remain separately gated; tool results are textual. No WSS protocol upgrade.
 
 Stateless clients replay the assistant call and matching result ID. Stored
 Responses can use an owned local conversation (`conv_local_…`); each append
-uses the store's optimistic transaction. The existing Web parser rejects
-`previous_response_id` without local conversation history. A stored output
-alone does not contain the input transcript needed to reconstruct a turn.
+uses the store's optimistic transaction. Alternatively, a new pinned-group
+response stored outside a local conversation can be continued via
+`previous_response_id` and **only new user input or function results**.
+The response row keeps its bounded transcript privately in `content` with
+the account pin; reads require the original key, group and pin. The same
+transaction, quota, 30-day expiry and delete cover both. Prior responses
+without a transcript cannot serve as parents. `store:false` on the next turn
+does not create another replayable snapshot. Do not mix the two reference modes.
 Client-supplied stateless history is checked for consistency, not attested
 as previously issued by the server.
 

@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/localopenai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -40,6 +41,8 @@ func localError(c *gin.Context, err error) {
 		status, message = http.StatusBadRequest, "Invalid local API request"
 	case errors.Is(err, localopenai.ErrLimit):
 		status, message = http.StatusRequestEntityTooLarge, "Local API storage or object limit exceeded"
+	case errors.Is(err, errConversationChanged):
+		status, message = http.StatusConflict, "Stored history already advanced"
 	}
 	kind := "invalid_request_error"
 	if status == 500 {
@@ -54,7 +57,8 @@ func localOwner(c *gin.Context) (localopenai.Owner, bool) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "authentication_error", "message": "A grouped API key is required"}})
 		return localopenai.Owner{}, false
 	}
-	return localopenai.Owner{KeyID: key.ID, GroupID: *key.GroupID}, true
+	pin, _ := service.PinnedBrowserAccount(c.Request.Context())
+	return localopenai.Owner{KeyID: key.ID, GroupID: *key.GroupID, BrowserAccountID: pin}, true
 }
 
 func localDecode(c *gin.Context, v any) error {

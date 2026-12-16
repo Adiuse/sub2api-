@@ -24,7 +24,7 @@ var (
 	ErrInvalid  = errors.New("invalid object operation")
 )
 
-type Owner struct{ KeyID, GroupID int64 }
+type Owner struct{ KeyID, GroupID, BrowserAccountID int64 }
 type Object struct {
 	ID       string
 	Kind     string
@@ -60,7 +60,7 @@ const owned = "api_key_id=$1 AND group_id=$2"
 const alive = " AND (expires_at IS NULL OR expires_at > NOW())"
 
 func (s *Store) Get(ctx context.Context, owner Owner, kind, id string) (Object, error) {
-	return scan(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive, owner.KeyID, owner.GroupID, kind, id))
+	return scan(s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4 AND browser_account_id=$5"+alive, owner.KeyID, owner.GroupID, kind, id, owner.BrowserAccountID))
 }
 
 // ConversationItem resolves only locally owned, live conversation snapshots.
@@ -72,7 +72,7 @@ func (s *Store) ConversationItem(ctx context.Context, owner Owner, id string) (j
 	err := s.db.QueryRowContext(ctx, `SELECT i.item FROM local_openai_objects o
         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.metadata->'items')='array' THEN o.metadata->'items' ELSE '[]'::jsonb END) AS i(item)
         WHERE o.api_key_id=$1 AND o.group_id=$2 AND o.kind='conversation'
-        AND (o.expires_at IS NULL OR o.expires_at>NOW()) AND i.item->>'id'=$3 LIMIT 1`, owner.KeyID, owner.GroupID, id).Scan(&item)
+        AND (o.expires_at IS NULL OR o.expires_at>NOW()) AND i.item->>'id'=$3 AND o.browser_account_id=$4 LIMIT 1`, owner.KeyID, owner.GroupID, id, owner.BrowserAccountID).Scan(&item)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -108,7 +108,7 @@ func (s *Store) list(ctx context.Context, owner Owner, kind, after, purpose, ord
 	filter := " AND ($5='' OR metadata->>'purpose'=$5)"
 	if after != "" {
 		var exists bool
-		err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+filter+")", owner.KeyID, owner.GroupID, kind, after, purpose).Scan(&exists)
+		err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4 AND browser_account_id=$6"+alive+filter+")", owner.KeyID, owner.GroupID, kind, after, purpose, owner.BrowserAccountID).Scan(&exists)
 		if err != nil {
 			return nil, err
 		}
@@ -116,7 +116,8 @@ func (s *Store) list(ctx context.Context, owner Owner, kind, after, purpose, ord
 			return nil, ErrNotFound
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT metadata FROM local_openai_objects WHERE "+owned+" AND kind=$3"+alive+filter+" AND ($4='' OR (created_at,id)"+comparator+"(SELECT created_at,id FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+filter+")) ORDER BY created_at "+direction+",id "+direction+" LIMIT $6", owner.KeyID, owner.GroupID, kind, after, purpose, limit)
+	filter += " AND browser_account_id=$7"
+	rows, err := s.db.QueryContext(ctx, "SELECT metadata FROM local_openai_objects WHERE "+owned+" AND kind=$3"+alive+filter+" AND ($4='' OR (created_at,id)"+comparator+"(SELECT created_at,id FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive+filter+")) ORDER BY created_at "+direction+",id "+direction+" LIMIT $6", owner.KeyID, owner.GroupID, kind, after, purpose, limit, owner.BrowserAccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +165,7 @@ type Tx struct {
 }
 
 func (t *Tx) Get(kind, id string) (Object, error) {
-	return scan(t.tx.QueryRowContext(t.ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4"+alive, t.owner.KeyID, t.owner.GroupID, kind, id))
+	return scan(t.tx.QueryRowContext(t.ctx, "SELECT "+columns+" FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4 AND browser_account_id=$5"+alive, t.owner.KeyID, t.owner.GroupID, kind, id, t.owner.BrowserAccountID))
 }
 
 // usage includes reservations for durable active batches; their final output
@@ -189,7 +190,7 @@ func (t *Tx) Put(o Object) error {
 	if o.Content == nil {
 		o.Content = []byte{}
 	}
-	result, err := t.tx.ExecContext(t.ctx, "INSERT INTO local_openai_objects(id,api_key_id,group_id,kind,metadata,content,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(api_key_id,group_id,kind,id) DO UPDATE SET metadata=EXCLUDED.metadata,content=EXCLUDED.content,expires_at=EXCLUDED.expires_at WHERE local_openai_objects.api_key_id=EXCLUDED.api_key_id AND local_openai_objects.group_id=EXCLUDED.group_id AND local_openai_objects.kind=EXCLUDED.kind", o.ID, t.owner.KeyID, t.owner.GroupID, o.Kind, string(o.Metadata), o.Content, o.Created, o.Expires)
+	result, err := t.tx.ExecContext(t.ctx, "INSERT INTO local_openai_objects(id,api_key_id,group_id,kind,metadata,content,created_at,expires_at,browser_account_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(api_key_id,group_id,kind,id) DO UPDATE SET metadata=EXCLUDED.metadata,content=EXCLUDED.content,expires_at=EXCLUDED.expires_at WHERE local_openai_objects.browser_account_id=EXCLUDED.browser_account_id", o.ID, t.owner.KeyID, t.owner.GroupID, o.Kind, string(o.Metadata), o.Content, o.Created, o.Expires, t.owner.BrowserAccountID)
 	if err != nil {
 		return err
 	}
@@ -201,7 +202,7 @@ func (t *Tx) Put(o Object) error {
 }
 
 func (t *Tx) Delete(kind, id string) error {
-	result, err := t.tx.ExecContext(t.ctx, "DELETE FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4", t.owner.KeyID, t.owner.GroupID, kind, id)
+	result, err := t.tx.ExecContext(t.ctx, "DELETE FROM local_openai_objects WHERE "+owned+" AND kind=$3 AND id=$4 AND browser_account_id=$5", t.owner.KeyID, t.owner.GroupID, kind, id, t.owner.BrowserAccountID)
 	if err != nil {
 		return err
 	}

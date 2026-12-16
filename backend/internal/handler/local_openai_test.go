@@ -311,14 +311,14 @@ func TestLocalResponsesAndAttachmentSuccessPath(t *testing.T) {
 		c.Data(http.StatusOK, "application/json", []byte(`{"id":"resp_test","object":"response","status":"completed","output":[]}`))
 	}
 	router.POST("/v1/responses", h.WrapResponses(h.ResolveFileReferences(1<<20, next)))
-	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example").
+	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example", int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
 			AddRow("file_local_example", "file", []byte(`{"filename":"input.txt"}`), []byte("hello"), time.Now(), nil))
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
 	mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_test", int64(10), "response").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
-	mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_test", int64(7), int64(10), "response", `{"id":"resp_test","object":"response","status":"completed","output":[]}`, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_test", int64(7), int64(10), "response", `{"id":"resp_test","object":"response","status":"completed","output":[]}`, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}, int64(0)).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"gpt-image-1","store":true,"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_example"}]}]}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -374,7 +374,7 @@ func TestLocalResponseImageReferenceResolution(t *testing.T) {
 					rows.AddRow("file_local_image", "file", []byte(`{"filename":"image.png"}`), tc.content, time.Now(), nil)
 				}
 				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-					WithArgs(int64(7), int64(10), "file", "file_local_image").WillReturnRows(rows)
+					WithArgs(int64(7), int64(10), "file", "file_local_image", int64(0)).WillReturnRows(rows)
 			}
 			called := false
 			router.POST("/v1/responses", h.ResolveFileReferences(1<<20, func(c *gin.Context) {
@@ -433,13 +433,13 @@ func TestLocalConversationIncludeProjectionForCreatedItems(t *testing.T) {
 			mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
 			mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-				WithArgs(int64(7), int64(10), "conversation", "conv_local_test").
+				WithArgs(int64(7), int64(10), "conversation", "conv_local_test", int64(0)).
 				WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
 					AddRow("conv_local_test", "conversation", []byte(`{"id":"conv_local_test","object":"conversation","created_at":1,"metadata":{},"items":[]}`), []byte{}, now, nil))
 			mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "conv_local_test", int64(10), "conversation").
 				WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
 			mock.ExpectExec("INSERT INTO local_openai_objects").
-				WithArgs("conv_local_test", int64(7), int64(10), "conversation", sqlmock.AnyArg(), []byte{}, now, nil).
+				WithArgs("conv_local_test", int64(7), int64(10), "conversation", sqlmock.AnyArg(), []byte{}, now, nil, int64(0)).
 				WillReturnResult(sqlmock.NewResult(1, 1))
 			mock.ExpectCommit()
 			router := gin.New()
@@ -512,10 +512,10 @@ func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExp
 			AddRow("conv_local_image", "conversation", conversationMetadata, []byte{}, created, nil)
 	}
 	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-		WithArgs(int64(7), int64(10), "conversation", "conv_local_image").
+		WithArgs(int64(7), int64(10), "conversation", "conv_local_image", int64(0)).
 		WillReturnRows(conversationRows())
 	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-		WithArgs(int64(7), int64(10), "file", "file_local_image").
+		WithArgs(int64(7), int64(10), "file", "file_local_image", int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
 			AddRow("file_local_image", "file", []byte(`{"filename":"image.png"}`), pngData.Bytes(), created, nil))
 
@@ -542,7 +542,7 @@ func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExp
 		WithArgs(int64(7), int64(10)).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-		WithArgs(int64(7), int64(10), "conversation", "conv_local_image").
+		WithArgs(int64(7), int64(10), "conversation", "conv_local_image", int64(0)).
 		WillReturnRows(conversationRows())
 	mock.ExpectQuery("SELECT COALESCE").
 		WithArgs(int64(7), "conv_local_image", int64(10), "conversation").
@@ -553,7 +553,7 @@ func TestLocalConversationImageReferenceResolvedBeforeUpstreamAndNotPersistedExp
 				contains: []string{`"file_id":"file_local_image"`, "describe this image", "image received"},
 				excludes: []string{"data:image/png;base64,"},
 			},
-			[]byte{}, created, nil).
+			[]byte{}, created, nil, int64(0)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
@@ -607,7 +607,7 @@ func TestLocalFilesCreateExpiryContract(t *testing.T) {
 				if tc.seconds > 0 {
 					expiry = localFileExpiryArgument{tc.seconds}
 				}
-				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(sqlmock.AnyArg(), int64(7), int64(10), "file", sqlmock.AnyArg(), []byte("hello"), sqlmock.AnyArg(), expiry).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(sqlmock.AnyArg(), int64(7), int64(10), "file", sqlmock.AnyArg(), []byte("hello"), sqlmock.AnyArg(), expiry, int64(0)).WillReturnResult(sqlmock.NewResult(1, 1))
 				mock.ExpectCommit()
 			}
 			var body bytes.Buffer
@@ -667,7 +667,7 @@ func TestLocalNativeAndWebAttachmentReference(t *testing.T) {
 				c.Status(200)
 			}))
 			if platform != service.PlatformGrok {
-				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example").WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow("file_local_example", "file", []byte(`{"filename":"input.txt"}`), []byte("hello"), time.Now(), nil))
+				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_example", int64(0)).WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow("file_local_example", "file", []byte(`{"filename":"input.txt"}`), []byte("hello"), time.Now(), nil))
 			}
 			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"model","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_local_example"}]}]}`))
 			if platform == service.PlatformOpenAI {

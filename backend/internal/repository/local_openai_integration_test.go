@@ -41,6 +41,30 @@ func TestLocalOpenAIStoreOwnerIsolationAndAtomicity(t *testing.T) {
 	a := localopenai.Owner{KeyID: first.ID, GroupID: group.ID}
 	b := localopenai.Owner{KeyID: second.ID, GroupID: group.ID}
 	s := localopenai.New(integrationDB)
+	t.Run("repinning or removing the pin cannot read or overwrite browser history", func(t *testing.T) {
+		pinned := a
+		pinned.BrowserAccountID = 71
+		obj := localopenai.Object{ID: "conv_local_" + suffix, Kind: "conversation", Created: time.Now().UTC(),
+			Metadata: json.RawMessage(`{"items":[{"id":"msg_fixture","role":"user","content":"private"}]}`)}
+		require.NoError(t, s.Mutate(ctx, pinned, func(tx *localopenai.Tx) error { return tx.Put(obj) }))
+		for _, pin := range []int64{0, 72} {
+			other := a
+			other.BrowserAccountID = pin
+			_, err := s.Get(ctx, other, obj.Kind, obj.ID)
+			require.ErrorIs(t, err, localopenai.ErrNotFound)
+			_, err = s.ConversationItem(ctx, other, "msg_fixture")
+			require.ErrorIs(t, err, localopenai.ErrNotFound)
+			items, err := s.List(ctx, other, obj.Kind, "", 10)
+			require.NoError(t, err)
+			require.Empty(t, items)
+			_, err = s.List(ctx, other, obj.Kind, obj.ID, 10)
+			require.ErrorIs(t, err, localopenai.ErrNotFound)
+			require.ErrorIs(t, s.Mutate(ctx, other, func(tx *localopenai.Tx) error { return tx.Put(obj) }), localopenai.ErrNotFound)
+			require.ErrorIs(t, s.Mutate(ctx, other, func(tx *localopenai.Tx) error { return tx.Delete(obj.Kind, obj.ID) }), localopenai.ErrNotFound)
+		}
+		_, err := s.Get(ctx, pinned, obj.Kind, obj.ID)
+		require.NoError(t, err)
+	})
 	o := localopenai.Object{ID: "file_" + suffix, Kind: "file", Metadata: json.RawMessage(`{"object":"file","purpose":"user_data"}`), Content: []byte("secret"), Created: time.Now().UTC()}
 	require.NoError(t, s.Mutate(ctx, a, func(tx *localopenai.Tx) error { return tx.Put(o) }))
 	got, err := s.Get(ctx, a, "file", o.ID)

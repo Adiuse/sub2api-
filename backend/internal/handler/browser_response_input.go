@@ -15,6 +15,49 @@ const browserResponseInputKey = "sub2api.browser_response_input"
 type browserResponseInput struct {
 	AccountID int64             `json:"account_id"`
 	Items     []json.RawMessage `json:"items"`
+	ChildID   string            `json:"child_id,omitempty"`
+	ParentID  string            `json:"-"` // Only used while committing this request.
+}
+
+// Mutate holds the API key row lock. Re-read the parent under that lock so a
+// concurrent append, deletion or expiry cannot publish another stored child.
+func advanceBrowserResponse(tx *localopenai.Tx, input browserResponseInput, child string) error {
+	parent, err := tx.Get("response", input.ParentID)
+	if err != nil {
+		return err
+	}
+	var saved browserResponseInput
+	if json.Unmarshal(parent.Content, &saved) != nil || saved.AccountID != input.AccountID {
+		return localopenai.ErrNotFound
+	}
+	if saved.ChildID != "" {
+		return errConversationChanged
+	}
+	saved.ChildID = child
+	parent.Content, err = json.Marshal(saved)
+	if err != nil {
+		return err
+	}
+	return tx.Put(parent)
+}
+
+// A reference already supplies prior assistant turns. Only new user messages
+// and client function results may be appended, for either reference form.
+func browserContinuationItems(items []json.RawMessage) error {
+	for _, raw := range items {
+		var item struct {
+			Type string `json:"type"`
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return localopenai.ErrInvalid
+		}
+		userMessage := item.Role == "user" && (item.Type == "" || item.Type == "message")
+		if !userMessage && (item.Type != "function_call_output" || item.Role != "") {
+			return localopenai.ErrInvalid
+		}
+	}
+	return nil
 }
 
 func (h *LocalOpenAIHandler) prepareBrowserResponseInput(c *gin.Context, req map[string]json.RawMessage, pin int64, store bool) error {
@@ -38,14 +81,8 @@ func (h *LocalOpenAIHandler) prepareBrowserResponseInput(c *gin.Context, req map
 		}
 		// With a reference the caller sends only new user input / tool results.
 		// Assistant history belongs to the stored response, not both sources.
-		for _, raw := range items {
-			var item struct {
-				Type string `json:"type"`
-				Role string `json:"role"`
-			}
-			if json.Unmarshal(raw, &item) != nil || !(item.Type == "function_call_output" || (item.Type == "" || item.Type == "message") && item.Role == "user") {
-				return localopenai.ErrInvalid
-			}
+		if err := browserContinuationItems(items); err != nil {
+			return err
 		}
 		owner, ok := localOwner(c)
 		if !ok {
@@ -58,6 +95,9 @@ func (h *LocalOpenAIHandler) prepareBrowserResponseInput(c *gin.Context, req map
 		var saved browserResponseInput
 		if json.Unmarshal(obj.Content, &saved) != nil || saved.AccountID != pin || len(saved.Items) == 0 {
 			return localopenai.ErrNotFound
+		}
+		if store && saved.ChildID != "" {
+			return errConversationChanged
 		}
 		items = append(saved.Items, items...)
 		delete(req, "previous_response_id")
@@ -75,7 +115,7 @@ func (h *LocalOpenAIHandler) prepareBrowserResponseInput(c *gin.Context, req map
 		return localopenai.ErrLimit
 	}
 	if store {
-		c.Set(browserResponseInputKey, browserResponseInput{AccountID: pin, Items: items})
+		c.Set(browserResponseInputKey, browserResponseInput{AccountID: pin, Items: items, ParentID: prev})
 	}
 	return nil
 }

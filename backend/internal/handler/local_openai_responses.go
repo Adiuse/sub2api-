@@ -521,7 +521,15 @@ func (h *LocalOpenAIHandler) persistLocalResponse(c *gin.Context, owner localope
 			expires := created.Add(30 * 24 * time.Hour)
 			obj := localopenai.Object{ID: result.ID, Kind: "response", Metadata: response, Created: created, Expires: &expires}
 			if input, ok := c.Get(browserResponseInputKey); ok && result.Status == "completed" {
-				replay := input.(browserResponseInput)
+				replay, valid := input.(browserResponseInput)
+				if !valid || replay.AccountID != owner.BrowserAccountID {
+					return localopenai.ErrInvalid
+				}
+				if replay.ParentID != "" {
+					if err := advanceBrowserResponse(tx, replay, result.ID); err != nil {
+						return err
+					}
+				}
 				replay.Items = append(replay.Items, result.Output...)
 				var err error
 				obj.Content, err = json.Marshal(replay)
@@ -768,6 +776,12 @@ func (h *LocalOpenAIHandler) WrapResponses(next gin.HandlerFunc) gin.HandlerFunc
 				return
 			}
 			all := append(append([]json.RawMessage{}, rec.Items...), added...)
+			if owner.BrowserAccountID != 0 {
+				if err = browserContinuationItems(added); err != nil {
+					localError(c, err)
+					return
+				}
+			}
 			account, advanced, err := localAdvancedHistory(all)
 			if err != nil {
 				localError(c, err)

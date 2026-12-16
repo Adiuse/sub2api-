@@ -308,6 +308,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		Stream:           request.Stream,
 	}
 
+	ctx = context.WithValue(ctx, browserGatewayRequestIDKey{}, result.RequestID)
 	// Web does not return the official API usage contract. Mark estimates
 	// on both unary and streaming Chat Completions as on the Responses adapter.
 	c.Header("X-Sub2API-Usage-Estimated", "true")

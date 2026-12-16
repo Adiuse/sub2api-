@@ -53,7 +53,7 @@
           {{ new Date(status.state_changed_at).toLocaleString() }}
         </p>
         <template v-if="status">
-          <p v-if="status.local_tools_enabled">{{ t('admin.accounts.chatgptBrowserAgent.localToolsEnabled') }}</p>
+          <p>{{ t(status.local_tools_enabled ? 'admin.accounts.chatgptBrowserAgent.localToolsEnabled' : 'admin.accounts.chatgptBrowserAgent.localToolsDisabled') }}</p>
           <p>{{ t('admin.accounts.chatgptBrowserAgent.profile') }} · {{ status.profile_id }}</p>
           <template v-if="status.settings">
             <p>{{ status.settings.browser }}</p>

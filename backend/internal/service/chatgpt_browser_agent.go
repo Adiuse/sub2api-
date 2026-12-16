@@ -1578,6 +1578,9 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	if s == nil || s.ownerLost.Load() || accountID <= 0 || emit == nil {
 		return errors.New("invalid Browser Agent execution request")
 	}
+	if policy, pinned := browserAgentPolicy(ctx); pinned && policy.AccountID != accountID {
+		return errors.New("requested operation does not belong to the pinned browser account")
+	}
 	s.mu.RLock()
 	session := s.sessions[accountID]
 	if captured, ok := ctx.Value(browserAgentSessionKey{}).(*browserAgentSession); ok && captured != session {
@@ -1902,7 +1905,8 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		defer func() {
 			// No browser identity, payload, headers or raw error text.
 			slog.DebugContext(ctx, "pinned browser operation finished",
-				"request_id", requestID, "account_id", session.accountID, "connection_id", session.connectionID,
+				"request_id", requestID, "gateway_request_id", ctx.Value(browserGatewayRequestIDKey{}),
+				"account_id", session.accountID, "connection_id", session.connectionID,
 				"operation", operation, "duration_ms", time.Since(start).Milliseconds(),
 				"canceled", errors.Is(ctx.Err(), context.Canceled),
 				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)

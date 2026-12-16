@@ -251,6 +251,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 	started := time.Now()
 	o := &chatGPTWebResponseOutput{c: c, id: "resp_" + newChatGPTWebID(), messageID: "msg_" + newChatGPTWebID(), model: clientModel, created: started.Unix()}
 	result := &OpenAIForwardResult{RequestID: newChatGPTWebID(), ResponseID: o.id, Model: clientModel, BillingModel: billingModel, UpstreamModel: upstreamModel, UpstreamEndpoint: "/backend-api/f/conversation", Stream: input.stream}
+	ctx = context.WithValue(ctx, browserGatewayRequestIDKey{}, result.RequestID)
 	c.Header("X-Sub2API-Usage-Estimated", "true")
 	var text strings.Builder
 	var firstToken *int

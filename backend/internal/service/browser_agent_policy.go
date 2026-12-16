@@ -11,6 +11,7 @@ type BrowserAgentPolicy struct {
 
 type browserAgentPolicyKey struct{}
 type browserAgentSessionKey struct{}
+type browserGatewayRequestIDKey struct{}
 
 func WithBrowserAgentPolicy(ctx context.Context, policy BrowserAgentPolicy) context.Context {
 	return context.WithValue(ctx, browserAgentPolicyKey{}, policy)

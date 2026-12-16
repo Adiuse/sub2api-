@@ -173,3 +173,19 @@ Reference run: OpenCode v2.5.1 on Linux. Local PostgreSQL fault tests need
 Docker; the local harness skipped them because the worker cannot access the
 Docker socket. Use the PR's GitHub Actions `test` job for integration and race
 results and its Security Scan for dependency findings.
+
+## Static audit: implementation boundaries
+
+| Specification | Enforcement in the ordinary entry points |
+|---|---|
+| §§2–4: responsibility and validation | `/v1` API-key auth precedes local replay and the normal billed handler. `checkAgentContent` checks public JSON; the shared adapters normalize function declarations and results. `browserTurn` validates the generated payload, and the receiving agent validates the operation independently. The function name never selects a browser operation. |
+| §§5–8: rollout, wire contracts and parsing | The flag defaults off and requires a group pin. Both APIs use `webLocalCompatibility`; only the function envelope arm can produce a call. It checks literal field names, allowlisted functions, choice, count and schema before the response writer sees any call. |
+| §§9–10: stream, history and storage | Structured streaming buffers before parsing. Request-local pending-call maps match results by ID. Conversation append compares the previous snapshot; stored parent continuations recheck their parent under the key row lock. Scope and expiry are checked on both retrieval and mutation. |
+| §§11–12: dispatch and lifecycle | Middleware, scheduler and dispatch independently constrain the account. The selected session is captured before conversion and rechecked for model admission. The bound stream returns before the OAuth retry branch. Cancellation sends the WSS cancel frame and removes the pending waiter. The gateway request ID links validation telemetry to the socket operation and connection generation. |
+| §§13–15: provider and acceptance | The opt-in fixture uses the documented provider settings, a real OpenCode binary, a client-side MCP peer and concurrent subagents. The §14 table identifies the live gates that source review cannot close. |
+
+Database evidence from this audit: applied the production migrations on a
+private PostgreSQL 16 instance and ran `TestLocalOpenAIStoreOwnerIsolationAndAtomicity`,
+including the re-pin/remove-pin case. Only the Docker bootstrap in `TestMain`
+was replaced locally via Go's overlay; store code, migrations and test
+assertions were unmodified.

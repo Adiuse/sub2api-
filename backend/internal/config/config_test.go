@@ -117,6 +117,19 @@ func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
 	require.Equal(t, DefaultModelsListReadMaxBytes, cfg.Gateway.ModelsListReadMaxBytes)
 }
 
+func TestLoadBrowserAgentPins(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("gateway:\n  browser_agent_account_pins: {42: 71}\n"), 0600))
+	t.Setenv("CONFIG_FILE", configFile)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Gateway.BrowserAgentLocalToolsEnabled)
+	require.Equal(t, map[int64]int64{42: 71}, cfg.Gateway.BrowserAgentAccountPins)
+	cfg.Gateway.BrowserAgentAccountPins[42] = 0
+	require.ErrorContains(t, cfg.Validate(), "browser_agent_account_pins")
+}
+
 func TestLoadDefaultMinOutputTokens(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()

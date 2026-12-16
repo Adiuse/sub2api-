@@ -130,7 +130,7 @@ func TestConversationPayloadRejectsAmbiguousAndUnsupportedContent(t *testing.T) 
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := validateConversationPayload([]byte(tc.body)); err == nil {
+			if err := ValidateConversationPayload([]byte(tc.body)); err == nil {
 				t.Fatal("invalid conversation payload was accepted")
 			}
 		})
@@ -147,7 +147,7 @@ func TestConversationStreamMediaAndEncoding(t *testing.T) {
 		}
 	}
 	body := strings.Replace(string(validContractV1Conversation()), "hello", "\xff", 1)
-	if validateConversationPayload([]byte(body)) == nil {
+	if ValidateConversationPayload([]byte(body)) == nil {
 		t.Fatal("invalid UTF-8 accepted")
 	}
 }

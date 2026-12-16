@@ -104,7 +104,7 @@ func buildOperationRequest(id OperationID, body []byte, deviceID string) (browse
 		if id != OperationConversationCreate {
 			return browserRequest{}, operationSpec{}, errors.New("operation is not permitted to submit a request body")
 		}
-		if err := validateConversationPayload(body); err != nil {
+		if err := ValidateConversationPayload(body); err != nil {
 			return browserRequest{}, operationSpec{}, err
 		}
 	} else if len(body) != 0 {
@@ -575,7 +575,9 @@ func validConversationMediaType(value string) bool {
 	return err == nil && mediaType == "text/event-stream"
 }
 
-func validateConversationPayload(body []byte) error {
+// ValidateConversationPayload enforces the same plain-text wire contract on
+// the producing gateway and on the receiving browser agent.
+func ValidateConversationPayload(body []byte) error {
 	if len(body) == 0 || len(body) > maxRequestBodyBytes {
 		return errors.New("conversation operation requires a valid bounded JSON body")
 	}

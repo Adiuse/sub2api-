@@ -33,7 +33,9 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	defer cancel()
 	dir := t.TempDir()
 	marker := "file-" + newChatGPTWebID()
+	forbiddenMarker := "denied-" + newChatGPTWebID()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "sample.txt"), []byte(marker), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "denied.txt"), []byte(forbiddenMarker), 0600))
 	opened := make(chan *websocket.Conn, 1)
 	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var up websocket.Upgrader
@@ -56,7 +58,19 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	svc := &OpenAIGatewayService{browserAgentService: &BrowserAgentService{sessions: map[int64]*browserAgentSession{42: session}}}
 	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent}
 	observed := make(chan struct{}, 1)
+	permissionDenied := make(chan struct{}, 1)
+	children := make(chan struct{}, 1)
+	const leftTask = "Independent fixture task LEFT_813"
+	const rightTask = "Independent fixture task RIGHT_472"
 	go func() {
+		var firstChild browserAgentFrame
+		var firstWasLeft bool
+		reply := func(frame browserAgentFrame, data string) {
+			for _, event := range []browserAgentFrame{{Type: "response", EventType: "headers", Status: 200}, {Type: "response", EventType: "chunk", Data: data}, {Type: "result"}} {
+				event.RequestID = frame.RequestID
+				session.deliver(event)
+			}
+		}
 		for {
 			var frame browserAgentFrame
 			if client.ReadJSON(&frame) != nil {
@@ -68,23 +82,45 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 				if err != nil {
 					return
 				}
+				transcript := string(raw)
 				text := "Fixture title"
-				if strings.Contains(string(raw), "Allowed functions") {
-					text = `{"type":"function_call","calls":[{"name":"read","arguments":{"path":"sample.txt"}}]}`
-					if strings.Contains(string(raw), marker) && strings.Contains(string(raw), "function_call_output") {
+				if strings.Contains(transcript, "Allowed functions") {
+					left, right := strings.Contains(transcript, leftTask), strings.Contains(transcript, rightTask)
+					switch {
+					case left != right:
+						// Each child has its own transcript. Hold the first until
+						// the second request is actually in flight on the same socket.
+						if firstChild.RequestID == "" {
+							firstChild = frame
+							firstWasLeft = left
+							continue
+						}
+						if firstWasLeft == left || frame.AccountID != 42 || firstChild.AccountID != frame.AccountID {
+							t.Error("overlapping child turns must be independent and pinned to account 42")
+						}
+						childText := webLocalFixture(`{"type":"message","content":"Task completed"}`)
+						reply(firstChild, childText)
+						reply(frame, childText)
+						select {
+						case children <- struct{}{}:
+						default:
+						}
+						continue
+					case left && right:
 						text = fmt.Sprintf(`{"type":"message","content":%q}`, marker)
+					case strings.Contains(transcript, marker) && strings.Contains(transcript, "function_call_output"):
+						text = fmt.Sprintf(`{"type":"function_call","calls":[{"name":"subagent","arguments":{"agent":"general","description":"Run left fixture","prompt":%q}},{"name":"subagent","arguments":{"agent":"general","description":"Run right fixture","prompt":%q}}]}`, leftTask, rightTask)
 						select {
 						case observed <- struct{}{}:
 						default:
 						}
+					default:
+						text = `{"type":"function_call","calls":[{"name":"read","arguments":{"path":"sample.txt"}},{"name":"read","arguments":{"path":"denied.txt"}}]}`
 					}
 				}
 				data = webLocalFixture(text)
 			}
-			for _, reply := range []browserAgentFrame{{Type: "response", EventType: "headers", Status: 200}, {Type: "response", EventType: "chunk", Data: data}, {Type: "result"}} {
-				reply.RequestID = frame.RequestID
-				session.deliver(reply)
-			}
+			reply(frame, data)
 		}
 	}()
 	router := gin.New()
@@ -93,6 +129,33 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 		if err != nil {
 			c.Status(413)
 			return
+		}
+		if strings.Contains(string(raw), forbiddenMarker) {
+			t.Error("denied file reached the model")
+			c.Status(400)
+			return
+		}
+		var request chatGPTWebChatRequest
+		if err := json.Unmarshal(raw, &request); err != nil {
+			c.Status(400)
+			return
+		}
+		var blockedID string
+		for _, m := range request.Messages {
+			for _, call := range m.ToolCalls {
+				if call.Function.Name == "read" && strings.Contains(call.Function.Arguments, "denied.txt") {
+					blockedID = call.ID
+				}
+			}
+			if blockedID != "" && m.Role == "tool" && m.ToolCallID == blockedID {
+				result := strings.ToLower(string(m.Content))
+				if strings.Contains(result, "permission") || strings.Contains(result, "rule") || strings.Contains(result, "denied") {
+					select {
+					case permissionDenied <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 		pinned := WithBrowserAgentPolicy(c.Request.Context(), BrowserAgentPolicy{42, true})
 		if _, err = svc.ForwardChatGPTWeb(pinned, c, account, raw, ""); err != nil {
@@ -109,6 +172,11 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 		"settings": gin.H{"apiKey": "fixture", "baseURL": api.URL + "/v1"},
 		"models":   gin.H{"coder": gin.H{"modelID": "fixture"}},
 	}}}
+	cfg["permissions"] = []gin.H{
+		{"action": "read", "resource": "sample.txt", "effect": "allow"},
+		{"action": "read", "resource": "denied.txt", "effect": "deny"},
+		{"action": "subagent", "resource": "general", "effect": "allow"},
+	}
 	b, err := json.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "opencode.json"), b, 0600))
@@ -120,4 +188,10 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	require.NoError(t, err, string(output))
 	require.Contains(t, string(output), marker)
 	require.Len(t, observed, 1, "model fixture did not receive the file via tool result")
+	require.Len(t, permissionDenied, 1, "OpenCode did not return the permission error under the original tool call ID")
+	select {
+	case <-children:
+	case <-ctx.Done():
+		t.Fatal("two independent child sessions did not reach the gateway concurrently")
+	}
 }

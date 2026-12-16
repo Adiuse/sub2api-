@@ -31,6 +31,7 @@ and classifies bound Web failures as terminal. Do not duplicate those controls.
 
    ```sh
    curl --fail-with-body --header "Authorization: Bearer $SUB2API_KEY" \
+     --header 'X-ChatGPT-Web-Models: true' \
      https://gateway.example.com/v1/models
    ```
 
@@ -43,6 +44,7 @@ and classifies bound Web failures as terminal. Do not duplicate those controls.
      "providers": {
        "sub2api": {
          "package": "@opencode/ai/providers/openai-compatible",
+         "headers": {"X-ChatGPT-Web-Transport": "true", "X-ChatGPT-Web-Models": "true"},
          "settings": {
            "baseURL": "https://gateway.example.com/v1",
            "apiKey": "{env:SUB2API_KEY}"
@@ -56,7 +58,9 @@ and classifies bound Web failures as terminal. Do not duplicate those controls.
    Set the same provider on project agents with explicit model overrides.
    No ChatGPT credential is used by this provider. Gateway authentication sets
    the Web transport and models headers for the pinned group; callers cannot
-   opt out by omitting them. Group membership, billing and account capacity
+   opt out of the account boundary by omitting them. On a cluster the relay
+   runs before authentication, so send the above headers for owner discovery.
+   Group membership, billing and account capacity
    checks still apply. The authenticated group, not a client `project_id`,
    authorizes dispatch; use separate keys for project-local stored objects.
 
@@ -99,7 +103,10 @@ as previously issued by the server.
 - `TEST_OPENCODE_CLIENT=1 go test -tags unit ./internal/service -run
   '^TestBrowserAgentOpenCodeClient$' -count=1` runs a real isolated OpenCode
   binary, a temporary file with unpredictable contents and a fixture model.
-  The final answer requires the contents returned by the client tool.
+  The final answer requires the contents returned by the client tool. A second
+  parallel read is denied by the OpenCode permission policy. The client also
+  starts two real `general` subagents with distinct prompts; the fixture peer
+  holds the first child's reply until both are in flight on the pinned socket.
 - Live acceptance requires a deployed gateway with the implementation,
   a scoped key and a paired, confirmed online ChatGPT profile. On an authorized
   test workspace, write a random value to `sample.txt` and run `opencode run
@@ -109,3 +116,32 @@ as previously issued by the server.
   subagents and the bound account disconnected while a second account is online.
   Verify no execution is logged against the second account. A simulated model
   or successful CI job cannot close these live gates.
+
+## Traceability for specification §14
+
+Paths below are relative to `backend/internal`. Tests without live credentials
+verify protocol or policy boundaries only.
+
+| Requirement | Implementation | Evidence / remaining gate |
+|---|---|---|
+| Off by default; per-group rollout, rollback and status | `config/config.go`, `server/middleware/api_key_auth.go`, `handler/openai_gateway_browser_agent.go` | `TestLoadBrowserAgentPins`, `TestBrowserAgentRouteScope`, `TestBrowserAgentLocalToolsPolicy`; disable the flag without removing the pin |
+| Schema and choice | `service/chatgpt_web_local_compat.go` | `TestChatGPTWebLocalCompatibilityContracts` |
+| Parser, malformed or oversized output | `service/chatgpt_web_local_compat.go`, `chatgpt_web_content.go` | `TestChatGPTWebLocalJSONAndLimits`, `TestChatGPTWebLocalInvalidOutputNoSuccessOrReplay` |
+| Chat unary and buffered SSE | `service/chatgpt_web_transport.go` | Chat branches of `TestBrowserAgentLocalToolsRoundTrip`; real client below |
+| Responses unary and buffered SSE | `service/chatgpt_web_responses.go` | Responses branches of `TestBrowserAgentLocalToolsRoundTrip`; stored continuation below |
+| Unique IDs, matching and replay of parallel tool errors/results | `service/chatgpt_web_local_compat.go` | `TestBrowserAgentParallelResults`, `TestChatGPTWebLocalFunctionHistory` |
+| Stored continuation and deletion/TTL | `handler/browser_response_input.go`, `local_openai_responses.go`, `pkg/localopenai/store.go` | `TestBrowserStoredCallContinuation`, `TestBrowserStoredInputPrivateAndAtomic`, `TestLocalStreamingConversationAtomicAppend`, `TestLocalOpenAIStoreOwnerIsolationAndAtomicity` |
+| Cancellation, timeouts, frame bounds, no transport retry | `service/chatgpt_browser_agent.go`, `chatgpt_web_transport.go` | `TestGatewayCancelsOversizedStream`, `TestBrowserAgentCancellationReleasesBlockedDelivery`, `TestBrowserAgentCancelledRequestTombstonesAreBoundedAndExpire`; live disconnect still required |
+| Cluster handoff, revoke and pinning | `handler/browser_agent_cluster.go`, `service/browser_agent_cluster.go`, `browser_agent_policy.go`, `openai_*scheduling.go`, `openai_account_scheduler.go` | `TestBrowserConcurrentPeerRelay`, `TestBrowserClusterPostgresTakeover`, `TestBrowserAgentToolsCaptureConnectionBeforeConversion`, `TestBrowserAgentCatalogAdmissionPinsSession`; physical second account not exercised locally |
+| V1 vs V2 and scope regression | `service/browser_agent_media.go`, `pkg/chatgptbrowseragent/operations.go`, `media_turn.go` | `TestAgentTextOnly`, `TestBoundMediaTurn`, Browser Agent package and integration suites |
+| Resource limits and observability | `service/chatgpt_web_local_compat.go`, `chatgpt_browser_agent.go` | `TestBrowserAgentInboundFrameBounds`, `TestGatewayCancelsOversizedStream`; conversion log contains generated request ID, internal account ID, duration, count and bytes, not file contents |
+| Account isolation | `service/openai_account_scheduler.go`, `openai_gateway_scheduling.go` | `TestBrowserAgentToolsUnavailableAccountDoesNotUseHealthyPeer`; two deployed accounts still required |
+| Concurrent sessions | `service/chatgpt_browser_agent.go` | Overlapping left/right child requests on one socket in `TestBrowserAgentOpenCodeClient` |
+| Live OpenCode file read | `service/browser_agent_opencode_client_test.go` | Real file and client; fixture model and socket peer. Live ChatGPT pending |
+| Live permission denial | Same client test | OpenCode's configured deny rule; interactive refusal with live ChatGPT pending |
+| Live subagents | Same client test | Real manager and two general subagents, fixture upstream. Paired deployment pending |
+
+Reference run: OpenCode v2.5.1 on Linux. Local PostgreSQL fault tests need
+Docker; the local harness skipped them because the worker cannot access the
+Docker socket. Use the PR's GitHub Actions `test` job for integration and race
+results and its Security Scan for dependency findings.

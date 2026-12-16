@@ -32,7 +32,7 @@ func TestBrowserAgentLocalToolsPolicy(t *testing.T) {
 		{"disabled", 71, false, `{"tools":[{}]}`, 400},
 		{"wrong account", 72, true, `{}`, 503},
 		{"ambiguous", 71, true, `{"tools":[],"TOOLS":[]}`, 400},
-		{"offline", 71, true, `{"model":"fixture","input":"hello"}`, 502},
+		{"offline", 71, true, `{"model":"fixture","input":"hello"}`, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := WithBrowserAgentPolicy(t.Context(), BrowserAgentPolicy{tc.id, tc.enabled})
@@ -41,11 +41,10 @@ func TestBrowserAgentLocalToolsPolicy(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
 			_, err := svc.ForwardChatGPTWebResponses(ctx, c, account, []byte(tc.body), "")
 			require.Error(t, err)
+			require.Equal(t, tc.status, w.Code)
 			if tc.name == "offline" {
 				var retry *UpstreamFailoverError
 				require.NotErrorAs(t, err, &retry)
-			} else {
-				require.Equal(t, tc.status, w.Code)
 			}
 		})
 	}
@@ -80,6 +79,21 @@ func TestBrowserAgentParallelResults(t *testing.T) {
 	require.NoError(t, err)
 	_, err = input.compatibility.parse("fixture", envelope)
 	require.Error(t, err)
+}
+
+func TestBrowserAgentLocalToolsErrorAfterQueueHeartbeat(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	ctx := WithBrowserAgentPolicy(c.Request.Context(), BrowserAgentPolicy{AccountID: 42, LocalTools: true})
+	c.Header("Content-Type", "text/event-stream")
+	_, err := c.Writer.WriteString(": waiting\n\n")
+	require.NoError(t, err)
+	require.ErrorIs(t, finishWebDispatchError(ctx, c, errBrowserAgentBusy), errBrowserAgentBusy)
+	require.Contains(t, w.Body.String(), "event: error\n")
+	require.Contains(t, w.Body.String(), `"type":"error"`)
+	require.Contains(t, w.Body.String(), `"sequence_number":0`)
+	require.NotContains(t, w.Body.String(), "response.completed")
 }
 
 func TestBrowserAgentToolsCaptureConnectionBeforeConversion(t *testing.T) {

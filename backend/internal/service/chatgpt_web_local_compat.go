@@ -351,6 +351,7 @@ func (p *webLocalCompatibility) prepare(messages []chatgptweb.Message) []chatgpt
 	}
 	if p.toolMode() {
 		raw, _ := json.Marshal(p.tools)
+		_, _ = instruction.WriteString("Local function contract v1. ")
 		fmt.Fprintf(&instruction, "Return exactly one JSON object, without markdown. Choose either {\"type\":\"message\",\"content\":\"answer text\"} or {\"type\":\"function_call\",\"calls\":[{\"name\":\"defined_name\",\"arguments\":{}}]}. Never execute a function yourself. The application executes requested functions and may supply results later. Allowed functions: %s. Choice: %s. Required name (if any): %s. Parallel calls allowed: %t. If functions are required, do not return a message. ", raw, p.choice, p.named, p.parallel)
 	}
 	if p.format != "" {
@@ -382,8 +383,35 @@ func (p *webLocalCompatibility) prepare(messages []chatgptweb.Message) []chatgpt
 func (p *webLocalCompatibility) parse(model, text string) (webLocalResult, error) {
 	r := webLocalResult{text: text, finish: "stop"}
 	if p.toolMode() {
-		if _, err := webLocalJSON([]byte(text)); err != nil {
+		value, err := webLocalJSON([]byte(text))
+		if err != nil {
 			return r, errors.New("web local tool output is not valid JSON")
+		}
+		// encoding/json matches struct fields case-insensitively. Inspect the
+		// literal discriminator and the selected arm before decoding so aliases
+		// cannot override it or turn ordinary JSON into an executable request.
+		fields, ok := value.(map[string]any)
+		if !ok || len(fields) != 2 {
+			return r, errors.New("invalid Web local tool envelope")
+		}
+		switch fields["type"] {
+		case "message":
+			if _, ok := fields["content"].(string); !ok {
+				return r, errors.New("invalid Web local message envelope")
+			}
+		case "function_call":
+			calls, ok := fields["calls"].([]any)
+			if !ok {
+				return r, errors.New("invalid Web local function envelope")
+			}
+			for _, entry := range calls {
+				call, ok := entry.(map[string]any)
+				if !ok || len(call) != 2 || call["name"] == nil || call["arguments"] == nil {
+					return r, errors.New("invalid Web local function entry")
+				}
+			}
+		default:
+			return r, errors.New("unsupported Web local output type")
 		}
 		var envelope struct {
 			Type    string  `json:"type"`
@@ -755,16 +783,7 @@ func parseWebLocalChat(ctx context.Context, body []byte, r chatGPTWebChatRequest
 }
 
 func writeWebLocalOutputError(c *gin.Context) {
-	payload := gin.H{"error": gin.H{"type": "upstream_error", "code": "web_local_compatibility_failed", "message": "Web response did not satisfy the requested local compatibility contract"}}
-	if c.Writer.Written() {
-		// A concurrency-queue heartbeat may have committed SSE headers.
-		data, _ := json.Marshal(payload)
-		if _, err := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", data); err == nil {
-			c.Writer.Flush()
-		}
-		return
-	}
-	c.JSON(http.StatusBadGateway, payload)
+	writeWebError(c, http.StatusBadGateway, "upstream_error", "web_local_compatibility_failed", "Web response did not satisfy the requested local compatibility contract")
 }
 
 func writeWebLocalChat(c *gin.Context, r chatGPTWebChatRequest, id string, created int64, usage OpenAIUsage, p *webLocalCompatibility, result webLocalResult) error {

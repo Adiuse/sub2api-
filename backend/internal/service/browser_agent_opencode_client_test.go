@@ -34,6 +34,7 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	dir := t.TempDir()
 	marker := "file-" + newChatGPTWebID()
 	forbiddenMarker := "denied-" + newChatGPTWebID()
+	mcpMarker := "mcp-" + newChatGPTWebID()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "sample.txt"), []byte(marker), 0600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "denied.txt"), []byte(forbiddenMarker), 0600))
 	opened := make(chan *websocket.Conn, 1)
@@ -108,14 +109,14 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 						continue
 					case left && right:
 						text = fmt.Sprintf(`{"type":"message","content":%q}`, marker)
-					case strings.Contains(transcript, marker) && strings.Contains(transcript, "function_call_output"):
+					case strings.Contains(transcript, marker) && strings.Contains(transcript, mcpMarker) && strings.Contains(transcript, "function_call_output"):
 						text = fmt.Sprintf(`{"type":"function_call","calls":[{"name":"subagent","arguments":{"agent":"general","description":"Run left fixture","prompt":%q}},{"name":"subagent","arguments":{"agent":"general","description":"Run right fixture","prompt":%q}}]}`, leftTask, rightTask)
 						select {
 						case observed <- struct{}{}:
 						default:
 						}
 					default:
-						text = `{"type":"function_call","calls":[{"name":"read","arguments":{"path":"sample.txt"}},{"name":"read","arguments":{"path":"denied.txt"}}]}`
+						text = `{"type":"function_call","calls":[{"name":"read","arguments":{"path":"sample.txt"}},{"name":"read","arguments":{"path":"denied.txt"}},{"name":"fixture_lookup","arguments":{"key":"fixture"}}]}`
 					}
 				}
 				data = webLocalFixture(text)
@@ -125,6 +126,10 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	}()
 	router := gin.New()
 	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		if c.GetHeader("Authorization") != "Bearer fixture" || c.GetHeader("X-ChatGPT-Web-Transport") != "true" || c.GetHeader("X-ChatGPT-Web-Models") != "true" {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
 		raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20))
 		if err != nil {
 			c.Status(413)
@@ -169,13 +174,21 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	defer api.Close()
 	cfg := gin.H{"model": "fixture/coder", "providers": gin.H{"fixture": gin.H{
 		"package":  "@opencode/ai/providers/openai-compatible",
-		"settings": gin.H{"apiKey": "fixture", "baseURL": api.URL + "/v1"},
+		"settings": gin.H{"apiKey": "{env:SUB2API_KEY}", "baseURL": api.URL + "/v1"},
+		"headers":  gin.H{"X-ChatGPT-Web-Transport": "true", "X-ChatGPT-Web-Models": "true"},
 		"models":   gin.H{"coder": gin.H{"modelID": "fixture"}},
+	}}}
+	script, err := filepath.Abs("testdata/opencode_mcp_fixture.py")
+	require.NoError(t, err)
+	cfg["mcp"] = gin.H{"servers": gin.H{"fixture": gin.H{
+		"type": "local", "protocol": "legacy", "codemode": false,
+		"command": []string{"python3", script}, "environment": gin.H{"FIXTURE_RESULT": mcpMarker},
 	}}}
 	cfg["permissions"] = []gin.H{
 		{"action": "read", "resource": "sample.txt", "effect": "allow"},
 		{"action": "read", "resource": "denied.txt", "effect": "deny"},
 		{"action": "subagent", "resource": "general", "effect": "allow"},
+		{"action": "fixture_lookup", "resource": "*", "effect": "allow"},
 	}
 	b, err := json.Marshal(cfg)
 	require.NoError(t, err)
@@ -184,6 +197,7 @@ func TestBrowserAgentOpenCodeClient(t *testing.T) {
 	cmd.Dir = dir
 	// No inherited provider keys, session, CLI auth, or user configuration.
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "XDG_CONFIG_HOME=" + dir + "/config", "XDG_DATA_HOME=" + dir + "/data", "XDG_CACHE_HOME=" + dir + "/cache", "XDG_STATE_HOME=" + dir + "/state", "NO_PROXY=127.0.0.1,localhost"}
+	cmd.Env = append(cmd.Env, "SUB2API_KEY=fixture")
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
 	require.Contains(t, string(output), marker)

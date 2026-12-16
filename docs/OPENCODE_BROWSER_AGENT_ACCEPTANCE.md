@@ -19,7 +19,12 @@ and classifies bound Web failures as terminal. Do not duplicate those controls.
    there and confirm the displayed identity in the Sub2API admin pairing UI.
    The agent must be online and the account schedulable. Use a dedicated
    OpenAI group and issue its client key. Never reuse that key/group for a
-   different ChatGPT identity: persisted local objects belong to `(key, group)`.
+   different ChatGPT identity. Migration 261 scopes browser objects to
+   `(key, group, browser account)` for reads, updates, item references and
+   deletion. Unbound objects retain their old scope. Apply the migration and
+   upgrade all gateway replicas before enabling or changing pins. Pre-upgrade
+   responses with a recorded pin keep it; legacy conversations without a
+   recorded pin cannot be adopted by a pinned group.
 2. Set `gateway.browser_agent_account_pins: {42: 71}` (replace **42** with
    the group ID and **71** with its upstream account ID) and
    `gateway.browser_agent_local_tools_enabled: true` in the gateway YAML.
@@ -76,6 +81,24 @@ JSON schema subset rejects external `$ref`, unsupported schema keywords and
 unmatched results. Unsupported hosted tools are errors. V2 user attachments
 remain separately gated; tool results are textual. No WSS protocol upgrade.
 
+The schema allowlist is `type`, `title`, `description`, `default`, `enum`,
+`const`, `required`, `properties`, `additionalProperties`, `items`, `minimum`,
+`maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`,
+`maxLength`, `pattern`, `minItems`, `maxItems`, `minProperties`, and
+`maxProperties`. Object schemas at the root and boolean subschemas are
+supported. The inspector allows at most 20 nested levels and 2048 schema
+nodes. Structured output and tools can coexist: a message must satisfy the
+requested JSON format, while a function call must satisfy the function schema.
+Stop sequences cannot truncate structured output. Contract v1 permits up to
+1 MiB per converted text part and 16 MiB for the entire browser request.
+
+Conversion logs contain counts, duration and synthetic IDs. Debug-level
+transport events include a per-connection ID, cancellation and timeout.
+Prompt auditing is a separate operator setting under `internal/securityaudit`;
+its configured scanners, input size, pass-event policy and access controls
+apply to this route too. Its default payload TTL is 30 minutes, separate
+from the 30-day stored Responses expiry.
+
 Stateless clients replay the assistant call and matching result ID. Stored
 Responses can use an owned local conversation (`conv_local_…`); each append
 uses the store's optimistic transaction. Alternatively, a new pinned-group
@@ -85,7 +108,10 @@ The response row keeps its bounded transcript privately in `content` with
 the account pin; reads require the original key, group and pin. The same
 transaction, quota, 30-day expiry and delete cover both. Prior responses
 without a transcript cannot serve as parents. `store:false` on the next turn
-does not create another replayable snapshot. Do not mix the two reference modes.
+does not create another replayable snapshot. Each completed stored continuation
+records a successor on its parent in the same transaction. Competing stored
+continuations cannot both commit; a stale writer gets a conflict. For branching
+replay, send a complete stateless history. Do not mix the two reference modes.
 Client-supplied stateless history is checked for consistency, not attested
 as previously issued by the server.
 
@@ -104,7 +130,9 @@ as previously issued by the server.
   '^TestBrowserAgentOpenCodeClient$' -count=1` runs a real isolated OpenCode
   binary, a temporary file with unpredictable contents and a fixture model.
   The final answer requires the contents returned by the client tool. A second
-  parallel read is denied by the OpenCode permission policy. The client also
+  parallel read is denied by the OpenCode permission policy. A Python 3
+  stdio MCP peer advertises a function schema to OpenCode, and its independent
+  random result must return through the model transcript. The client also
   starts two real `general` subagents with distinct prompts; the fixture peer
   holds the first child's reply until both are in flight on the pinned socket.
 - Live acceptance requires a deployed gateway with the implementation,

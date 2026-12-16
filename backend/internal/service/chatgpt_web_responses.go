@@ -292,9 +292,16 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 			return result, err
 		}
 		if text.Len() > 0 || (input.compatibility.active() && firstToken != nil) {
+			if _, pinned := browserAgentPolicy(ctx); pinned {
+				if input.stream && !input.compatibility.active() {
+					_ = o.event("error", gin.H{"code": "upstream_error", "message": "ChatGPT Web stream interrupted", "param": nil})
+				} else {
+					writeWebLocalOutputError(c)
+				}
+			}
 			return result, err
 		}
-		return nil, chatGPTWebFailoverError(ctx, err)
+		return nil, finishWebDispatchError(ctx, c, err)
 	}
 	if text.Len() == 0 {
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
@@ -362,7 +369,7 @@ func (o *chatGPTWebResponseOutput) writeLocal(stream bool, result webLocalResult
 			if err := o.event("response.function_call_arguments.delta", gin.H{"output_index": index, "item_id": id, "delta": item["arguments"]}); err != nil {
 				return err
 			}
-			if err := o.event("response.function_call_arguments.done", gin.H{"output_index": index, "item_id": id, "arguments": item["arguments"]}); err != nil {
+			if err := o.event("response.function_call_arguments.done", gin.H{"output_index": index, "item_id": id, "name": item["name"], "arguments": item["arguments"]}); err != nil {
 				return err
 			}
 		} else {

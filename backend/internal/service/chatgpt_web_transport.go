@@ -358,9 +358,12 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 				return result, err
 			}
 			if output.Len() > 0 {
+				if _, pinned := browserAgentPolicy(ctx); pinned {
+					writeWebLocalOutputError(c)
+				}
 				return result, err
 			}
-			return nil, chatGPTWebFailoverError(ctx, err)
+			return nil, finishWebDispatchError(ctx, c, err)
 		}
 		if output.Len() == 0 {
 			return nil, errors.New("ChatGPT Web completed without visible assistant text")
@@ -425,9 +428,12 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		}
 		// Never silently replay a partially executed, billable generation.
 		if output.Len() > 0 || (compatibility.active() && firstToken != nil) {
+			if _, pinned := browserAgentPolicy(ctx); pinned {
+				writeWebLocalOutputError(c)
+			}
 			return result, err
 		}
-		return nil, chatGPTWebFailoverError(ctx, err)
+		return nil, finishWebDispatchError(ctx, c, err)
 	}
 	if output.Len() == 0 {
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
@@ -539,7 +545,52 @@ func writeChatGPTWebSSEChunk(c *gin.Context, id, model string, created int64, de
 }
 
 func writeChatGPTWebClientError(c *gin.Context, status int, message string) {
-	c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
+	kind := "invalid_request_error"
+	if status == http.StatusTooManyRequests {
+		kind = "rate_limit_error"
+	} else if status >= 500 {
+		kind = "upstream_error"
+	}
+	writeWebError(c, status, kind, kind, message)
+}
+
+func writeWebError(c *gin.Context, status int, kind, code, message string) {
+	payload := gin.H{"error": gin.H{"type": kind, "code": code, "message": message}}
+	if c.Writer.Written() {
+		// Before conversion finishes only queue heartbeats may have been
+		// written. No Responses lifecycle event has consumed sequence 0.
+		if c.Request != nil && strings.HasSuffix(c.Request.URL.Path, "/responses") {
+			payload = gin.H{"type": "error", "code": code, "message": message, "param": nil, "sequence_number": 0}
+		}
+		data, _ := json.Marshal(payload)
+		if _, err := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", data); err == nil {
+			c.Writer.Flush()
+		}
+		return
+	}
+	c.JSON(status, payload)
+}
+
+var errBrowserAgentOffline = errors.New("the paired ChatGPT Browser Agent is offline or not ready")
+var errBrowserAgentBusy = errors.New("the paired ChatGPT Browser Agent has no free slots")
+
+func finishWebDispatchError(ctx context.Context, c *gin.Context, err error) error {
+	if _, pinned := browserAgentPolicy(ctx); pinned && ctx.Err() == nil {
+		var upstream *chatgptweb.UpstreamError
+		switch {
+		case errors.Is(err, errBrowserAgentOffline):
+			writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Pinned Browser Agent is offline or not ready")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeChatGPTWebClientError(c, http.StatusGatewayTimeout, "Pinned Browser Agent timed out")
+		case errors.Is(err, errBrowserAgentBusy), errors.As(err, &upstream) && upstream.StatusCode == http.StatusTooManyRequests:
+			writeChatGPTWebClientError(c, http.StatusTooManyRequests, "Pinned Browser Agent is rate or concurrency limited")
+		case errors.As(err, &upstream) && (upstream.StatusCode == http.StatusUnauthorized || upstream.StatusCode == http.StatusForbidden):
+			writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Pinned browser profile needs authentication or user interaction")
+		case errors.As(err, &upstream) && upstream.StatusCode == http.StatusBadRequest:
+			writeChatGPTWebClientError(c, http.StatusBadRequest, "Model or converted payload exceeds the Browser Agent contract")
+		}
+	}
+	return chatGPTWebFailoverError(ctx, err)
 }
 
 func shouldRetryChatGPTWebUnauthorized(ctx context.Context, err error, emittedText bool) bool {

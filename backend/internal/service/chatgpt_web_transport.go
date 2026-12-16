@@ -636,6 +636,9 @@ func chatGPTWebFailoverError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if _, pinned := browserAgentPolicy(ctx); pinned {
+		return err
+	}
 	// A Browser Agent binding is an identity boundary, not an ordinary pooled
 	// OAuth account. Never turn its failures into a retry on another account.
 	if _, bound := browserAgentBindingFromContext(ctx); bound {

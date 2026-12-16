@@ -242,6 +242,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 	}
 	input.messages = input.compatibility.prepare(input.messages)
 	if len(input.messages) > 1000 {
+		writeChatGPTWebClientError(c, 400, "Too many Web messages after compatibility instructions")
 		return nil, errors.New("too many Web messages after compatibility instructions")
 	}
 	billingModel := resolveOpenAIForwardModel(account, input.model, "")

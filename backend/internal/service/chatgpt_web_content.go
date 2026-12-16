@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 )
 
@@ -60,6 +61,9 @@ func parseWebMessage(ctx context.Context, role string, raw json.RawMessage) (cha
 			_, _ = text.WriteString(*p.Text)
 			order = append(order, chatgptweb.MessagePart{Text: *p.Text, ImageIndex: -1})
 		case "image_url", "input_image", "file", "input_file":
+			if policy, pinned := browserAgentPolicy(ctx); pinned && policy.LocalTools && !chatgptbrowseragent.MediaEnabled() {
+				return m, errors.New("browser media is disabled")
+			}
 			if role != "user" || len(m.Attachments) >= chatgptweb.MaxAttachments {
 				return m, errors.New("web attachments must belong to user messages")
 			}

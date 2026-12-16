@@ -648,6 +648,9 @@ func parseWebLocalChat(ctx context.Context, body []byte, r chatGPTWebChatRequest
 	var results []json.RawMessage
 	messages := make([]chatgptweb.Message, 0, len(r.Messages))
 	for i, msg := range r.Messages {
+		if msg.ToolCallID != "" && msg.Role != "tool" {
+			return nil, nil, errors.New("tool_call_id requires a tool result message")
+		}
 		if len(msg.ToolCalls) > 0 || msg.FunctionCall != nil || msg.Role == "tool" || msg.Role == "function" {
 			hasHistory = true
 		}

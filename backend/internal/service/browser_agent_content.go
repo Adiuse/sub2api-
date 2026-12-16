@@ -36,18 +36,36 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	policy, pinned := browserAgentPolicy(ctx)
+	if pinned && (s == nil || s.browserAgentService == nil || account == nil || account.ID != policy.AccountID) {
+		writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Pinned Browser Agent unavailable")
+		return ctx, false, errors.New("pinned Browser Agent unavailable")
+	}
 	if s == nil || s.browserAgentService == nil || account == nil {
 		return ctx, false, nil
 	}
-	bound, err := s.browserAgentService.HasBinding(ctx, account.ID)
-	if err != nil {
-		writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Browser Agent binding unavailable")
-		return ctx, false, err
-	}
-	if !bound {
-		return ctx, false, nil
+	// A mandatory pin has no OAuth branch. Execute checks session availability
+	// again immediately before dispatch (and after model discovery).
+	if !pinned {
+		bound, err := s.browserAgentService.HasBinding(ctx, account.ID)
+		if err != nil {
+			writeChatGPTWebClientError(c, http.StatusServiceUnavailable, "Browser Agent binding unavailable")
+			return ctx, false, err
+		}
+		if !bound {
+			return ctx, false, nil
+		}
 	}
 	ctx = withBrowserAgentBinding(ctx, account.ID)
+	if pinned && policy.LocalTools {
+		// Chat/Responses decode the public envelope with the typed local Web
+		// adapters before browserTurn validates the actual downstream payload.
+		if !strictjson.Object(body) {
+			writeChatGPTWebClientError(c, http.StatusBadRequest, "Invalid or ambiguous Browser Agent request")
+			return ctx, true, errors.New("invalid Browser Agent request")
+		}
+		return ctx, true, nil
+	}
 	allowed := agentTextOnly(body)
 	if !allowed && chatgptbrowseragent.MediaEnabled() {
 		allowed = agentContentAllowed(body, true)

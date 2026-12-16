@@ -112,6 +112,12 @@ func isChatGPTWebUnauthorized(err error) bool {
 }
 
 func (s *OpenAIGatewayService) FetchChatGPTWebModels(ctx context.Context, account *Account) ([]chatgptweb.Model, error) {
+	if policy, pinned := browserAgentPolicy(ctx); pinned {
+		if account == nil || account.ID != policy.AccountID || s.browserAgentService == nil {
+			return nil, errors.New("pinned browser catalog is unavailable")
+		}
+		return s.browserAgentService.Models(ctx, account.ID)
+	}
 	credentialAccount, err := s.chatGPTWebCredentialAccount(ctx, account)
 	if err != nil {
 		return nil, err
@@ -283,6 +289,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 	}
 	messages = compatibility.prepare(messages)
 	if len(messages) > 1000 {
+		writeChatGPTWebClientError(c, 400, "Too many Web messages after compatibility instructions")
 		return nil, errors.New("too many Web messages after local compatibility instructions")
 	}
 	billingModel := resolveOpenAIForwardModel(account, request.Model, defaultMappedModel)

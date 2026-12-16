@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -487,7 +486,7 @@ func (p *webLocalCompatibility) parseForwardOutput(ctx context.Context, model, t
 	if policy, pinned := browserAgentPolicy(ctx); pinned && policy.LocalTools {
 		slog.InfoContext(ctx, "browser agent local output validated",
 			"request_id", forward.RequestID, "account_id", policy.AccountID,
-			"stream", forward.Stream, "upstream_ms", forward.Duration/time.Millisecond,
+			"stream", forward.Stream, "upstream_ms", forward.Duration.Milliseconds(),
 			"buffer_bytes", len(text), "tool_calls", len(result.calls), "valid", err == nil)
 	}
 	return result, err

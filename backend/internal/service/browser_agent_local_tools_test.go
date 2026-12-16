@@ -82,6 +82,39 @@ func TestBrowserAgentParallelResults(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestBrowserAgentToolsCaptureConnectionBeforeConversion(t *testing.T) {
+	first := &browserAgentSession{accountID: 42}
+	agent := &BrowserAgentService{sessions: map[int64]*browserAgentSession{42: first}}
+	svc := &OpenAIGatewayService{browserAgentService: agent}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx := WithBrowserAgentPolicy(t.Context(), BrowserAgentPolicy{AccountID: 42, LocalTools: true})
+	ctx, _, err := svc.checkAgentContent(ctx, c, &Account{ID: 42}, []byte(`{"input":"test"}`))
+	require.NoError(t, err)
+	agent.sessions[42] = &browserAgentSession{accountID: 42}
+	err = agent.Execute(ctx, 42, chatgptbrowseragent.OperationModelsList, nil, func(chatgptbrowseragent.ResponseEvent) error { return nil })
+	require.ErrorContains(t, err, "session changed")
+}
+
+func TestBrowserAgentToolsUnavailableAccountDoesNotUseHealthyPeer(t *testing.T) {
+	ctx := WithBrowserAgentPolicy(t.Context(), BrowserAgentPolicy{AccountID: 42, LocalTools: true})
+	other := &Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Status: StatusActive, Schedulable: true}
+	peer := &browserAgentSession{accountID: 99}
+	peer.ready.Store(true)
+	peer.lastBeat.Store(time.Now().UnixNano())
+	svc := &OpenAIGatewayService{browserAgentService: &BrowserAgentService{sessions: map[int64]*browserAgentSession{99: peer}}}
+	scheduler := &defaultOpenAIAccountScheduler{service: svc}
+	allowed, reason := scheduler.isAccountRequestCompatibleReason(ctx, other, OpenAIAccountScheduleRequest{RequiredCapability: OpenAIEndpointCapabilityChatGPTWeb})
+	require.False(t, allowed)
+	require.Equal(t, "browser_agent_account_pin", reason)
+	require.Equal(t, reason, openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, other, PlatformOpenAI, "fixture", false, OpenAIEndpointCapabilityChatGPTWeb))
+	missing := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent}
+	_, err := svc.FetchChatGPTWebModels(ctx, missing)
+	require.Error(t, err)
+	_, err = svc.FetchChatGPTWebModels(ctx, other)
+	require.Error(t, err)
+	require.Empty(t, peer.pending)
+}
+
 // The peer supplies catalog and model text only. The production gateway
 // performs admission, WSS dispatch, SSE parsing, validation and API writing.
 func TestBrowserAgentLocalToolsRoundTrip(t *testing.T) {

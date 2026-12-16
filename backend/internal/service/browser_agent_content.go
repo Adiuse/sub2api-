@@ -57,6 +57,12 @@ func (s *OpenAIGatewayService) checkAgentContent(ctx context.Context, c *gin.Con
 		}
 	}
 	ctx = withBrowserAgentBinding(ctx, account.ID)
+	if pinned {
+		s.browserAgentService.mu.RLock()
+		session := s.browserAgentService.sessions[account.ID]
+		s.browserAgentService.mu.RUnlock()
+		ctx = context.WithValue(ctx, browserAgentSessionKey{}, session)
+	}
 	if pinned && policy.LocalTools {
 		// Chat/Responses decode the public envelope with the typed local Web
 		// adapters before browserTurn validates the actual downstream payload.

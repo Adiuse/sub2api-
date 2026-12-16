@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -1577,6 +1578,10 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	}
 	s.mu.RLock()
 	session := s.sessions[accountID]
+	if captured, ok := ctx.Value(browserAgentSessionKey{}).(*browserAgentSession); ok && captured != session {
+		s.mu.RUnlock()
+		return errors.New("pinned browser session changed before dispatch")
+	}
 	if s.ownerLost.Load() {
 		s.mu.RUnlock()
 		return errors.New("browser agent gateway ownership lost")
@@ -1880,7 +1885,7 @@ func (session *browserAgentSession) pingLoop(done <-chan struct{}) {
 	}
 }
 
-func (session *browserAgentSession) execute(ctx context.Context, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+func (session *browserAgentSession) execute(ctx context.Context, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) (resultErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1890,6 +1895,17 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	if _, pinned := browserAgentPolicy(ctx); pinned {
+		start := time.Now()
+		defer func() {
+			// No browser identity, payload, headers or raw error text.
+			slog.DebugContext(ctx, "pinned browser operation finished",
+				"request_id", requestID, "account_id", session.accountID,
+				"operation", operation, "duration_ms", time.Since(start).Milliseconds(),
+				"canceled", errors.Is(ctx.Err(), context.Canceled),
+				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)
+		}()
+	}
 	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
 		(operation != chatgptbrowseragent.MultimodalV2 || !chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")

@@ -35,6 +35,7 @@ export default {
         browser: '浏览器',
         profile: '受管个人资料 ID',
         statusTitle: '连接状态',
+        localToolsEnabled: '已为绑定分组启用网关本地工具调用',
         notPaired: '此账号尚未配对浏览器代理。',
         refresh: '刷新状态',
         pairingPending: '配对码已生成，正在等待本地 Agent 连接。',

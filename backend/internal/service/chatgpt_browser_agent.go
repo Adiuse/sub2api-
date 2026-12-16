@@ -46,6 +46,7 @@ type BrowserAgentPairing struct {
 }
 
 type BrowserAgentStatus struct {
+	LocalToolsEnabled   bool            `json:"local_tools_enabled"`
 	Settings            json.RawMessage `json:"settings,omitempty"`
 	AgentID             string          `json:"agent_id"`
 	AccountID           int64           `json:"account_id"`

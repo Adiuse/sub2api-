@@ -35,6 +35,7 @@ export default {
         browser: 'Browser',
         profile: 'Managed profile ID',
         statusTitle: 'Connection status',
+        localToolsEnabled: 'Gateway-local tools enabled for pinned groups',
         notPaired: 'No Browser Agent is paired with this account.',
         refresh: 'Refresh status',
         pairingPending: 'Pairing code created; waiting for the local Agent to connect.',

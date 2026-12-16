@@ -51,6 +51,37 @@ func TestBrowserAgentLocalToolsPolicy(t *testing.T) {
 	}
 }
 
+func TestBrowserAgentParallelResults(t *testing.T) {
+	body := `{"model":"fixture","input":"test","tools":[{"type":"function","name":"read"}],"parallel_tool_calls":true}`
+	input, err := parseChatGPTWebResponses([]byte(body))
+	require.NoError(t, err)
+	envelope := `{"type":"function_call","calls":[{"name":"read","arguments":{}},{"name":"read","arguments":{}}]}`
+	result, err := input.compatibility.parse("fixture", envelope)
+	require.NoError(t, err)
+	require.Len(t, result.calls, 2)
+	first, second := result.calls[0].ID, result.calls[1].ID
+	require.NotEqual(t, first, second)
+	items := []gin.H{
+		{"type": "function_call", "call_id": first, "name": "read", "arguments": "{}"},
+		{"type": "function_call", "call_id": second, "name": "read", "arguments": "{}"},
+		{"type": "function_call_output", "call_id": second, "output": "permission denied"},
+		{"type": "function_call_output", "call_id": first, "output": "allowed"},
+	}
+	parse := func(history []gin.H) error {
+		b, err := json.Marshal(gin.H{"model": "fixture", "input": history})
+		require.NoError(t, err)
+		_, err = parseChatGPTWebResponses(b)
+		return err
+	}
+	require.NoError(t, parse(items))
+	require.Error(t, parse(items[:3]))
+	require.Error(t, parse(append(items, items[3])))
+	input, err = parseChatGPTWebResponses([]byte(strings.Replace(body, ":true", ":false", 1)))
+	require.NoError(t, err)
+	_, err = input.compatibility.parse("fixture", envelope)
+	require.Error(t, err)
+}
+
 // The peer supplies catalog and model text only. The production gateway
 // performs admission, WSS dispatch, SSE parsing, validation and API writing.
 func TestBrowserAgentLocalToolsRoundTrip(t *testing.T) {

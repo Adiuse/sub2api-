@@ -16,6 +16,9 @@ func WithBrowserAgentPolicy(ctx context.Context, policy BrowserAgentPolicy) cont
 }
 
 func browserAgentPolicy(ctx context.Context) (BrowserAgentPolicy, bool) {
+	if ctx == nil {
+		return BrowserAgentPolicy{}, false
+	}
 	policy, ok := ctx.Value(browserAgentPolicyKey{}).(BrowserAgentPolicy)
 	return policy, ok
 }

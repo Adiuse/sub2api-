@@ -223,8 +223,8 @@ func (o *chatGPTWebResponseOutput) finish(text string, usage OpenAIUsage) error 
 	return o.event("response.completed", gin.H{"response": o.response("completed", []gin.H{message}, &usage)})
 }
 
-// ForwardChatGPTWebResponses uses the same OAuth-only upstream and retry path
-// as Chat Completions. Scheduling, moderation and billing remain in Responses.
+// Chat and Responses share the account-bound transport and compatibility
+// parser. Scheduling, moderation and billing remain in the gateway handlers.
 func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c *gin.Context, account *Account, body []byte, clientModel string) (*OpenAIForwardResult, error) {
 	ctx, _, err := s.checkAgentContent(ctx, c, account, body)
 	if err != nil {
@@ -300,7 +300,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
 	}
 	if input.compatibility.active() {
-		local, parseErr := input.compatibility.parse(upstreamModel, text.String())
+		local, parseErr := input.compatibility.parseForwardOutput(ctx, upstreamModel, text.String(), result)
 		if parseErr != nil {
 			writeWebLocalOutputError(c)
 			return result, parseErr

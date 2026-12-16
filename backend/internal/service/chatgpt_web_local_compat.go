@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -476,6 +478,19 @@ func (p *webLocalCompatibility) parse(model, text string) (webLocalResult, error
 		}
 	}
 	return r, nil
+}
+
+// Only report locally generated IDs and bounded counts, never schemas,
+// arguments, model text or tool results.
+func (p *webLocalCompatibility) parseForwardOutput(ctx context.Context, model, text string, forward *OpenAIForwardResult) (webLocalResult, error) {
+	result, err := p.parse(model, text)
+	if policy, pinned := browserAgentPolicy(ctx); pinned && policy.LocalTools {
+		slog.InfoContext(ctx, "browser agent local output validated",
+			"request_id", forward.RequestID, "account_id", policy.AccountID,
+			"stream", forward.Stream, "upstream_ms", forward.Duration/time.Millisecond,
+			"buffer_bytes", len(text), "tool_calls", len(result.calls), "valid", err == nil)
+	}
+	return result, err
 }
 
 // Text-only tool results (string or Responses input_text parts); binary or

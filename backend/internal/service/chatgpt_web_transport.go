@@ -433,7 +433,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWeb(
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
 	}
 	if compatibility.active() {
-		local, parseErr := compatibility.parse(upstreamModel, output.String())
+		local, parseErr := compatibility.parseForwardOutput(ctx, upstreamModel, output.String(), result)
 		if parseErr != nil {
 			writeWebLocalOutputError(c)
 			return result, parseErr

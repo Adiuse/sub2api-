@@ -89,7 +89,7 @@ func TestLocalConversationItemReferenceOwnedSnapshot(t *testing.T) {
 	owner := localopenai.Owner{KeyID: 7, GroupID: 10}
 	ref := json.RawMessage(`{"type":"item_reference","id":"msg_local_source"}`)
 	snapshot := `{"type":"message","id":"msg_local_source","role":"user","content":"original"}`
-	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "msg_local_source").WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(snapshot))
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "msg_local_source", int64(0)).WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(snapshot))
 	expanded, err := h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{ref}, nil)
 	require.NoError(t, err)
 	require.JSONEq(t, snapshot, string(expanded[0]))
@@ -98,11 +98,11 @@ func TestLocalConversationItemReferenceOwnedSnapshot(t *testing.T) {
 	require.NotEqual(t, "msg_local_source", itemID(stored[0]))
 	_, err = h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{ref}, expanded)
 	require.ErrorIs(t, err, localopenai.ErrInvalid)
-	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(8), int64(10), "msg_local_source").WillReturnRows(sqlmock.NewRows([]string{"item"}))
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(8), int64(10), "msg_local_source", int64(0)).WillReturnRows(sqlmock.NewRows([]string{"item"}))
 	_, err = h.resolveLocalItemReferences(context.Background(), localopenai.Owner{KeyID: 8, GroupID: 10}, []json.RawMessage{ref}, nil)
 	require.ErrorIs(t, err, localopenai.ErrNotFound)
 	advanced := json.RawMessage(`{"type":"item_reference","id":"item_local_advanced"}`)
-	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "item_local_advanced").WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(`{"type":"mcp_call","id":"item_local_advanced","_sub2api_upstream_item_account":99}`))
+	mock.ExpectQuery("SELECT i.item FROM local_openai_objects").WithArgs(int64(7), int64(10), "item_local_advanced", int64(0)).WillReturnRows(sqlmock.NewRows([]string{"item"}).AddRow(`{"type":"mcp_call","id":"item_local_advanced","_sub2api_upstream_item_account":99}`))
 	_, err = h.resolveLocalItemReferences(context.Background(), owner, []json.RawMessage{advanced}, nil)
 	require.ErrorIs(t, err, localopenai.ErrInvalid)
 	require.NoError(t, mock.ExpectationsWereMet())

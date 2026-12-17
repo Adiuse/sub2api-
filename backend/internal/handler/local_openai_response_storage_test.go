@@ -53,6 +53,10 @@ func localStorageTestRouter(t *testing.T) (*gin.Engine, *LocalOpenAIHandler, sql
 }
 
 func expectLocalResponseStorage(mock sqlmock.Sqlmock, persistError error) {
+	expectLocalResponseStorageWithContent(mock, persistError, 0, []byte{})
+}
+
+func expectLocalResponseStorageWithContent(mock sqlmock.Sqlmock, persistError error, account int64, content driver.Value) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
@@ -61,7 +65,7 @@ func expectLocalResponseStorage(mock sqlmock.Sqlmock, persistError error) {
 	mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_storage", int64(10), "response").
 		WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
 	insert := mock.ExpectExec("INSERT INTO local_openai_objects").
-		WithArgs("resp_storage", int64(7), int64(10), "response", localStoredResponse, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{})
+		WithArgs("resp_storage", int64(7), int64(10), "response", localStoredResponse, content, sqlmock.AnyArg(), localResponseExpiryMatcher{}, account)
 	if persistError == nil {
 		insert.WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectCommit()
@@ -85,6 +89,83 @@ func TestLocalStoredResponseDefaultAllowsGatewaySizedInput(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.JSONEq(t, localStoredResponse, w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBrowserStoredCallContinuation(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}`
+	const request = `{"model":"fixture","store":false,"previous_response_id":"resp_parent","input":[{"type":"function_call_output","call_id":"call_1","output":"fixture data"}]}`
+	for _, account := range []int64{42, 43} {
+		r, h, mock := localStorageTestRouter(t)
+		replay := browserResponseInput{AccountID: 42, Items: []json.RawMessage{json.RawMessage(`{"role":"user","content":"read"}`), json.RawMessage(call)}}
+		content, err := json.Marshal(replay)
+		require.NoError(t, err)
+		mock.ExpectQuery("SELECT id, kind, metadata, content").WithArgs(int64(7), int64(10), "response", "resp_parent", account).WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow("resp_parent", "response", []byte(`{}`), content, time.Now(), nil))
+		r.Use(func(c *gin.Context) {
+			c.Request = c.Request.WithContext(service.WithBrowserAgentPolicy(c.Request.Context(), service.BrowserAgentPolicy{AccountID: account, LocalTools: true}))
+			c.Next()
+		})
+		r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+			require.Equal(t, int64(42), account, "wrong account dispatched")
+			body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+			require.NoError(t, err)
+			require.NotContains(t, string(body), "previous_response_id")
+			require.Contains(t, string(body), "fixture data")
+			require.NoError(t, service.ValidateChatGPTWebResponses(body))
+			c.Status(200)
+		}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(request)))
+		if account == 42 {
+			require.Equal(t, 200, w.Code)
+		} else {
+			require.Equal(t, 404, w.Code)
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestBrowserStoredInputPrivateAndAtomic(t *testing.T) {
+	r, h, mock := localStorageTestRouter(t)
+	r.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(service.WithBrowserAgentPolicy(c.Request.Context(), service.BrowserAgentPolicy{AccountID: 42, LocalTools: true}))
+		c.Next()
+	})
+	expectLocalResponseStorageWithContent(mock, nil, 42, []byte(`{"account_id":42,"items":[{"content":"private fixture input","role":"user","type":"message"}]}`))
+	r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) { c.Data(200, "application/json", []byte(localStoredResponse)) }))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"fixture","input":"private fixture input"}`)))
+	require.Equal(t, 200, w.Code)
+	require.JSONEq(t, localStoredResponse, w.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBrowserStoredParentAdvancedWhileGenerating(t *testing.T) {
+	r, h, mock := localStorageTestRouter(t)
+	r.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(service.WithBrowserAgentPolicy(c.Request.Context(), service.BrowserAgentPolicy{AccountID: 42, LocalTools: true}))
+		c.Next()
+	})
+	expectParent := func(child string) {
+		content, err := json.Marshal(browserResponseInput{AccountID: 42, Items: []json.RawMessage{json.RawMessage(`{"role":"user","content":"first"}`)}, ChildID: child})
+		require.NoError(t, err)
+		mock.ExpectQuery("SELECT id, kind, metadata, content").WithArgs(int64(7), int64(10), "response", "resp_parent", int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).
+				AddRow("resp_parent", "response", []byte(`{}`), content, time.Now(), nil))
+	}
+	expectParent("")
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
+	expectParent("resp_concurrent")
+	mock.ExpectRollback()
+	r.POST("/v1/responses", h.WrapResponses(func(c *gin.Context) {
+		c.Data(200, "application/json", []byte(localStoredResponse))
+	}))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"fixture","previous_response_id":"resp_parent","input":"next"}`)))
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.NotContains(t, w.Body.String(), "resp_storage")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -211,24 +292,24 @@ func TestLocalStreamingConversationAtomicAppend(t *testing.T) {
 				return sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}).AddRow(convID, "conversation", []byte(meta), []byte{}, created, nil)
 			}
 			query := "SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects"
-			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID).WillReturnRows(rows(prior))
+			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID, int64(0)).WillReturnRows(rows(prior))
 			mock.ExpectBegin()
 			mock.ExpectQuery("SELECT id FROM api_keys").WithArgs(int64(7), int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
 			mock.ExpectExec("DELETE FROM local_openai_objects").WithArgs(int64(7), int64(10)).WillReturnResult(sqlmock.NewResult(0, 0))
 			if tc.store {
 				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), "resp_stream_conv", int64(10), "response").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
-				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_stream_conv", int64(7), int64(10), "response", result, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs("resp_stream_conv", int64(7), int64(10), "response", result, []byte{}, sqlmock.AnyArg(), localResponseExpiryMatcher{}, int64(0)).WillReturnResult(sqlmock.NewResult(1, 1))
 			}
 			latest := prior
 			if tc.conflict {
 				latest = strings.Replace(prior, "history", "changed", 1)
 			}
-			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID).WillReturnRows(rows(latest))
+			mock.ExpectQuery(query).WithArgs(int64(7), int64(10), "conversation", convID, int64(0)).WillReturnRows(rows(latest))
 			if tc.conflict {
 				mock.ExpectRollback()
 			} else {
 				mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), convID, int64(10), "conversation").WillReturnRows(sqlmock.NewRows([]string{"bytes", "count"}).AddRow(0, 0))
-				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(convID, int64(7), int64(10), "conversation", localConversationAppendMatcher{}, []byte{}, created, nil).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectExec("INSERT INTO local_openai_objects").WithArgs(convID, int64(7), int64(10), "conversation", localConversationAppendMatcher{}, []byte{}, created, nil, int64(0)).WillReturnResult(sqlmock.NewResult(1, 1))
 				mock.ExpectCommit()
 			}
 			w := httptest.NewRecorder()
@@ -326,7 +407,7 @@ func TestLocalToolOutputFileReferences(t *testing.T) {
 				if owned {
 					rows.AddRow("file_local_abc", "file", []byte(`{"filename":"result.txt"}`), []byte("hello"), time.Now(), nil)
 				}
-				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_abc").WillReturnRows(rows)
+				mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").WithArgs(int64(7), int64(10), "file", "file_local_abc", int64(0)).WillReturnRows(rows)
 				called := false
 				r.POST("/v1/responses", h.ResolveFileReferences(1<<20, func(c *gin.Context) {
 					called = true

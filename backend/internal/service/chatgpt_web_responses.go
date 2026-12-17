@@ -223,8 +223,8 @@ func (o *chatGPTWebResponseOutput) finish(text string, usage OpenAIUsage) error 
 	return o.event("response.completed", gin.H{"response": o.response("completed", []gin.H{message}, &usage)})
 }
 
-// ForwardChatGPTWebResponses uses the same OAuth-only upstream and retry path
-// as Chat Completions. Scheduling, moderation and billing remain in Responses.
+// Chat and Responses share the account-bound transport and compatibility
+// parser. Scheduling, moderation and billing remain in the gateway handlers.
 func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c *gin.Context, account *Account, body []byte, clientModel string) (*OpenAIForwardResult, error) {
 	ctx, _, err := s.checkAgentContent(ctx, c, account, body)
 	if err != nil {
@@ -242,6 +242,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 	}
 	input.messages = input.compatibility.prepare(input.messages)
 	if len(input.messages) > 1000 {
+		writeChatGPTWebClientError(c, 400, "Too many Web messages after compatibility instructions")
 		return nil, errors.New("too many Web messages after compatibility instructions")
 	}
 	billingModel := resolveOpenAIForwardModel(account, input.model, "")
@@ -250,6 +251,7 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 	started := time.Now()
 	o := &chatGPTWebResponseOutput{c: c, id: "resp_" + newChatGPTWebID(), messageID: "msg_" + newChatGPTWebID(), model: clientModel, created: started.Unix()}
 	result := &OpenAIForwardResult{RequestID: newChatGPTWebID(), ResponseID: o.id, Model: clientModel, BillingModel: billingModel, UpstreamModel: upstreamModel, UpstreamEndpoint: "/backend-api/f/conversation", Stream: input.stream}
+	ctx = context.WithValue(ctx, browserGatewayRequestIDKey{}, result.RequestID)
 	c.Header("X-Sub2API-Usage-Estimated", "true")
 	var text strings.Builder
 	var firstToken *int
@@ -291,15 +293,22 @@ func (s *OpenAIGatewayService) ForwardChatGPTWebResponses(ctx context.Context, c
 			return result, err
 		}
 		if text.Len() > 0 || (input.compatibility.active() && firstToken != nil) {
+			if _, pinned := browserAgentPolicy(ctx); pinned {
+				if input.stream && !input.compatibility.active() {
+					_ = o.event("error", gin.H{"code": "upstream_error", "message": "ChatGPT Web stream interrupted", "param": nil})
+				} else {
+					writeWebLocalOutputError(c)
+				}
+			}
 			return result, err
 		}
-		return nil, chatGPTWebFailoverError(ctx, err)
+		return nil, finishWebDispatchError(ctx, c, err)
 	}
 	if text.Len() == 0 {
 		return nil, errors.New("ChatGPT Web completed without visible assistant text")
 	}
 	if input.compatibility.active() {
-		local, parseErr := input.compatibility.parse(upstreamModel, text.String())
+		local, parseErr := input.compatibility.parseForwardOutput(ctx, upstreamModel, text.String(), result)
 		if parseErr != nil {
 			writeWebLocalOutputError(c)
 			return result, parseErr
@@ -361,7 +370,7 @@ func (o *chatGPTWebResponseOutput) writeLocal(stream bool, result webLocalResult
 			if err := o.event("response.function_call_arguments.delta", gin.H{"output_index": index, "item_id": id, "delta": item["arguments"]}); err != nil {
 				return err
 			}
-			if err := o.event("response.function_call_arguments.done", gin.H{"output_index": index, "item_id": id, "arguments": item["arguments"]}); err != nil {
+			if err := o.event("response.function_call_arguments.done", gin.H{"output_index": index, "item_id": id, "name": item["name"], "arguments": item["arguments"]}); err != nil {
 				return err
 			}
 		} else {

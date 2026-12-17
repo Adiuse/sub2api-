@@ -74,7 +74,7 @@ func BindMediaTurn(raw []byte, scope MediaScope) ([]byte, error) {
 
 func validateMediaTurn(ctx context.Context, raw []byte, expected MediaScope) (*MediaTurn, error) {
 	turn, err := decodeTurn(raw)
-	if err != nil || !isCanonicalUUID(expected.Request) || validateConversationPayload(turn.Payload) != nil {
+	if err != nil || !isCanonicalUUID(expected.Request) || ValidateConversationPayload(turn.Payload) != nil {
 		return nil, errMediaTurn
 	}
 	var payload conversationPayload

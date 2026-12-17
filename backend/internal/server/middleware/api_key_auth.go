@@ -211,6 +211,19 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			return
 		}
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
+		if apiKey.GroupID != nil && cfg != nil {
+			if accountID, pinned := cfg.Gateway.BrowserAgentAccountPins[*apiKey.GroupID]; pinned {
+				if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformOpenAI || !browserAgentRouteAllowed(c) {
+					AbortWithError(c, http.StatusForbidden, "BROWSER_AGENT_SCOPE", "This group is restricted to Browser Agent routes")
+					return
+				}
+				ctx = service.WithBrowserAgentPolicy(ctx, service.BrowserAgentPolicy{
+					AccountID: accountID, LocalTools: cfg.Gateway.BrowserAgentLocalToolsEnabled,
+				})
+				c.Request.Header.Set("X-ChatGPT-Web-Transport", "true")
+				c.Request.Header.Set("X-ChatGPT-Web-Models", "true")
+			}
+		}
 		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
 		c.Request = c.Request.WithContext(ctx)
@@ -343,6 +356,22 @@ func apiKeyHeadersTooLarge(c *gin.Context) bool {
 	return len(c.GetHeader("Authorization")) > maxAPIKeyAuthorizationHeaderBytes ||
 		len(c.GetHeader("x-api-key")) > service.MaxAPIKeyCredentialBytes ||
 		len(c.GetHeader("x-goog-api-key")) > service.MaxAPIKeyCredentialBytes
+}
+
+// Match registered routes rather than prefixes: a new inference endpoint
+// must not inherit authorization to dispatch through another transport.
+func browserAgentRouteAllowed(c *gin.Context) bool {
+	switch c.FullPath() {
+	case "/v1/models":
+		return c.Request.Method == http.MethodGet
+	case "/v1/chat/completions", "/v1/responses":
+		return c.Request.Method == http.MethodPost
+	case "/v1/conversations", "/v1/conversations/:id", "/v1/conversations/:id/items",
+		"/v1/conversations/:id/items/:item_id", "/v1/responses/:id":
+		return true // Local objects use the existing authenticated owner checks.
+	default:
+		return false
+	}
 }
 
 func hasAPIKeyCredentialInput(c *gin.Context) bool {

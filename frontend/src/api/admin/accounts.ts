@@ -1154,6 +1154,7 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
 type BrowserLaunch = import('@/components/admin/account/browserLaunch').LaunchSettings
 
 export interface ChatGPTBrowserAgentStatus {
+  local_tools_enabled?: boolean
   settings?: BrowserLaunch | null
   agent_id: string
   account_id: number

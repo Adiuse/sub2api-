@@ -36,6 +36,9 @@ func TestChatGPTWebLocalCompatibilityContracts(t *testing.T) {
 	require.Equal(t, `{"count":2}`, result.calls[0].Function.Arguments)
 	for _, bad := range []string{
 		`{"type":"message","content":"not a tool"}`,
+		`{"Type":"function_call","calls":[{"name":"lookup","arguments":{"count":2}}]}`,
+		`{"type":"message","TYPE":"function_call","calls":[{"name":"lookup","arguments":{"count":2}}]}`,
+		`{"type":"function_call","calls":[{"Name":"lookup","arguments":{"count":2}}]}`,
 		`{"type":"function_call","calls":[{"name":"other","arguments":{"count":2}}]}`,
 		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":"2"}}]}`,
 		`{"type":"function_call","calls":[{"name":"lookup","arguments":{"count":2,"count":3}}]}`,

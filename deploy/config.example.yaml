@@ -233,6 +233,12 @@ security:
 # 网关配置
 # =============================================================================
 gateway:
+  # Only authenticated OpenAI groups mapped here can use gateway-local tools
+  # with a paired Browser Agent. Pins remain mandatory with tools disabled.
+  # Contract v1: up to 32 functions, 64 KiB of definitions, 8 calls per turn
+  # and 2 MiB buffered structured output. Only OpenCode executes the calls.
+  browser_agent_local_tools_enabled: false
+  browser_agent_account_pins: {} # e.g. {42: 71} (group ID: account ID)
   # Minimum max_output_tokens when converting Chat Completions or Anthropic requests to Responses (minimum 16, default 128)
   # Chat Completions 或 Anthropic 请求转换为 Responses 时的最小 max_output_tokens（最小 16，默认 128）
   min_output_tokens: 128

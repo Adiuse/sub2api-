@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -46,6 +47,7 @@ type BrowserAgentPairing struct {
 }
 
 type BrowserAgentStatus struct {
+	LocalToolsEnabled   bool            `json:"local_tools_enabled"`
 	Settings            json.RawMessage `json:"settings,omitempty"`
 	AgentID             string          `json:"agent_id"`
 	AccountID           int64           `json:"account_id"`
@@ -123,6 +125,7 @@ type browserAgentIdentity struct {
 
 type browserAgentSession struct {
 	conn                *websocket.Conn
+	connectionID        string // Gateway-generated generation; never a browser credential.
 	accountID           int64
 	agentID             string
 	profileID           string
@@ -1042,7 +1045,8 @@ FROM chatgpt_browser_agents WHERE id=$1::uuid`, agentID, string(launch)).Scan(
 	}
 
 	session := &browserAgentSession{
-		conn: conn, accountID: accountID, agentID: agentID, profileID: profileID,
+		connectionID: newChatGPTWebID(),
+		conn:         conn, accountID: accountID, agentID: agentID, profileID: profileID,
 		adminID: adminID, publicKey: append(ed25519.PublicKey(nil), publicKey...),
 		pending: make(map[string]chan browserAgentFrame), cancelled: make(map[string]time.Time), closed: make(chan struct{}),
 	}
@@ -1574,8 +1578,15 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 	if s == nil || s.ownerLost.Load() || accountID <= 0 || emit == nil {
 		return errors.New("invalid Browser Agent execution request")
 	}
+	if policy, pinned := browserAgentPolicy(ctx); pinned && policy.AccountID != accountID {
+		return errors.New("requested operation does not belong to the pinned browser account")
+	}
 	s.mu.RLock()
 	session := s.sessions[accountID]
+	if captured, ok := ctx.Value(browserAgentSessionKey{}).(*browserAgentSession); ok && captured != session {
+		s.mu.RUnlock()
+		return errors.New("pinned browser session changed before dispatch")
+	}
 	if s.ownerLost.Load() {
 		s.mu.RUnlock()
 		return errors.New("browser agent gateway ownership lost")
@@ -1584,7 +1595,7 @@ func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, oper
 		// HasBinding and the session lifecycle own scheduler mutations.
 		// A stale dispatch after Revoke must not recreate a removed block.
 		s.mu.RUnlock()
-		return errors.New("the paired ChatGPT Browser Agent is offline or not ready")
+		return errBrowserAgentOffline
 	}
 	s.mu.RUnlock()
 	if operation == chatgptbrowseragent.OperationConversationCreate || operation == chatgptbrowseragent.MultimodalV2 {
@@ -1879,7 +1890,7 @@ func (session *browserAgentSession) pingLoop(done <-chan struct{}) {
 	}
 }
 
-func (session *browserAgentSession) execute(ctx context.Context, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+func (session *browserAgentSession) execute(ctx context.Context, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) (resultErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1889,6 +1900,18 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	if _, pinned := browserAgentPolicy(ctx); pinned {
+		start := time.Now()
+		defer func() {
+			// No browser identity, payload, headers or raw error text.
+			slog.DebugContext(ctx, "pinned browser operation finished",
+				"request_id", requestID, "gateway_request_id", ctx.Value(browserGatewayRequestIDKey{}),
+				"account_id", session.accountID, "connection_id", session.connectionID,
+				"operation", operation, "duration_ms", time.Since(start).Milliseconds(),
+				"canceled", errors.Is(ctx.Err(), context.Canceled),
+				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)
+		}()
+	}
 	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
 		(operation != chatgptbrowseragent.MultimodalV2 || !chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")
@@ -1903,9 +1926,13 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 		return errors.New("browser agent connection is closed")
 	default:
 	}
-	if !session.ready.Load() || len(session.pending) >= 4 {
+	if !session.ready.Load() {
 		session.pendingMu.Unlock()
-		return errors.New("browser agent unavailable or busy")
+		return errBrowserAgentOffline
+	}
+	if len(session.pending) >= 4 {
+		session.pendingMu.Unlock()
+		return errBrowserAgentBusy
 	}
 	// A full reply queue must not stall other requests after its caller cancels.
 	if session.deliveryStops == nil {

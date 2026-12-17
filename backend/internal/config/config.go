@@ -1059,6 +1059,9 @@ const (
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// Pins remain effective when local tool conversion is switched off.
+	BrowserAgentLocalToolsEnabled bool            `mapstructure:"browser_agent_local_tools_enabled"`
+	BrowserAgentAccountPins       map[int64]int64 `mapstructure:"browser_agent_account_pins"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`
@@ -2170,6 +2173,7 @@ func setDefaults() {
 	viper.SetDefault("run_mode", RunModeStandard)
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("gateway.chatgpt_web_requirements_broker_url", "")
+	viper.SetDefault("gateway.browser_agent_local_tools_enabled", false)
 	viper.SetDefault("gateway.chatgpt_web_requirements_broker_key", "")
 	viper.SetDefault("gateway.chatgpt_web_requirements_broker_timeout_seconds", 10)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)
@@ -2861,6 +2865,11 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	for groupID, accountID := range c.Gateway.BrowserAgentAccountPins {
+		if groupID <= 0 || accountID <= 0 {
+			return fmt.Errorf("gateway.browser_agent_account_pins requires positive group and account IDs")
+		}
+	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}

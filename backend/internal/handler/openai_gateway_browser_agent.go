@@ -201,6 +201,14 @@ func (h *OpenAIGatewayHandler) GetBrowserAgentStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"connected": false, "agent": nil})
 		return
 	}
+	if h.cfg != nil && h.cfg.Gateway.BrowserAgentLocalToolsEnabled {
+		for _, pinned := range h.cfg.Gateway.BrowserAgentAccountPins {
+			if pinned == accountID {
+				status.LocalToolsEnabled = true
+				break
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"connected": status.Online, "agent": status})
 }
 

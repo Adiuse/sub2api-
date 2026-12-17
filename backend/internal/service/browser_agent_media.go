@@ -25,6 +25,9 @@ func browserTurn(ctx context.Context, model string, messages []chatgptweb.Messag
 		return "", nil, err
 	}
 	raw, err := json.Marshal(payload)
+	if err == nil {
+		err = chatgptbrowseragent.ValidateConversationPayload(raw)
+	}
 	if err != nil || !media {
 		return chatgptbrowseragent.OperationConversationCreate, raw, err
 	}

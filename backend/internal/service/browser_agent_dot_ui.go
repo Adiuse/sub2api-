@@ -72,10 +72,14 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 		return out, chatgptbrowseragent.ErrUnsupportedUpstream
 	}
 	var fields map[string]json.RawMessage
-	if err = json.Unmarshal(response.Bytes(), &fields); err != nil || len(fields) != 6 || string(fields["room_verified"]) != "false" || string(fields["delivery_verified"]) != "false" || string(fields["page_ready"]) != "true" || string(fields["composer_available"]) != "true" || (string(fields["draft_present"]) != "true" && string(fields["draft_present"]) != "false") {
+	expectedFields := 6
+	if target.IncludeUIEvidence {
+		expectedFields++
+	}
+	if err = json.Unmarshal(response.Bytes(), &fields); err != nil || len(fields) != expectedFields || fields["dot_id"] == nil || (target.IncludeUIEvidence != (fields["ui_evidence"] != nil)) || string(fields["room_verified"]) != "false" || string(fields["delivery_verified"]) != "false" || string(fields["page_ready"]) != "true" || string(fields["composer_available"]) != "true" || (string(fields["draft_present"]) != "true" && string(fields["draft_present"]) != "false") {
 		return chatgptbrowseragent.DotUIProbeResult{}, chatgptbrowseragent.ErrDotUIUnavailable
 	}
-	if err = json.Unmarshal(response.Bytes(), &out); err != nil || out.DotID != target.DotID {
+	if err = json.Unmarshal(response.Bytes(), &out); err != nil || out.DotID != target.DotID || target.IncludeUIEvidence != (out.UIEvidence != nil) || (out.UIEvidence != nil && !out.UIEvidence.Valid()) {
 		return chatgptbrowseragent.DotUIProbeResult{}, chatgptbrowseragent.ErrDotUIUnavailable
 	}
 

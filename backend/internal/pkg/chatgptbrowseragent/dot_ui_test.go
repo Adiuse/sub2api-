@@ -16,7 +16,7 @@ import (
 )
 
 func TestDotUIProbeContract(t *testing.T) {
-	for _, bad := range []string{`{"dot_id":"owner~dot","room_id":"anything"}`, `{"DOT_ID":"owner~dot"}`, `{"dot_id":null}`, `{"dot_id":"owner~dot","dot_id":"other~dot"}`, `{"dot_id":"owner~dot/other"}`, `{"dot_id":"owner~dot?url=x"}`, `{"dot_id":"dot"}`, `{"dot_id":"owner~dot","text":"message"}`, `{"dot_id":"owner~dot"}{}`} {
+	for _, bad := range []string{`{"dot_id":"owner~dot","room_id":"anything"}`, `{"dot_id":"owner~dot","include_ui_evidence":false}`, `{"dot_id":"owner~dot","include_ui_evidence":null}`, `{"dot_id":"owner~dot","INCLUDE_UI_EVIDENCE":true}`, `{"dot_id":"owner~dot","include_ui_evidence":true,"selector":"*"}`, `{"DOT_ID":"owner~dot"}`, `{"dot_id":null}`, `{"dot_id":"owner~dot","dot_id":"other~dot"}`, `{"dot_id":"owner~dot/other"}`, `{"dot_id":"owner~dot?url=x"}`, `{"dot_id":"dot"}`, `{"dot_id":"owner~dot","text":"message"}`, `{"dot_id":"owner~dot"}{}`} {
 		if _, err := ValidateDotUIProbe([]byte(bad)); err == nil {
 			t.Fatal(bad)
 		}
@@ -24,6 +24,9 @@ func TestDotUIProbeContract(t *testing.T) {
 	id := "owner~dot"
 	if _, err := ValidateDotUIProbe([]byte(`{"dot_id":"owner~dot"}`)); err != nil {
 		t.Fatal(err)
+	}
+	if req, err := ValidateDotUIProbe([]byte(`{"dot_id":"owner~dot","include_ui_evidence":true}`)); err != nil || !req.IncludeUIEvidence {
+		t.Fatal("valid diagnostic rejected", err)
 	}
 	if !isDotPage(dotPageURL(id), id) {
 		t.Fatal("valid target")
@@ -191,4 +194,105 @@ func TestDotUIProbeExpressionContract(t *testing.T) {
 // The only input here is a fabricated Dot ID.
 func TestDotUIProbeFixtureExpression(t *testing.T) {
 	fmt.Println("DOT_UI_EXPR_BASE64:" + base64.StdEncoding.EncodeToString([]byte(dotUIProbeExpression(dotPageURL("owner~dot")))))
+}
+
+func TestDotUIEvidenceFixtureExpression(t *testing.T) {
+	fmt.Println("DOT_UI_EVIDENCE_EXPR_BASE64:" + base64.StdEncoding.EncodeToString([]byte(dotUIProbeExpression(dotPageURL("owner~dot"), true))))
+}
+
+// A real WebSocket fake CDP peer: the visible diagnostic changes during
+// initial rendering. The Agent must wait for stable buckets, never click
+// or fetch anything, and close only its own disposable target.
+func TestDotUIEvidenceCDPSettling(t *testing.T) {
+	done := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		prefix := []string{"Target.createTarget", "Target.attachToTarget", "Page.enable", "Runtime.enable", "Page.navigate"}
+		loop := []string{"Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"}
+		index, reads := 0, 0
+		for {
+			var cmd struct {
+				ID        uint64         `json:"id"`
+				Method    string         `json:"method"`
+				SessionID string         `json:"sessionId"`
+				Params    map[string]any `json:"params"`
+			}
+			if err = conn.ReadJSON(&cmd); err != nil {
+				done <- err
+				return
+			}
+			if cmd.Method == "Target.closeTarget" {
+				if reads < 6 || index < len(prefix) || (index-len(prefix))%3 != 0 || cmd.Params["targetId"] != "disposable" {
+					done <- fmt.Errorf("premature/wrong cleanup after %d reads", reads)
+					return
+				}
+				err = conn.WriteJSON(map[string]any{"id": cmd.ID, "result": map[string]any{}})
+				done <- err
+				return
+			}
+			var want string
+			if index < len(prefix) {
+				want = prefix[index]
+			} else {
+				want = loop[(index-len(prefix))%3]
+			}
+			index++
+			if cmd.Method != want {
+				done <- fmt.Errorf("unexpected CDP command %s, expected %s", cmd.Method, want)
+				return
+			}
+			var value any = map[string]any{}
+			switch cmd.Method {
+			case "Target.createTarget":
+				value = map[string]any{"targetId": "disposable"}
+			case "Target.attachToTarget":
+				value = map[string]any{"sessionId": "scoped"}
+			case "Page.getFrameTree":
+				value = map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "f", "url": dotPageURL("owner~dot")}}}
+			case "Page.createIsolatedWorld":
+				value = map[string]any{"executionContextId": 123}
+			case "Runtime.evaluate":
+				if cmd.Params["expression"] != dotUIProbeExpression(dotPageURL("owner~dot"), true) || cmd.SessionID != "scoped" {
+					done <- fmt.Errorf("wrong evaluation scope")
+					return
+				}
+				reads++
+				e := DotUIEvidence{Version: 1, VisibleSendControls: 1}
+				if reads >= 2 {
+					e.VisibleMessageMarkers = 2
+				}
+				value = map[string]any{"result": map[string]any{"value": dotPageProbe{Same: true, Ready: true, Available: true, UIEvidence: &e}}}
+			}
+			if err = conn.WriteJSON(map[string]any{"id": cmd.ID, "result": value}); err != nil {
+				done <- err
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := dialCDP(ctx, "ws"+strings.TrimPrefix(server.URL, "http"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	a := &Agent{cdp: c}
+	result, err := a.probeDotPage(ctx, "owner~dot", true)
+	if err != nil || result.UIEvidence == nil || result.UIEvidence.VisibleMessageMarkers != 2 {
+		t.Fatalf("diagnostic failed: %+v %v", result, err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("missing cleanup")
+	}
 }

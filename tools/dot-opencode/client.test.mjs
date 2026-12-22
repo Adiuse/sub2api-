@@ -116,3 +116,51 @@ test("read-only mounted client uses real loopback HTTP and does not follow redir
     assert.equal(redirected,0)
   }finally{server.closeAllConnections();server.close()}
 })
+
+test("owner diagnostic returns only bucketed selector candidates; rejects forged or private payloads",async()=>{
+  const {pinnedDotUIClient}=await import("./client.mjs")
+  const evidence={version:1,composer_room_markers:1,composer_room_id_markers:1,composer_conversation_id_markers:0,composer_thread_id_markers:0,visible_room_markers:1,visible_message_markers:2,visible_message_role_markers:2,visible_log_regions:1,visible_message_link_candidates:0,visible_send_controls:1,enabled_send_controls:0,file_input_candidates:1}
+  let mode="valid"
+  const call=pinnedDotUIClient({baseURL:"http://127.0.0.1:34788/v1/sub2api/dot",gatewayToken:"fixture",fetchImpl:async(_url,init)=>{
+    assert.deepEqual(JSON.parse(init.body),{dot_id:"owner~dot",include_ui_evidence:true})
+    const base={dot_id:"owner~dot",page_ready:true,composer_available:true,draft_present:false,room_verified:false,delivery_verified:false}
+    if(mode==="old")return Response.json(base)
+    if(mode==="forged")return Response.json({...base,room_verified:true,ui_evidence:evidence})
+    if(mode==="extra")return Response.json({...base,ui_evidence:{...evidence,room_id:"synthetic-private"}})
+    if(mode==="invalid")return Response.json({...base,ui_evidence:{...evidence,visible_send_controls:0,enabled_send_controls:1}})
+    return Response.json({...base,ui_evidence:evidence})
+  }})
+  const request={dot_id:"owner~dot",include_ui_evidence:true}
+  assert.deepEqual((await call("probe",request)).ui_evidence,evidence)
+  for(const candidate of ["old","forged","extra","invalid"]){
+    mode=candidate;assert.deepEqual(await call("probe",request),{error:"invalid_response"})
+  }
+  await assert.rejects(call("probe",{dot_id:"owner~dot",include_ui_evidence:false}))
+  await assert.rejects(call("probe",{dot_id:"owner~dot",include_ui_evidence:true,selector:"private"}))
+})
+
+test("owner smoke --diagnose prints only shareable candidate buckets",async()=>{
+  const {spawn}=await import("node:child_process")
+  const {fileURLToPath}=await import("node:url")
+  const evidence={version:1,composer_room_markers:1,composer_room_id_markers:1,composer_conversation_id_markers:0,composer_thread_id_markers:0,visible_room_markers:1,visible_message_markers:2,visible_message_role_markers:2,visible_log_regions:1,visible_message_link_candidates:0,visible_send_controls:1,enabled_send_controls:0,file_input_candidates:1}
+  const dot="synthetic-owner~synthetic-dot",key="SYNTHETIC_SECRET",account="314159"
+  const server=createServer(async(req,res)=>{
+    assert.equal(req.headers.authorization,"Bearer "+key)
+    res.setHeader("content-type","application/json")
+    if(req.url.endsWith("/targets"))return res.end(JSON.stringify({account_id:account,dot_ids:[dot],source:"operator_configured",room_verified:false}))
+    const chunks=[]
+    for await(const c of req)chunks.push(c)
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()),{dot_id:dot,include_ui_evidence:true})
+    res.end(JSON.stringify({dot_id:dot,page_ready:true,composer_available:true,draft_present:true,room_verified:false,delivery_verified:false,ui_evidence:evidence}))
+  })
+  server.listen(0,"127.0.0.1");await once(server,"listening")
+  try{
+    const child=spawn(process.execPath,[fileURLToPath(new URL("./smoke.mjs",import.meta.url)),"default",dot,"--diagnose"],{env:{SUB2API_DOT_GATEWAY_URL:"http://127.0.0.1:"+server.address().port+"/v1/sub2api/dot",SUB2API_DOT_GATEWAY_TOKEN:key},stdio:["ignore","pipe","pipe"]})
+    let stdout="",stderr=""
+    child.stdout.on("data",c=>stdout+=c);child.stderr.on("data",c=>stderr+=c)
+    const [exit]=await once(child,"close")
+    assert.equal(exit,0,stderr)
+    assert.deepEqual(JSON.parse(stdout),{schema:"dot-ui-candidate-buckets-v1",ui_evidence:evidence,room_verified:false,delivery_verified:false,acceptance:"candidate_diagnostic_only"})
+    for(const sensitive of [dot,key,account,"draft_present","http://","https://"])assert.equal((stdout+stderr).includes(sensitive),false)
+  }finally{server.closeAllConnections();server.close()}
+})

@@ -47,10 +47,15 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 	for _, tc := range []struct {
 		name, result string
 		pass         bool
+		evidence     bool
 	}{
-		{"valid", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}`, true},
-		{"forged delivery", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":true,"delivery_verified":true}`, false},
-		{"wrong Dot", `{"dot_id":"other~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}`, false},
+		{"valid", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}`, true, false},
+		{"forged delivery", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":true,"delivery_verified":true}`, false, false},
+		{"wrong Dot", `{"dot_id":"other~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}`, false, false},
+		{"valid diagnostic", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false,"ui_evidence":{"version":1,"composer_room_markers":1,"composer_room_id_markers":1,"composer_conversation_id_markers":0,"composer_thread_id_markers":0,"visible_room_markers":1,"visible_message_markers":2,"visible_message_role_markers":2,"visible_log_regions":1,"visible_message_link_candidates":0,"visible_send_controls":1,"enabled_send_controls":0,"file_input_candidates":1}}`, true, true},
+		{"missing diagnostic", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}`, false, true},
+		{"private diagnostic", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false,"ui_evidence":{"version":1,"composer_room_markers":1,"composer_room_id_markers":1,"composer_conversation_id_markers":0,"composer_thread_id_markers":0,"visible_room_markers":1,"visible_message_markers":2,"visible_message_role_markers":2,"visible_log_regions":1,"visible_message_link_candidates":0,"visible_send_controls":1,"enabled_send_controls":0,"file_input_candidates":1,"room_id":"synthetic-private"}}`, false, true},
+		{"unsolicited diagnostic", `{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false,"ui_evidence":{"version":1,"composer_room_markers":1,"composer_room_id_markers":1,"composer_conversation_id_markers":0,"composer_thread_id_markers":0,"visible_room_markers":1,"visible_message_markers":2,"visible_message_role_markers":2,"visible_log_regions":1,"visible_message_link_candidates":0,"visible_send_controls":1,"enabled_send_controls":0,"file_input_candidates":1}}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -97,14 +102,18 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 				expectStatus()
 			}
 			done := make(chan error, 1)
-			go func() { _, err := svc.ProbeDotUI(ctx, 42, 7, []byte(`{"dot_id":"owner~dot"}`)); done <- err }()
+			requestBody := `{"dot_id":"owner~dot"}`
+			if tc.evidence {
+				requestBody = `{"dot_id":"owner~dot","include_ui_evidence":true}`
+			}
+			go func() { _, err := svc.ProbeDotUI(ctx, 42, 7, []byte(requestBody)); done <- err }()
 			var req browserAgentFrame
 			client.SetReadDeadline(time.Now().Add(4 * time.Second))
 			if err = client.ReadJSON(&req); err != nil {
 				t.Fatal(err)
 			}
 			decoded, err := base64.StdEncoding.DecodeString(req.BodyBase64)
-			if err != nil || req.AgentID != "agent" || req.ProfileID != "work" || req.AccountID != 42 || req.OperationID != string(chatgptbrowseragent.OperationDotUIProbe) || string(decoded) != `{"dot_id":"owner~dot"}` {
+			if err != nil || req.AgentID != "agent" || req.ProfileID != "work" || req.AccountID != 42 || req.OperationID != string(chatgptbrowseragent.OperationDotUIProbe) || string(decoded) != requestBody {
 				t.Fatalf("unscoped request: %+v", req)
 			}
 			if !sess.deliver(browserAgentFrame{Type: "response", RequestID: req.RequestID, EventType: "headers", Status: http.StatusOK}) || !sess.deliver(browserAgentFrame{Type: "response", RequestID: req.RequestID, EventType: "chunk", Data: tc.result}) || !sess.deliver(browserAgentFrame{Type: "result", RequestID: req.RequestID}) {

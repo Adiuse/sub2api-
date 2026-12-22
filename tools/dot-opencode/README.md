@@ -22,3 +22,17 @@ npm run typecheck
 ```
 
 The previous `localDotClient` job contract remains internally testable but is **not registered** as an operational tool. Until a verified room and delivery/feed transport exists, submit/status/refresh are not deployed; automatic sending, response delivery, attachments, task state and approvals are still unimplemented. This is intentionally not an automatic Dot connector. See [implementation status](../../docs/DOT_CONNECTOR_IMPLEMENTATION_FA.md).
+
+## Owner-run, redacted UI-contract diagnostic
+
+The remaining blocker for a real UI sending/receiving adapter is whether the current public Dot UI offers an observable, stable room/message binding. The selected upstream Tincan implementation identifies the composer and Send button, but its source explicitly says the Dot page URL does not identify a thread and its response is confirmed using a separate feed. This connector does not use that feed or any undocumented authentication route.
+
+After updating and building **both** Gateway and Browser Agent from this revision, with the same pairing, grant and environment as above, run:
+
+```sh
+node smoke.mjs default 'YOUR_CONFIGURED_COMPOUND_DOT_ID' --diagnose
+```
+
+Replace `default` with the selected local alias if using multiple accounts. The command does not submit a message or read message content. It uses the same restricted CDP probe and outputs only a fixed-size versioned set of selector-candidate buckets: **0** = none observed, **1** = one, **2** = two or more. Candidate marker types on the composer ancestors are reported separately; visible message-marker/role/log/link/control buckets are also included. The Agent waits for equal samples spanning at least 1.2 seconds to reduce early-render false negatives. Stable zero is not proof of absence. No Dot/account IDs, URLs, credentials, DOM contents or attribute values are printed in diagnostic mode.
+
+For a useful comparison, use a dedicated test Dot/room you own. Run once before a manually sent harmless synthetic test message and once after its reply is visible, observing the probe cooldown (at least 10 seconds between API requests). Share only the two JSON objects. The diagnostic does not click Send, download a file, approve anything, infer an actual room ID, or confirm reply delivery; both verification flags deliberately remain false. If no stable candidate appears, a fully automatic room/receipt adapter cannot be completed using this UI-only method without a different supported interface or further public UI evidence. Do not retry repeatedly or switch accounts to get around a hold.

@@ -200,3 +200,33 @@ npm test
 npm run typecheck
 ```
 - هیچ migration یا تغییری در main لازم نبود؛ Draft PR7 تنها مقصد تغییرات است. ارسال و دریافت واقعی، فایل، Approval و پذیرش عملیاتی همچنان بازند.
+
+## دور پنجم — تشخیص مانع واقعی قرارداد UI
+
+مبنا `fc9dac543437bcb887809946033ac47cf15f424c`. سورس هر دو مرجع منتخب مجدداً بررسی شد. [Tincan README:170](https://github.com/mvanhorn/agent-tincan/blob/e71638d20cde9e94a9c77b7dbb35cf83c23499b1/extension/README.md#L170) و [جدول selectorها در send.js:217–230](https://github.com/mvanhorn/agent-tincan/blob/e71638d20cde9e94a9c77b7dbb35cf83c23499b1/extension/send.js#L217-L230) صراحتاً composer و Send را معرفی می‌کنند، اما بدون selector پاسخ و با اتکا به feed برای تأیید. در سورس [Beeper در HEAD منتخب](https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9) نیز قرارداد رندرشده‌ای که اتاق و رسید را در UI ثابت کند پیدا نشد. هیچ endpoint یا مکانیزم احراز هویت آن feed وارد پروژه نشد.
+
+- گزینه صریح `include_ui_evidence:true` در همان operation خواندنی `dot.ui.probe` و Gateway قبلی اضافه شد؛ بدون این گزینه رفتار قبلی حفظ می‌شود. هیچ مسیر عمومی جدیدی، کلیک، اجرای JS دلخواه، دسترسی به تاریخچه، Cookie یا دادهٔ خصوصی اضافه نشده است.
+- `dot_ui_evidence.go`: با همان صفحه و profile/identity binding، فقط bucketهای ۰، ۱، یا ۲+ از selectorهای ثابت کاندید گردآوری می‌شوند. نوع candidate روی والد composer جدا است (room، conversation، thread)؛ همچنین پیام، نقش، link، log، Send، کنترل فعال Send و ورودی فایل. مقدار شناسه/لینک، متن خارج از بررسی boolean پیش‌نویس و HTML خوانده یا ارسال نمی‌شود؛ وضعیت فعال‌بودن Send فقط به‌صورت bucket و کنترل draft قبلی صرفاً boolean گزارش می‌شود. محیط باید بدون dialog/login/CAPTCHA و دارای یک composer باشد. سه یا چند نمونه یکسان در فاصله حداقل ۱٫۲ ثانیه لازم است (برای کاهش false-negative در رندر اولیه).
+- Agent و Gateway و Node client هر سه schema محدود و فیلدهای دقیق را کنترل می‌کنند؛ مقدار غیرمجاز، payload اضافه، پاسخ diagnostic غایب یا ناخواسته و ادعای جعلی room/delivery رد می‌شوند. تشخیص candidate به هیچ عنوان اثبات هویت room یا receipt نیست.
+- `smoke.mjs default YOUR_DOT_ID --diagnose`: فقط JSON آمار ثابت بدون شناسه حساب/Dot، URL، محتوای پیام، draft یا secret چاپ می‌کند. مالک می‌تواند قبل و بعد از یک پیام آزمایشی که خودش در رابط عمومی می‌فرستد این دستور را اجرا کند. این دادهٔ حداقلی گام لازم برای تعیین قرارداد واقعی مرحله ارسال/دریافت است. جزئیات [README](../tools/dot-opencode/README.md).
+
+این دور **adapter واقعی ارسال/دریافت، فایل و Approval را کامل نمی‌کند**. دلیل باقی‌ماندن، نبود شاهد UI واقعی برای room/receipt است، نه کمبود یک لایه HTTP جدید. خروجی candidate صفر نیز دلیل قطعی نبود قابلیت نیست. هیچ فرض یا fixture معادل پذیرش عملیاتی گزارش نمی‌شود.
+
+### شواهد دور پنجم
+
+- Go 1.27.5: آزمون قرارداد دقیق diagnostic، رد JSON و دادهٔ خصوصی اضافه، تست WSS واقعی با peer ساختگی برای تغییر sample و انتظار پایدارشدن، cleanup، درخواست و پاسخ diagnostic مجاز، diagnostic غایب/ناخواسته و منع دسترسی owner/Pin غلط. تست‌های هدفمند بسته‌های Agent، service، handler و routes PASS شدند. آزمون‌ها روی دادهٔ مصنوعی هستند، نه حساب واقعی.
+- Chromium واقعی با Playwright و صفحات ساختگی (همه درخواست‌های خارجی intercept شدند): دو تست fixture PASS؛ شمارنده‌های composer/room/message/Send، عناصر مخفی/تکراری، dialog و عدم افشای متن/شناسه کنترل شدند.
+- Node: هشت تست شامل HTTP loopback، schema diagnostic و اجرای واقعی `smoke.mjs --diagnose` در subprocess با دادهٔ مصنوعی PASS؛ Typecheck OpenCode PASS. خروجی diagnostic فاقد شناسه حساب/Dot، URL، متن و secret است.
+- اجرای دقیق:
+```bash
+cd backend
+go test -p 1 -count=1 -v -run '^TestDotUI|^TestDotGateway' ./internal/pkg/chatgptbrowseragent ./internal/service ./internal/handler ./internal/server/routes
+cd ../tools/dot-ui-fixture
+npm ci --ignore-scripts
+node --test probe.test.mjs
+cd ../dot-opencode
+npm ci --ignore-scripts
+npm test
+npm run typecheck
+```
+- Build جامع، حساب Plus واقعی، ارسال/دریافت، تأیید عملیاتی و merge در این دور انجام نشده‌اند.

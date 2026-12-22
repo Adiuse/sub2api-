@@ -31,16 +31,18 @@ var ErrDotUIInteractionRequired = errors.New("Dot UI requires user interaction")
 func DotUIProbeEnabled() bool { return os.Getenv("BROWSER_AGENT_DOT_UI_PROBE_ENABLED") == "1" }
 
 type DotUIProbeRequest struct {
-	DotID string `json:"dot_id"`
+	DotID             string `json:"dot_id"`
+	IncludeUIEvidence bool   `json:"include_ui_evidence,omitempty"`
 }
 
 type DotUIProbeResult struct {
-	DotID             string `json:"dot_id"`
-	PageReady         bool   `json:"page_ready"`
-	ComposerAvailable bool   `json:"composer_available"`
-	DraftPresent      bool   `json:"draft_present"`
-	RoomVerified      bool   `json:"room_verified"`
-	DeliveryVerified  bool   `json:"delivery_verified"`
+	DotID             string         `json:"dot_id"`
+	PageReady         bool           `json:"page_ready"`
+	ComposerAvailable bool           `json:"composer_available"`
+	DraftPresent      bool           `json:"draft_present"`
+	RoomVerified      bool           `json:"room_verified"`
+	DeliveryVerified  bool           `json:"delivery_verified"`
+	UIEvidence        *DotUIEvidence `json:"ui_evidence,omitempty"`
 }
 
 func ValidateDotUIProbe(body []byte) (DotUIProbeRequest, error) {
@@ -51,7 +53,8 @@ func ValidateDotUIProbe(body []byte) (DotUIProbeRequest, error) {
 	// Reject aliases such as DOT_ID or null before typed decoding. The
 	// same exact field is used by gateway authorization and Agent dispatch.
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || len(fields) != 1 || fields["dot_id"] == nil {
+	if json.Unmarshal(body, &fields) != nil || fields["dot_id"] == nil ||
+		(len(fields) != 1 && (len(fields) != 2 || string(fields["include_ui_evidence"]) != "true")) {
 		return p, errors.New("invalid Dot UI probe request")
 	}
 	d := json.NewDecoder(bytes.NewReader(body))
@@ -76,8 +79,12 @@ func isDotPage(raw, id string) bool {
 // Attribution: ../dotconnector/TINCAN-NOTICE.txt. No HTML/text/history/credentials are returned.
 // A visible composer does NOT identify a room or acknowledge any submission.
 // The expected URL is a quoted validated input; nothing from the page is code.
-func dotUIProbeExpression(expected string) string {
+func dotUIProbeExpression(expected string, includeEvidence ...bool) string {
 	quoted, _ := json.Marshal(expected)
+	evidence := ""
+	if len(includeEvidence) == 1 && includeEvidence[0] {
+		evidence = dotUIEvidenceExpression
+	}
 	return `(() => {
 const expected = ` + string(quoted) + `;
 if (location.href !== expected) return {same:false};
@@ -85,16 +92,19 @@ const visible = e => !!(e && e.isConnected && e.getClientRects().length && getCo
 const blocked = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], #challenge-form, iframe[src*="challenges.cloudflare.com"], [data-testid="login-button"], a[href*="/auth/login"]')].some(visible);
 const candidates = [...document.querySelectorAll('div[role="textbox"][aria-label="Message"], div.ProseMirror[contenteditable="true"][aria-label="Message"]')].filter(e => visible(e) && e.isContentEditable);
 const available = candidates.length === 1;
-return {same:true,ready:document.readyState !== "loading",blocked,available,draft:available && (candidates[0].textContent || "").trim().length > 0};
+const state = {same:true,ready:document.readyState !== "loading",blocked,available,draft:available && (candidates[0].textContent || "").trim().length > 0};
+` + evidence + `
+return state;
 })()`
 }
 
 type dotPageProbe struct {
-	Same      bool `json:"same"`
-	Ready     bool `json:"ready"`
-	Blocked   bool `json:"blocked"`
-	Available bool `json:"available"`
-	Draft     bool `json:"draft"`
+	Same       bool           `json:"same"`
+	Ready      bool           `json:"ready"`
+	Blocked    bool           `json:"blocked"`
+	Available  bool           `json:"available"`
+	Draft      bool           `json:"draft"`
+	UIEvidence *DotUIEvidence `json:"ui_evidence,omitempty"`
 }
 
 func (a *Agent) executeDotUIProbe(ctx context.Context, request OperationRequest, emit func(ResponseEvent) error) error {
@@ -119,14 +129,14 @@ func (a *Agent) executeDotUIProbe(ctx context.Context, request OperationRequest,
 	if err = a.ensureBoundIdentity(ctx, request.AccountID, request.ProfileID); err != nil {
 		return err
 	}
-	probe, err := a.probeDotPage(ctx, p.DotID)
+	probe, err := a.probeDotPage(ctx, p.DotID, p.IncludeUIEvidence)
 	if err != nil {
 		return err
 	}
 	if err = a.ensureBoundIdentity(ctx, request.AccountID, request.ProfileID); err != nil {
 		return err
 	}
-	out, err := json.Marshal(DotUIProbeResult{DotID: p.DotID, PageReady: probe.Ready, ComposerAvailable: probe.Available, DraftPresent: probe.Draft})
+	out, err := json.Marshal(DotUIProbeResult{DotID: p.DotID, PageReady: probe.Ready, ComposerAvailable: probe.Available, DraftPresent: probe.Draft, UIEvidence: probe.UIEvidence})
 	if err != nil {
 		return err
 	}
@@ -136,7 +146,8 @@ func (a *Agent) executeDotUIProbe(ctx context.Context, request OperationRequest,
 	return emit(ResponseEvent{Type: "chunk", Data: string(out)})
 }
 
-func (a *Agent) probeDotPage(ctx context.Context, id string) (dotPageProbe, error) {
+func (a *Agent) probeDotPage(ctx context.Context, id string, includeEvidence ...bool) (dotPageProbe, error) {
+	wantEvidence := len(includeEvidence) == 1 && includeEvidence[0]
 	if a == nil || a.cdp == nil || !dotidentity.Valid(id) {
 		return dotPageProbe{}, ErrDotUIUnavailable
 	}
@@ -174,6 +185,12 @@ func (a *Agent) probeDotPage(ctx context.Context, id string) (dotPageProbe, erro
 	}
 	timer := time.NewTicker(300 * time.Millisecond)
 	defer timer.Stop()
+	// Give asynchronously rendered UI a bounded settling window. Three
+	// consecutive equal samples, spanning at least 1.2s, are required for
+	// diagnostics. Zero candidates still does not prove upstream absence.
+	var lastEvidence DotUIEvidence
+	var firstEqual time.Time
+	equalSamples := 0
 	for {
 		var tree struct {
 			FrameTree struct {
@@ -203,7 +220,7 @@ func (a *Agent) probeDotPage(ctx context.Context, id string) (dotPageProbe, erro
 				} `json:"result"`
 				Exception json.RawMessage `json:"exceptionDetails"`
 			}
-			if err := a.cdp.command(ctx, session, "Runtime.evaluate", map[string]any{"contextId": world.ID, "expression": dotUIProbeExpression(expected), "returnByValue": true}, &evaluated); err != nil || len(evaluated.Exception) > 0 {
+			if err := a.cdp.command(ctx, session, "Runtime.evaluate", map[string]any{"contextId": world.ID, "expression": dotUIProbeExpression(expected, wantEvidence), "returnByValue": true}, &evaluated); err != nil || len(evaluated.Exception) > 0 {
 				return dotPageProbe{}, ErrDotUIUnavailable
 			}
 			state := evaluated.Result.Value
@@ -214,7 +231,25 @@ func (a *Agent) probeDotPage(ctx context.Context, id string) (dotPageProbe, erro
 				return dotPageProbe{}, ErrDotUIInteractionRequired
 			}
 			if state.Ready && state.Available {
-				return state, nil
+				if wantEvidence != (state.UIEvidence != nil) || (wantEvidence && !state.UIEvidence.Valid()) {
+					return dotPageProbe{}, ErrDotUIUnavailable
+				}
+				if !wantEvidence {
+					return state, nil
+				}
+				now := time.Now()
+				if equalSamples == 0 || lastEvidence != *state.UIEvidence {
+					lastEvidence = *state.UIEvidence
+					firstEqual = now
+					equalSamples = 1
+				} else {
+					equalSamples++
+				}
+				if equalSamples >= 3 && now.Sub(firstEqual) >= 1200*time.Millisecond {
+					return state, nil
+				}
+			} else {
+				equalSamples = 0
 			}
 		}
 		select {

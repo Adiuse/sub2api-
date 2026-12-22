@@ -78,7 +78,9 @@ export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fet
   return async (op,input,signal) => {
     if (!input || typeof input !== "object" || Array.isArray(input) ||
         (op === "targets" ? Object.keys(input).length !== 0 :
-         op !== "probe" || Object.keys(input).length !== 1 || typeof input.dot_id !== "string" || dotPattern.exec(input.dot_id)?.[0] !== input.dot_id)) {
+         op !== "probe" || (Object.keys(input).length !== 1 && (Object.keys(input).length !== 2 || input.include_ui_evidence !== true)) ||
+         Object.keys(input).some(k=>k!=="dot_id"&&k!=="include_ui_evidence") ||
+         (Object.hasOwn(input,"include_ui_evidence") && input.include_ui_evidence!==true) || typeof input.dot_id !== "string" || dotPattern.exec(input.dot_id)?.[0] !== input.dot_id)) {
       throw new Error("Invalid read-only Dot operation")
     }
     const bounded=AbortSignal.timeout(45000)
@@ -118,10 +120,22 @@ export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fet
           out.dot_ids.some(id=>typeof id!=="string"||dotPattern.exec(id)?.[0]!==id))throw new Error("Invalid target list")
         return {account_id:out.account_id,dot_ids:out.dot_ids,source:"operator_configured",room_verified:false}
       }
-      if(Object.keys(out).length!==6||out.dot_id!==input.dot_id||out.page_ready!==true||out.composer_available!==true||
+      const wantEvidence=input.include_ui_evidence===true
+      if(Object.keys(out).length!==(wantEvidence?7:6)||out.dot_id!==input.dot_id||out.page_ready!==true||out.composer_available!==true||
         typeof out.draft_present!=="boolean"||out.delivery_verified!==false)throw new Error("Invalid probe")
+      let ui_evidence
+      if(wantEvidence){
+        const e=out.ui_evidence
+        const keys=["version","composer_room_markers","composer_room_id_markers","composer_conversation_id_markers","composer_thread_id_markers","visible_room_markers","visible_message_markers","visible_message_role_markers","visible_log_regions","visible_message_link_candidates","visible_send_controls","enabled_send_controls","file_input_candidates"]
+        if(!e||typeof e!=="object"||Array.isArray(e)||Object.keys(e).length!==keys.length||
+          e.version!==1||keys.some(k=>!Number.isInteger(e[k])||e[k]<0||e[k]>2)||
+          e.enabled_send_controls>e.visible_send_controls||e.composer_room_markers>e.visible_room_markers||
+          [e.composer_room_id_markers,e.composer_conversation_id_markers,e.composer_thread_id_markers].some(n=>n>e.composer_room_markers)||
+          (e.composer_room_id_markers+e.composer_conversation_id_markers+e.composer_thread_id_markers<e.composer_room_markers))throw new Error("Invalid redacted UI evidence")
+        ui_evidence=Object.fromEntries(keys.map(k=>[k,e[k]]))
+      }
       return {dot_id:out.dot_id,page_ready:true,composer_available:true,draft_present:out.draft_present,room_verified:false,delivery_verified:false,
-        manual_handoff_url:"https://chatgpt.com/dots/"+out.dot_id,manual_action_required:true}
+        manual_handoff_url:"https://chatgpt.com/dots/"+out.dot_id,manual_action_required:true,...(wantEvidence?{ui_evidence}:{})}
     } catch { return {error:"invalid_response"} }
     finally { reader.releaseLock() }
   }

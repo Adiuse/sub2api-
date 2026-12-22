@@ -42,6 +42,13 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 	if !current {
 		return out, errBrowserAgentOffline
 	}
+	// Bound UI navigation attempts before WSS dispatch. This is a per-
+	// connection cooldown, not a bypass of any upstream or model limit.
+	now := time.Now().UnixNano()
+	last := session.lastDotProbe.Load()
+	if (last != 0 && now-last < int64(10*time.Second)) || !session.lastDotProbe.CompareAndSwap(last, now) {
+		return out, errors.New("Dot UI probe cooldown")
+	}
 	var response bytes.Buffer
 	responseStatus := 0
 	err = session.execute(ctx, chatgptbrowseragent.OperationDotUIProbe, body, func(e chatgptbrowseragent.ResponseEvent) error {

@@ -118,6 +118,13 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("timed out")
 			}
+			if tc.pass {
+				expectStatus()
+				_, err = svc.ProbeDotUI(ctx, 42, 7, []byte(`{"dot_id":"owner~dot"}`))
+				if err == nil || !strings.Contains(err.Error(), "cooldown") {
+					t.Fatalf("second UI navigation was not rate-limited: %v", err)
+				}
+			}
 			if err = mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
 			}

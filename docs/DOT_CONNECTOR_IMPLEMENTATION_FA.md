@@ -164,3 +164,39 @@ node --test probe.test.mjs
 ```
 
 **گیت واقعی باقی است:** طبق [توضیح صریح خود Tincan](https://github.com/mvanhorn/agent-tincan/blob/e71638d20cde9e94a9c77b7dbb35cf83c23499b1/extension/send.js#L34-L46)، URL صفحه، thread/room را اثبات نمی‌کند و بعد از click هم تغییر نمی‌کند؛ تأیید تحویل آن از feed خصوصی است. با انتخاب مالک فقط Browser Agent، راه رسمی دیگری وارد نمی‌شود و endpoint غیرمستند یا استخراج خودکار conversation به‌عنوان راه‌حل درج نشده است. در ماتریس: معیار ۲ قالب شناسه و binding اصلاح شده ولی room verification هنوز GAP؛ معیار ۱ مشاهدهٔ صفحهٔ مشخص (نه discovery کامل) و معیار ۳ probe composer (نه ارسال) ناقص‌اند؛ معیارهای دیگر همان وضعیت دور دوم‌اند. ارسال مستقیم، دریافت پاسخ، رویداد و WS upstream، فایل، approval و scheduler هنوز عملیات واقعی نیستند. هیچ حساب واقعی آزمایش نشد، هیچ Merge انجام نشد. PR باید Draft بماند.
+
+## دور چهارم — مسیر واقعی OpenCode → Gateway → Browser Agent (فقط خواندنی)
+
+مبنا: `3e0e613ed977d3056e1591fff04ec1ed4336d916`. طبق انتخاب مالک، هیچ مسیر احراز هویت، endpoint خصوصی upstream، MCP سفارشی OpenAI، fallback به مدل یا حساب دیگر و هیچ تغییر محدودیت انجام نشده است. در این دور مسیرهای واقعی زیر به Gateway افزوده شدند؛ قبلاً ابزارهای OpenCode فقط به قرارداد mount نشده متکی بودند.
+
+- `GET /v1/sub2api/dot/targets`: فقط فهرست مقصدهایی که مالک صریحاً در Gateway مجاز کرده است؛ حساب pinned باید فعال و متعلق به همان مالک باشد. این فهرست «کشف واقعی اتاق‌های Dot» نیست.
+- `POST /v1/sub2api/dot/probe`: درخواست محدود به یک `dot_id` canonical؛ از API key auth موجود، pin گروه، مالک فعال، allowlist مستقل در `BROWSER_AGENT_DOT_GATEWAY_GRANTS` و همان binding و WSS استفاده می‌کند. کنترل عضویت گروه، وضعیت فعال، محدودیت زمانی/RateLimit/Overload/hold حساب و عدم shadow با منطق موجود Account انجام می‌شود، نه با انتخاب حساب جایگزین. پاسخ موفق صرفاً مشاهدهٔ composer است؛ room و delivery همیشه false هستند. محدودیت cooldown پیش از dispatch اضافه شد.
+- Gateway grants: مقادیر `keyID:adminID:accountID:compoundDotID` (شناسه‌های عددی DB نه credential)، حداکثر ۶۴ رکورد و ۱۶ Dot برای هر key. پیکربندی مبهم/نامعتبر، key خارجی، owner نادرست، گروه یا حساب دیگر رد می‌شود. هیچ credential از مرورگر یا پاسخ upstream خارج نمی‌شود.
+- OpenCode با SDK موجود سه ابزار واقعی `connections`، `targets` و `probe` را ثبت می‌کند. برای چند اکانت، انتخاب alias صریح الزامی است؛ هر alias دارای کلید محلی Sub2API مخصوص pin خودش است، نه توکن ChatGPT. شکست یک alias باعث درخواست به alias دیگر نمی‌شود. ابزارهای قبلی submit/status/refresh به‌عنوان قابلیت عملیاتی ثبت نمی‌شوند چون transport واقعی ندارند. آدرس gateway محدود به مسیر نصب‌شده و HTTPS یا loopback است؛ redirect، body نامعتبر و شاهد room/delivery جعلی رد می‌شوند.
+- `tools/dot-opencode/smoke.mjs`: اجرای مستقل توسط مالک روی Gateway و حساب pair شدهٔ خودش؛ هیچ ارسال، خواندن تاریخچه، دریافت credential یا تأیید عملیاتی ادعایی انجام نمی‌دهد. راهنمای تنظیم یک یا چند اتصال در [README](../tools/dot-opencode/README.md).
+
+### وضعیت چهار مورد درخواستی
+
+| قابلیت | وضعیت کد این دور | آزمون زنده |
+|---|---|---|
+| انتخاب حساب و اتصال OpenCode به Gateway و Browser Agent | mount واقعی، auth موجود + pin + محدودیت‌های Account + allowlist صریح؛ چند اتصال مستقل بدون fallback | نیازمند اجرای محلی مالک |
+| تشخیص مقصد و ارسال | فهرست مقصدهای مجاز + probe آدرس صفحه و composer؛ URL فقط manual handoff است، room واقعی و ارسال پیاده نشده‌اند | FAIL برای ارسال خودکار |
+| پاسخ، تاریخچه، events | قرارداد محلی دور دوم؛ adapter واقعی وجود ندارد | FAIL برای دریافت واقعی |
+| فایل، Approval و وضعیت کار واقعی | هیچ endpoint عملیاتی ثبت نشده؛ grant صرفاً مجوز خواندن probe است، نه مجوز ارسال/تأیید | FAIL |
+
+**محدودیت تعیین‌کننده:** در کد upstream انتخاب‌شده (Tincan، همان مرجع دور سوم)، نشانی UI اتاق را مشخص نمی‌کند و کلیک Send نیز نشانی را تغییر نمی‌دهد. بدون قرارداد عمومی قابل مشاهده برای اتاق، شناسه پیام، همبستگی پاسخ و رسید، نمی‌توان ارسال قطعی یا عملیات دوسویه را با Browser Agent و قیود فعلی ثابت کرد. این شکست صرفاً عدم اجرای تست زنده نیست: adapter ارسال و feed واقعی هنوز موجود نیستند. هیچ حالت ساختگی، انتخاب حدسی اتاق یا کلید API مدل به‌عنوان پذیرش آن ثبت نشده است.
+
+### شواهد دور چهارم
+
+- Go 1.27.5 روی کامپیوتر ابری مستقل؛ هر پنج بستهٔ `chatgptbrowseragent`، `service`، `handler`، `server/middleware` و `server/routes` برای آزمون‌های هدفمند زیر PASS. شامل WSS/CDP fixture، owner/pin جعلی، key/role/group/owner/RateLimit/hold نادرست، JSON مبهم، جلوگیری از ارسال در route جدید، cooldown و ثبت واقعی دو route در Gin. این آزمون‌ها upstream ساختگی دارند؛ اجرای حساب واقعی، Build جامع و CI در این دور انجام نشده‌اند.
+- پنج آزمون Node کلاینت (شامل HTTP loopback واقعی، جلوگیری از redirect، عدم fallback چند حساب و رد شاهد جعلی) و آزمون ثبت ابزارها با SDK واقعی PASS؛ Typecheck ابزار OpenCode نیز PASS. این مدرک اجرای OpenCode CLI با حساب واقعی نیست.
+- اجرای دقیق:
+```bash
+cd backend
+go test -p 1 -count=1 -v -run '^TestDotGateway|^TestDotUI|^TestBrowserAgentRouteScope' ./internal/pkg/chatgptbrowseragent ./internal/service ./internal/handler ./internal/server/middleware ./internal/server/routes
+cd ../tools/dot-opencode
+npm ci --ignore-scripts
+npm test
+npm run typecheck
+```
+- هیچ migration یا تغییری در main لازم نبود؛ Draft PR7 تنها مقصد تغییرات است. ارسال و دریافت واقعی، فایل، Approval و پذیرش عملیاتی همچنان بازند.

@@ -1,33 +1,37 @@
 // OpenCode v2 local tools, not an OpenAI custom MCP server or model provider.
-// Register only when an operator configures a reviewed authenticated gateway.
+// Register only concrete mounted read-only operations; do not advertise the
+// dormant submit/status/refresh protocol as operational.
 import { Plugin } from "@opencode/plugin"
-import { localDotClient } from "./client.mjs"
+import { pinnedDotUIConnections } from "./client.mjs"
 
 export default Plugin.define({
   id: "sub2api-dot",
   async setup(ctx) {
-    const baseURL = process.env.SUB2API_DOT_GATEWAY_URL
-    const gatewayToken = process.env.SUB2API_DOT_GATEWAY_TOKEN
-    if (!baseURL || !gatewayToken) return
-    const call = localDotClient({baseURL,gatewayToken})
+    const connections=pinnedDotUIConnections()
+    if(!connections)return
     const reg = await ctx.tool.transform(editor => {
-      editor.namespace({name:"sub2api_dot",description:"Explicitly authorized Dot jobs on the pinned gateway"})
-      for (const op of ["submit","status","refresh"] as const) {
-        const properties = {
-          account_id:{type:"string"}, dot_id:{type:"string"}, room_id:{type:"string"}, request_id:{type:"string"},
-          ...(op==="submit"?{text:{type:"string"}}:{})
-        }
-        editor.add({
-          name:op,
-          description:op==="submit"
-            ?"Submit an explicitly owner-authorized message with at most one local dispatch attempt. Preserve the request_id. On any uncertain outcome, NEVER resend, use status/refresh."
-            :op==="refresh"?"One read-only reconciliation of an existing Dot job. Never submits a message."
-            :"Read the persisted state of an existing Dot job, not a completion heuristic.",
-          input:{type:"object",properties,required:Object.keys(properties),additionalProperties:false},
-          options:{namespace:"sub2api_dot",codemode:false},
-          execute:async(input,context)=>({content:JSON.stringify(await call(op,input,context.signal))})
-        })
-      }
+      editor.namespace({name:"sub2api_dot",description:"Read-only Dot destinations in the owner-pinned Browser Agent"})
+      editor.add({
+        name:"connections",
+        description:"List locally configured connection aliases; explicitly select one, never rotate accounts or retry a different connection.",
+        input:{type:"object",properties:{},required:[],additionalProperties:false},
+        options:{namespace:"sub2api_dot",codemode:false},
+        execute:async(input)=>({content:JSON.stringify(input!==null&&typeof input==="object"&&!Array.isArray(input)&&Object.keys(input).length===0?{connections:connections.aliases()}:{error:"invalid_request"})})
+      })
+      editor.add({
+        name:"targets",
+        description:"List operator-configured Dot destinations for the selected connection's pinned Browser Agent. This is not upstream room discovery.",
+        input:{type:"object",properties:{connection:{type:"string"}},required:["connection"],additionalProperties:false},
+        options:{namespace:"sub2api_dot",codemode:false},
+        execute:async(input,context)=>({content:JSON.stringify(await connections.call("targets",input,context.signal))})
+      })
+      editor.add({
+        name:"probe",
+        description:"Inspect one configured Dot page on the selected already-paired Browser Agent. Returns visible composer availability and a manual handoff URL; never verifies the room, sends, or reads replies. User must select the conversation and send in ChatGPT.",
+        input:{type:"object",properties:{connection:{type:"string"},dot_id:{type:"string"}},required:["connection","dot_id"],additionalProperties:false},
+        options:{namespace:"sub2api_dot",codemode:false},
+        execute:async(input,context)=>({content:JSON.stringify(await connections.call("probe",input,context.signal))})
+      })
     })
     return ()=>{void reg.dispose()}
   }

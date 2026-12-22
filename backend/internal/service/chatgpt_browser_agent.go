@@ -151,6 +151,7 @@ type browserAgentSession struct {
 	revoked             atomic.Bool
 	lastBeat            atomic.Int64
 	lastLeaseRefresh    atomic.Int64
+	lastDotProbe        atomic.Int64
 }
 
 type browserAgentAccountRepository interface {

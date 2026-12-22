@@ -25,10 +25,94 @@ test("bounded local HTTP request and no hidden retry",async()=>{
   } finally {server.closeAllConnections();server.close()}
 })
 test("reject non-gateway host / bad request / forged receipt",async()=>{
-  for(const baseURL of ["https://chatgpt.com","https://api.openai.com","http://example.com","https://user:pass@example.com","https://example.com?url=x"]){
+  for(const baseURL of ["https://chatgpt.com","https://chatgpt.com.","https://api.openai.com","https://api.openai.com.","http://example.com","https://user:pass@example.com","https://example.com?url=x"]){
     assert.throws(()=>localDotClient({baseURL,gatewayToken:"synthetic-test"}))
   }
   const call=localDotClient({baseURL:"https://gateway.example.test/dot",gatewayToken:"synthetic-test",fetchImpl:async()=>new Response(JSON.stringify({request_id:"other",state:"completed",message_id:"m",evidence_ref:"e"}))})
   await assert.rejects(call("submit",{...input,approved:"yes"}))
   assert.equal((await call("submit",input)).error,"invalid_response_do_not_resend")
+})
+
+test("concrete UI client routes only pinned read operations and rejects fabricated evidence",async()=>{
+  const {pinnedDotUIClient}=await import("./client.mjs")
+  const requests=[]
+  let fake=false
+  const call=pinnedDotUIClient({baseURL:"http://127.0.0.1:34788/v1/sub2api/dot",gatewayToken:"fixture",
+    fetchImpl:async(url,init)=>{
+      requests.push({url,init})
+      if(url.endsWith("/targets"))return Response.json({account_id:"42",dot_ids:["owner~dot"],source:"operator_configured",room_verified:false})
+      return Response.json({dot_id:"owner~dot",page_ready:true,composer_available:true,draft_present:false,room_verified:false,delivery_verified:fake})
+    }})
+  assert.deepEqual(await call("targets",{}),{account_id:"42",dot_ids:["owner~dot"],source:"operator_configured",room_verified:false})
+  const probe=await call("probe",{dot_id:"owner~dot"})
+  assert.equal(probe.manual_handoff_url,"https://chatgpt.com/dots/owner~dot")
+  assert.equal(probe.manual_action_required,true)
+  assert.equal(probe.delivery_verified,false)
+  assert.equal(requests[0].init.method,"GET")
+  assert.equal(requests[1].init.method,"POST")
+  assert.equal(requests[1].init.redirect,"error")
+  assert.equal(requests[1].init.headers.authorization,"Bearer fixture")
+  assert.equal(requests[1].init.body,'{"dot_id":"owner~dot"}')
+  for(const [op,input] of [["submit",{dot_id:"owner~dot"}],["probe",{dot_id:"owner~dot",room_id:"fake"}],["probe",{dot_id:"owner~dot\n"}],["targets",{account_id:"42"}]]){
+    await assert.rejects(call(op,input),/Invalid read-only/)
+  }
+  assert.equal(requests.length,2)
+  fake=true
+  assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"invalid_response"})
+  assert.throws(()=>pinnedDotUIClient({baseURL:"https://chatgpt.com/v1/sub2api/dot",gatewayToken:"fixture"}))
+  assert.throws(()=>pinnedDotUIClient({baseURL:"https://gateway.invalid/dot",gatewayToken:"fixture"}))
+})
+
+test("multiple explicit connection aliases never fall back or expose credentials",async()=>{
+  const {pinnedDotUIConnections}=await import("./client.mjs")
+  const env={SUB2API_DOT_GATEWAY_URL:"http://127.0.0.1:34788/v1/sub2api/dot",SUB2API_DOT_CONNECTIONS:"first:SUB2API_DOT_KEY_FIRST,second:SUB2API_DOT_KEY_SECOND",SUB2API_DOT_KEY_FIRST:"fixture-one",SUB2API_DOT_KEY_SECOND:"fixture-two"}
+  const observed=[]
+  const con=pinnedDotUIConnections(env,async(url,init)=>{
+    observed.push(init.headers.authorization)
+    if(init.headers.authorization==="Bearer fixture-one") return Response.json({error:"offline"},{status:503})
+    return Response.json({account_id:"42",dot_ids:["owner~dot"],source:"operator_configured",room_verified:false})
+  })
+  assert.deepEqual(con.aliases(),["first","second"])
+  assert.deepEqual(await con.call("targets",{connection:"first"}),{connection:"first",error:"unavailable"})
+  assert.deepEqual(observed,["Bearer fixture-one"])
+  const out=await con.call("targets",{connection:"second"})
+  assert.equal(out.connection,"second")
+  assert.equal(out.account_id,"42")
+  assert.deepEqual(observed,["Bearer fixture-one","Bearer fixture-two"])
+  assert.ok(!JSON.stringify(out).includes("fixture-two"))
+  await assert.rejects(con.call("targets",{connection:"unknown"}))
+  await assert.rejects(con.call("targets",{}))
+  assert.equal(observed.length,2)
+  assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_GATEWAY_TOKEN:"ambiguous"}))
+  assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_CONNECTIONS:"first:PATH"}))
+  assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_CONNECTIONS:"first:SUB2API_DOT_KEY_FIRST,first:SUB2API_DOT_KEY_SECOND"}))
+})
+
+test("read-only mounted client uses real loopback HTTP and does not follow redirects",async()=>{
+  const {pinnedDotUIClient}=await import("./client.mjs")
+  let redirected=0,probes=0
+  const server=createServer(async(req,res)=>{
+    assert.equal(req.headers.authorization,"Bearer fixture-key")
+    if(req.url==="/v1/sub2api/dot/targets"&&req.method==="GET"){
+      res.setHeader("content-type","application/json")
+      return res.end(JSON.stringify({account_id:"42",dot_ids:["owner~dot"],source:"operator_configured",room_verified:false}))
+    }
+    if(req.url==="/v1/sub2api/dot/probe"&&req.method==="POST"){
+      probes++
+      const chunks=[]
+      for await(const c of req)chunks.push(c)
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()),{dot_id:"owner~dot"})
+      res.writeHead(307,{location:"/unintended"});return res.end()
+    }
+    redirected++
+    res.writeHead(500);res.end()
+  })
+  server.listen(0,"127.0.0.1");await once(server,"listening")
+  try{
+    const call=pinnedDotUIClient({baseURL:"http://127.0.0.1:"+server.address().port+"/v1/sub2api/dot",gatewayToken:"fixture-key"})
+    assert.deepEqual((await call("targets",{})).dot_ids,["owner~dot"])
+    assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"unavailable"})
+    assert.equal(probes,1)
+    assert.equal(redirected,0)
+  }finally{server.closeAllConnections();server.close()}
 })

@@ -16,7 +16,7 @@ import (
 )
 
 func TestDotUIProbeContract(t *testing.T) {
-	for _, bad := range []string{`{"dot_id":"owner~dot","room_id":"anything"}`, `{"dot_id":"owner~dot","dot_id":"other~dot"}`, `{"dot_id":"owner~dot/other"}`, `{"dot_id":"owner~dot?url=x"}`, `{"dot_id":"dot"}`, `{"dot_id":"owner~dot","text":"message"}`, `{"dot_id":"owner~dot"}{}`} {
+	for _, bad := range []string{`{"dot_id":"owner~dot","room_id":"anything"}`, `{"DOT_ID":"owner~dot"}`, `{"dot_id":null}`, `{"dot_id":"owner~dot","dot_id":"other~dot"}`, `{"dot_id":"owner~dot/other"}`, `{"dot_id":"owner~dot?url=x"}`, `{"dot_id":"dot"}`, `{"dot_id":"owner~dot","text":"message"}`, `{"dot_id":"owner~dot"}{}`} {
 		if _, err := ValidateDotUIProbe([]byte(bad)); err == nil {
 			t.Fatal(bad)
 		}
@@ -28,7 +28,7 @@ func TestDotUIProbeContract(t *testing.T) {
 	if !isDotPage(dotPageURL(id), id) {
 		t.Fatal("valid target")
 	}
-	for _, bad := range []string{"http://chatgpt.com/dots/owner~dot", "https://chatgpt.com/dots/home", "https://chatgpt.com/dots/other~dot", "https://chatgpt.com.evil.test/dots/owner~dot", "https://user@chatgpt.com/dots/owner~dot", "https://chatgpt.com/dots/owner~dot?room=x", "https://chatgpt.com/dots/owner~dot#x"} {
+	for _, bad := range []string{"http://chatgpt.com/dots/owner~dot", "https://chatgpt.com/dots/home", "https://chatgpt.com/dots/other~dot", "https://chatgpt.com.evil.test/dots/owner~dot", "https://user@chatgpt.com/dots/owner~dot", "https://chatgpt.com/dots/owner~dot?", "https://chatgpt.com/dots/owner%7Edot", "https://chatgpt.com/dots/owner~dot?room=x", "https://chatgpt.com/dots/owner~dot#x"} {
 		if isDotPage(bad, id) {
 			t.Fatal(bad)
 		}

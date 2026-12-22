@@ -6,10 +6,11 @@ const dotPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}~[A-Za-z0-9][A-Za-z0-9_-]{0,6
 const idPattern = /^[A-Za-z0-9_.:@-]{1,128}$/
 function validateBase(value) {
   const url = new URL(value)
+  const hostname = url.hostname.replace(/\.+$/, "")
   if (url.username || url.password || url.search || url.hash ||
       !(url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
-      url.hostname === "chatgpt.com" || url.hostname.endsWith(".chatgpt.com") ||
-      url.hostname === "openai.com" || url.hostname.endsWith(".openai.com")) {
+      hostname === "chatgpt.com" || hostname.endsWith(".chatgpt.com") ||
+      hostname === "openai.com" || hostname.endsWith(".openai.com")) {
     throw new Error("Dot gateway requires its own HTTPS or loopback URL")
   }
   return url.href.replace(/\/$/, "")
@@ -65,5 +66,99 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
     } catch {
       return { request_id: input.request_id, error: "invalid_response_do_not_resend" }
     } finally { reader.releaseLock() }
+  }
+}
+
+// Concrete, mounted read-only API. Unlike the dormant job protocol above,
+// this never claims room identity or message delivery from a visible page.
+export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fetch}) {
+  const base=validateBase(baseURL)
+  if (new URL(base).pathname !== "/v1/sub2api/dot") throw new Error("Expected the mounted /v1/sub2api/dot gateway URL")
+  if (typeof gatewayToken !== "string" || !gatewayToken || /[\s\x00-\x1f]/.test(gatewayToken)) throw new Error("Gateway API key is not configured")
+  return async (op,input,signal) => {
+    if (!input || typeof input !== "object" || Array.isArray(input) ||
+        (op === "targets" ? Object.keys(input).length !== 0 :
+         op !== "probe" || Object.keys(input).length !== 1 || typeof input.dot_id !== "string" || dotPattern.exec(input.dot_id)?.[0] !== input.dot_id)) {
+      throw new Error("Invalid read-only Dot operation")
+    }
+    const bounded=AbortSignal.timeout(45000)
+    let response
+    try {
+      response=await fetchImpl(base+"/"+op,{
+        method:op==="targets"?"GET":"POST",
+        headers:{authorization:"Bearer "+gatewayToken,...(op==="probe"?{"content-type":"application/json"}:{})},
+        ...(op==="probe"?{body:JSON.stringify(input)}:{}),
+        signal:signal?AbortSignal.any([signal,bounded]):bounded,
+        redirect:"error",cache:"no-store"
+      })
+    } catch { return {error:"unavailable"} }
+    if(response.status!==200) {
+      await response.body?.cancel().catch(()=>{})
+      return {error:response.status===403||response.status===401?"not_authorized":response.status===429?"rate_limited":"unavailable"}
+    }
+    const reader=response.body?.getReader()
+    if(!reader) return {error:"invalid_response"}
+    const decoder=new TextDecoder("utf-8",{fatal:true})
+    let raw="", size=0
+    try {
+      for(;;){
+        const {done,value}=await reader.read()
+        if(done)break
+        size+=value.byteLength
+        if(size>4096){await reader.cancel();throw new Error("Oversized response")}
+        raw+=decoder.decode(value,{stream:true})
+      }
+      raw+=decoder.decode()
+      const out=JSON.parse(raw)
+      if(!out||typeof out!=="object"||Array.isArray(out)||out.room_verified!==false)throw new Error("Invalid response")
+      if(op==="targets"){
+        if(Object.keys(out).length!==4||typeof out.account_id!=="string"||/^[1-9][0-9]{0,18}$/.exec(out.account_id)?.[0]!==out.account_id||
+          out.source!=="operator_configured"||!Array.isArray(out.dot_ids)||out.dot_ids.length<1||out.dot_ids.length>16||
+          new Set(out.dot_ids).size!==out.dot_ids.length||
+          out.dot_ids.some(id=>typeof id!=="string"||dotPattern.exec(id)?.[0]!==id))throw new Error("Invalid target list")
+        return {account_id:out.account_id,dot_ids:out.dot_ids,source:"operator_configured",room_verified:false}
+      }
+      if(Object.keys(out).length!==6||out.dot_id!==input.dot_id||out.page_ready!==true||out.composer_available!==true||
+        typeof out.draft_present!=="boolean"||out.delivery_verified!==false)throw new Error("Invalid probe")
+      return {dot_id:out.dot_id,page_ready:true,composer_available:true,draft_present:out.draft_present,room_verified:false,delivery_verified:false,
+        manual_handoff_url:"https://chatgpt.com/dots/"+out.dot_id,manual_action_required:true}
+    } catch { return {error:"invalid_response"} }
+    finally { reader.releaseLock() }
+  }
+}
+
+// A connection is chosen explicitly, never scheduled across credentials.
+// Alias configuration contains environment variable NAMES, not tokens.
+// Tokens stay in the local OpenCode process, never in model tool arguments.
+export function pinnedDotUIConnections(env=process.env,fetchImpl=globalThis.fetch) {
+  const baseURL=env.SUB2API_DOT_GATEWAY_URL
+  if(!baseURL)return
+  const config=env.SUB2API_DOT_CONNECTIONS
+  const clients=new Map()
+  if(config){
+    if(config.length>4096||env.SUB2API_DOT_GATEWAY_TOKEN)throw new Error("Ambiguous Dot connection configuration")
+    const entries=config.split(",")
+    const seen=new Set()
+    if(entries.length>16)throw new Error("Too many explicit Dot connections")
+    for(const entry of entries){
+      const parts=entry.split(":")
+      const [alias,tokenName]=parts
+      if(parts.length!==2||/^[a-z][a-z0-9_-]{0,31}$/.exec(alias)?.[0]!==alias||
+         /^SUB2API_DOT_KEY_[A-Z0-9_]{1,48}$/.exec(tokenName)?.[0]!==tokenName||
+         clients.has(alias)||seen.has(tokenName)||!env[tokenName])throw new Error("Invalid Dot connection configuration")
+      seen.add(tokenName)
+      clients.set(alias,pinnedDotUIClient({baseURL,gatewayToken:env[tokenName],fetchImpl}))
+    }
+  }else if(env.SUB2API_DOT_GATEWAY_TOKEN){
+    clients.set("default",pinnedDotUIClient({baseURL,gatewayToken:env.SUB2API_DOT_GATEWAY_TOKEN,fetchImpl}))
+  }else return
+  return {
+    aliases:()=>[...clients.keys()],
+    call:async(op,input,signal)=>{
+      if(!input||typeof input!=="object"||Array.isArray(input)||typeof input.connection!=="string"||!clients.has(input.connection))throw new Error("Choose an explicitly configured Dot connection")
+      const {connection,...payload}=input
+      const result=await clients.get(connection)(op,payload,signal)
+      return {...result,connection}
+    }
   }
 }

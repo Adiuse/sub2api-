@@ -48,6 +48,12 @@ func ValidateDotUIProbe(body []byte) (DotUIProbeRequest, error) {
 	if len(body) == 0 || len(body) > 512 || !strictjson.Object(body) {
 		return p, errors.New("invalid Dot UI probe request")
 	}
+	// Reject aliases such as DOT_ID or null before typed decoding. The
+	// same exact field is used by gateway authorization and Agent dispatch.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || len(fields) != 1 || fields["dot_id"] == nil {
+		return p, errors.New("invalid Dot UI probe request")
+	}
 	d := json.NewDecoder(bytes.NewReader(body))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&p); err != nil || d.Decode(new(any)) != io.EOF || !dotidentity.Valid(p.DotID) {
@@ -62,7 +68,7 @@ func isDotPage(raw, id string) bool {
 		return false
 	}
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Host == "chatgpt.com" && u.User == nil && u.Path == "/dots/"+id && u.RawQuery == "" && u.Fragment == "" && u.Opaque == ""
+	return err == nil && u.Scheme == "https" && u.Host == "chatgpt.com" && u.User == nil && u.Path == "/dots/"+id && u.EscapedPath() == "/dots/"+id && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == ""
 }
 
 // Inspect only stable, public-facing controls identified in the selected

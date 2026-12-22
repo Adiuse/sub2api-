@@ -233,6 +233,9 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	// Dot UI is a separately scoped read-only capability, not model dispatch.
+	gateway.GET("/sub2api/dot/targets", h.OpenAIGateway.ListPinnedDotTargets)
+	gateway.POST("/sub2api/dot/probe", h.OpenAIGateway.ProbePinnedDotUI)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)

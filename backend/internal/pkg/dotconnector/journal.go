@@ -1,5 +1,5 @@
 // Package dotconnector contains local orchestration state only. It has no
-// upstream transport, credentials, background worker, or public route.
+// concrete upstream transport, credentials, background worker, or mounted public route.
 package dotconnector
 
 import (
@@ -202,6 +202,9 @@ func next(current Record, obs Observation) (Record, error) {
 			return Record{}, ErrTransition
 		}
 	case Accepted:
+		if current.State == Accepted && current.MessageID == obs.MessageID && current.TaskID == "" && obs.TaskID != "" && obs.EvidenceRef == "" {
+			break
+		}
 		if (current.State != Intent && current.State != Unknown) || obs.MessageID == "" || obs.EvidenceRef != "" {
 			return Record{}, ErrTransition
 		}

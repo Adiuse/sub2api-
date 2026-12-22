@@ -71,7 +71,7 @@ func TestJournalPostgres(t *testing.T) {
 		}
 	}
 	exec(`CREATE TABLE users(id bigint PRIMARY KEY); CREATE TABLE accounts(id bigint PRIMARY KEY); INSERT INTO users VALUES (2),(3); INSERT INTO accounts VALUES (1),(2);`)
-	for _, name := range []string{"258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql"} {
+	for _, name := range []string{"258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql", "263_dot_connector_feed.sql"} {
 		p := filepath.Join("..", "..", "..", "migrations", name)
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -172,6 +172,95 @@ func TestJournalPostgres(t *testing.T) {
 	}
 	if _, err := j.Observe(ctx, s, "request-1", Observation{State: Completed, MessageID: "m1", TaskID: "t1", EvidenceRef: "e1"}); err != nil {
 		t.Fatal(err)
+	}
+	b := fixtureBinding()
+	// 12 racing copies of one page are committed once. Cursor and dedup
+	// are durable and share the native account binding.
+	p1 := testPage(b, "", true, FeedItem{ID: "owner-1", Role: Owner}, FeedItem{ID: "reply-1", Role: Dot, ReplyTo: "owner-1", Text: "part 1"})
+	var pageFresh atomic.Int64
+	pageErrors := make(chan error, 12)
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checkpoint, fresh, err := j.Ingest(ctx, b, p1)
+			if err != nil {
+				pageErrors <- err
+				return
+			}
+			if checkpoint.Count != 2 || checkpoint.Cursor != "reply-1" {
+				pageErrors <- fmt.Errorf("invalid checkpoint %+v", checkpoint)
+				return
+			}
+			if fresh {
+				pageFresh.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(pageErrors)
+	for err := range pageErrors {
+		t.Fatal(err)
+	}
+	if pageFresh.Load() != 1 {
+		t.Fatal("checkpoint replay not idempotent")
+	}
+	bad := testPage(b, "reply-1", false, FeedItem{ID: "new-part", Role: Dot}, FeedItem{ID: "owner-1", Role: Owner})
+	if _, _, err := j.Ingest(ctx, b, bad); !errors.Is(err, ErrGap) {
+		t.Fatal("previous message accepted", err)
+	}
+	cp, err := j.Checkpoint(ctx, b)
+	if err != nil || cp.Count != 2 || cp.Cursor != "reply-1" {
+		t.Fatal("partial cursor advance", cp, err)
+	}
+	p2 := testPage(b, "reply-1", false, FeedItem{ID: "new-part", Role: Dot, ReplyTo: "owner-1", Text: "part 2"})
+	if cp, fresh, err := j.Ingest(ctx, b, p2); err != nil || !fresh || cp.Count != 3 {
+		t.Fatal("second page", cp, fresh, err)
+	}
+	db.Close()
+	db = open()
+	j = NewJournal(db)
+	if cp, fresh, err := j.Ingest(ctx, b, p2); err != nil || fresh || cp.Count != 3 {
+		t.Fatal("reconnect replay", cp, fresh, err)
+	}
+	p2.Items[0].Text = "changed"
+	if _, _, err := j.Ingest(ctx, b, p2); !errors.Is(err, ErrEvidence) {
+		t.Fatal("changed replay accepted", err)
+	}
+	bOther := b
+	bOther.Scope = other
+	if cp, err := j.Checkpoint(ctx, bOther); err != nil || cp.Count != 0 {
+		t.Fatal("other account checkpoint leak", cp, err)
+	}
+	jobBinding := b
+	jobBinding.Scope.RoomID = "synthetic-job-room"
+	jobTarget := fixtureTarget(jobBinding)
+	jobTransport := &testTransport{send: func(b Binding, id string) (SendReceipt, error) {
+		return SendReceipt{Scope: b.Scope, Generation: b.Generation, RequestID: id, MessageID: "job-message"}, nil
+	},
+		read: func(b Binding, r Record) (Snapshot, error) {
+			return Snapshot{Scope: b.Scope, Generation: b.Generation, RequestID: r.RequestID, MessageID: r.MessageID, TaskID: "job-task", EvidenceRef: "job-result", State: Completed}, nil
+		}}
+	jobResolver := &testResolver{binding: jobBinding}
+	coordinator, err := NewCoordinator(jobResolver, j, jobTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := coordinator.Submit(ctx, jobTarget, "job-request", "synthetic job"); err != nil || rec.State != Accepted {
+		t.Fatal("submit through PG", rec, err)
+	}
+	db.Close()
+	db = open()
+	j = NewJournal(db)
+	coordinator, err = NewCoordinator(jobResolver, j, jobTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := coordinator.Submit(ctx, jobTarget, "job-request", "synthetic job"); err != nil || rec.State != Accepted || jobTransport.sends.Load() != 1 {
+		t.Fatal("PG restart replay", rec, err)
+	}
+	if rec, err := coordinator.Refresh(ctx, jobTarget, "job-request"); err != nil || rec.State != Completed || rec.EvidenceRef != "job-result" {
+		t.Fatal("PG result evidence", rec, err)
 	}
 	exec("UPDATE chatgpt_browser_agents SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE account_id=1")
 	if _, err := j.Get(ctx, s, "request-1"); !errors.Is(err, ErrScope) {

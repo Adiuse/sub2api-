@@ -127,3 +127,40 @@ npm run typecheck
 ```
 
 **گیت انتشار:** PR7 همچنان Draft؛ لایه محلی و کلاینت آزمایش‌شده‌اند، ولی Browser Agent عملیاتی، discovery/send واقعی، feed/event WS، upload/download، approval، mount احرازشده، account-pool/scheduler و پذیرش زنده هنوز ندارند. قید عدم Custom MCP و عدم fallback به معنی نبود مسیر عمومی تاییدشدهٔ فعلی برای این اتصال است. برای رفع این شکاف نیاز به transport مجاز و قرارداد اثبات‌شده است؛ هیچ mock، استفاده از credential خصوصی، گردش حساب برای دورزدن محدودیت و heuristic پاسخ جایگزین آن نمی‌شود. همچنین re-pair و تداوم journal پس از حذف binding، محدودیت نگهداری checkpoint، گیت پایداری نسل اتصال، بودجه rate-limit و ack مصرف‌کننده باید پیش از mount واقعی حل شوند. هیچ Merge یا تغییر main انجام نشده است.
+
+## دور سوم — انتخاب مالک: فقط Browser Agent (بدون تغییر قیود)
+
+مبنا: `d9b23d2cde181a762c3d69936047bc0dcb7f3169`. مسیر رسمی دیگر، MCP سفارشی، OAuth مستقل، fallback یا تغییر طرح احراز هویت وارد نشده است.
+
+### یافته واقعی و اصلاح
+
+در [کد انتخاب‌شده Agent Tincan](https://github.com/mvanhorn/agent-tincan/blob/e71638d20cde9e94a9c77b7dbb35cf83c23499b1/extension/send.js#L295-L309) شناسهٔ صفحهٔ Dot دو بخش با جداکنندهٔ `~` دارد (تا ۱۲۹ نویسه). قرارداد دور قبل `~` را در Go، PostgreSQL و کلاینت OpenCode رد می‌کرد؛ بنابراین شناسهٔ واقعی حتی به مرحلهٔ transport نمی‌رسید. بستهٔ `dotidentity`، اعتبارسنج مستقل کلید Dot، اصلاح Go/HTTP/OpenCode و migration افزایشی 264 این نقص را برطرف می‌کنند. شناسهٔ Dot با شناسهٔ room یکی نیست؛ از هیچ قطعه‌ای مالکیت یا room استنباط نمی‌شود. آزمون واقعی PostgreSQL روی شناسهٔ ۱۲۹ نویسه‌ای و cursor موفق بود؛ migration 262 درجا تغییر نکرده است.
+
+### اولین مسیر UI واقعی و محدود
+
+- `dot.ui.probe` در Browser Agent: استفاده از **همان** binding، profile و CDP؛ باز کردن یک target موقت، بررسی URL دقیق فقط در دامنهٔ ChatGPT و کنترل composer عمومی؛ مکانیزم UI با selectorهای واقعی Tincan (`extension/send.js:221`) تطبیق داده شد. کنترل ورود، dialog/CAPTCHA، redirect، چند composer، پیش‌نویس موجود و انقضای نشست fail-closed است. هیچ history/text خروجی، Cookie/token، فراخوانی endpoint خصوصی، کلیک Send، یا شناسهٔ roomِ حدس‌زده‌شده ارسال نمی‌شود. در انتها فقط target موقت برای بستن درخواست می‌شود؛ اگر اتصال CDP قطع شود تضمین cleanup ممکن نیست.
+- `BrowserAgentService.ProbeDotUI`: از مسیر عادی مدل جداست. مالک بودن مدیر نسبت به pairing، وضعیت active، همان session و lease/مالکیت gateway بررسی می‌شوند؛ WSS موجود دارای scope دقیق به Agent/Account/Profile/Request است. پاسخ محدود و schema مشخص است و `room_verified=false` و `delivery_verified=false` اجباری‌اند. ناسازگاری صفحه Dot به‌خودی‌خود مدل‌های GPT همان حساب را از دسترس خارج نمی‌کند. هیچ account-pool fallback وجود ندارد.
+- `POST /api/v1/admin/accounts/:id/browser-agent/dot-ui/probe`: مسیر موجود admin auth/audit/guard، فقط برای شناسهٔ صفحهٔ مشخص و درخواست صریح. Admin UI موجود در Browser Agent Pairing Modal کنترل Probe و وضعیت را نمایش می‌دهد (EN/ZH). این مسیر **ارسال task از OpenCode نیست**.
+- فعال‌سازی پیش‌فرض خاموش است. برای آزمون محلی مالک، بعد از Pull و Build همان Browser Agent/Gateway، متغیر `BROWSER_AGENT_DOT_UI_PROBE_ENABLED=1` را در محیط هر دو process تنظیم کند. سپس در پنل همان اکانتِ paired/active، شناسهٔ صفحهٔ Dot خودش را وارد و «Inspect Dot UI» بزند. این probe هیچ پیام واقعی ارسال نمی‌کند. فعال‌کردن این گیت auth/entitlement جدید یا مجوز ارسال خودکار ایجاد نمی‌کند.
+
+### شواهد دور سوم
+
+- Go race test بسته‌های `dotidentity`، `dotconnector` و `chatgptbrowseragent` PASS؛ vet PASS. PostgreSQL 17.12 مستقل: migrations 258/259/262/263/264، dedup و checkpoint قبلی و شناسهٔ ۱۲۹ نویسه‌ای PASS. DB آزمایشی متوقف شد.
+- `go test -p 1 -count=1 -run '^TestDotUI' ./internal/service ./internal/handler ./internal/server/routes` PASS (دو تست service و زیرآزمون‌های WSS fixture، بسته‌های handler/routes فقط compile؛ بدون تست مستقیم handler). owner reject، منع مسیر مدل، WSS scope، پاسخ بدون شاهد یا جعلی رد شدند.
+- CDP fixture با WebSocket واقعی و پاسخ ساختگی: target موقت، URL صحیح، redirect، cross-origin، dialog/block، فرمان‌های محدود و cleanup آزموده شدند.
+- Chromium واقعی با Playwright و صفحهٔ کاملاً مصنوعی و مسدودکردن درخواست‌های خارج fixture: همان JavaScript تولیدشده توسط Go برای composer خالی، پیش‌نویس، چند composer، hidden، dialog، login و mismatch URL PASS. کد آزمون مستقل `tools/dot-ui-fixture/probe.test.mjs`، dependencies فقط fixture. هیچ درخواست واقعی به ChatGPT یا حساب واقعی انجام نشد.
+- API frontend و locale completeness: هفت تست Vitest پاس در محیط وابستگی‌های هدفمند؛ compile script/template فایل Vue پاس؛ نصب کامل frontend به‌دلیل فضای محدود و ناسازگاری pnpm اولیه متوقف شد، بنابراین Typecheck/Build جامع frontend ادعا نمی‌شود.
+- Node tests کلاینت OpenCode (دو تست HTTP و validator) PASS. ابزارهای قبلی همچنان از مسیر مجاز آینده استفاده می‌کنند و probe را معادل اتصال کامل نشان نمی‌دهند.
+
+```bash
+cd backend
+# DSN همان دیتابیس آزمایشی مستقل طبق دستور دور اول
+DOT_JOURNAL_TEST_DSN='postgres://TEST_USER@127.0.0.1:TEST_PORT/dot_connector_test?sslmode=disable' \
+  go test -count=1 -race ./internal/pkg/dotidentity ./internal/pkg/dotconnector ./internal/pkg/chatgptbrowseragent
+go test -p 1 -count=1 -run '^TestDotUI' ./internal/service ./internal/handler ./internal/server/routes
+cd ../tools/dot-ui-fixture
+npm ci --ignore-scripts
+node --test probe.test.mjs
+```
+
+**گیت واقعی باقی است:** طبق [توضیح صریح خود Tincan](https://github.com/mvanhorn/agent-tincan/blob/e71638d20cde9e94a9c77b7dbb35cf83c23499b1/extension/send.js#L34-L46)، URL صفحه، thread/room را اثبات نمی‌کند و بعد از click هم تغییر نمی‌کند؛ تأیید تحویل آن از feed خصوصی است. با انتخاب مالک فقط Browser Agent، راه رسمی دیگری وارد نمی‌شود و endpoint غیرمستند یا استخراج خودکار conversation به‌عنوان راه‌حل درج نشده است. در ماتریس: معیار ۲ قالب شناسه و binding اصلاح شده ولی room verification هنوز GAP؛ معیار ۱ مشاهدهٔ صفحهٔ مشخص (نه discovery کامل) و معیار ۳ probe composer (نه ارسال) ناقص‌اند؛ معیارهای دیگر همان وضعیت دور دوم‌اند. ارسال مستقیم، دریافت پاسخ، رویداد و WS upstream، فایل، approval و scheduler هنوز عملیات واقعی نیستند. هیچ حساب واقعی آزمایش نشد، هیچ Merge انجام نشد. PR باید Draft بماند.

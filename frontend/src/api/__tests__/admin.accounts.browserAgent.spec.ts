@@ -14,6 +14,7 @@ import {
   confirmBrowserAgentIdentity,
   createBrowserAgentPairing,
   getBrowserAgentStatus,
+  probeBrowserAgentDotUI,
   revokeBrowserAgent
 } from '@/api/admin/accounts'
 
@@ -44,6 +45,13 @@ describe('admin ChatGPT Browser Agent API', () => {
 
     await expect(getBrowserAgentStatus(42)).resolves.toEqual(status)
     expect(get).toHaveBeenCalledWith('/admin/accounts/42/browser-agent')
+  })
+
+  it('uses the existing admin API for an explicit bounded UI probe', async () => {
+    const probe = { dot_id: 'owner~dot', page_ready: true, composer_available: true, draft_present: false, room_verified: false, delivery_verified: false }
+    post.mockResolvedValueOnce({ data: probe })
+    await expect(probeBrowserAgentDotUI(42, 'owner~dot')).resolves.toEqual(probe)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/browser-agent/dot-ui/probe', { dot_id: 'owner~dot' }, { timeout: 45000 })
   })
 
   it('requires an explicit identity fingerprint when confirming and supports revocation', async () => {

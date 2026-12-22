@@ -232,6 +232,9 @@ func (a *Agent) Execute(ctx context.Context, request OperationRequest, emit func
 	if emit == nil {
 		return errors.New("browser agent response callback is nil")
 	}
+	if request.ID == OperationDotUIProbe {
+		return a.executeDotUIProbe(ctx, request, emit)
+	}
 	var media *MediaTurn
 	if request.ID == MultimodalV2 {
 		if request.Scope.Account != request.AccountID || request.Scope.Profile != request.ProfileID {

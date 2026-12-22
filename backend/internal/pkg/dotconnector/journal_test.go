@@ -8,7 +8,7 @@ import (
 )
 
 func testScope() Scope {
-	return Scope{AgentID: "11111111-2222-4333-8444-555555555555", AccountID: 1, AdminID: 2, ProfileID: "test-profile", IdentityHash: [32]byte{1}, IdentityKeyVersion: "1", DotID: "synthetic-dot", RoomID: "synthetic-room"}
+	return Scope{AgentID: "11111111-2222-4333-8444-555555555555", AccountID: 1, AdminID: 2, ProfileID: "test-profile", IdentityHash: [32]byte{1}, IdentityKeyVersion: "1", DotID: "synthetic-owner~synthetic-dot", RoomID: "synthetic-room"}
 }
 func testDigest(t *testing.T, payload string) [32]byte {
 	t.Helper()

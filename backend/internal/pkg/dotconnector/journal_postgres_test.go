@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -71,7 +72,7 @@ func TestJournalPostgres(t *testing.T) {
 		}
 	}
 	exec(`CREATE TABLE users(id bigint PRIMARY KEY); CREATE TABLE accounts(id bigint PRIMARY KEY); INSERT INTO users VALUES (2),(3); INSERT INTO accounts VALUES (1),(2);`)
-	for _, name := range []string{"258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql", "263_dot_connector_feed.sql"} {
+	for _, name := range []string{"258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql", "263_dot_connector_feed.sql", "264_dot_connector_compound_id.sql"} {
 		p := filepath.Join("..", "..", "..", "migrations", name)
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -261,6 +262,16 @@ func TestJournalPostgres(t *testing.T) {
 	}
 	if rec, err := coordinator.Refresh(ctx, jobTarget, "job-request"); err != nil || rec.State != Completed || rec.EvidenceRef != "job-result" {
 		t.Fatal("PG result evidence", rec, err)
+	}
+	maxDot := s
+	maxDot.DotID = strings.Repeat("a", 64) + "~" + strings.Repeat("b", 64)
+	if _, fresh, err := j.Reserve(ctx, maxDot, "max-dot", digest); err != nil || !fresh {
+		t.Fatal("129-character compound Dot journal", fresh, err)
+	}
+	maxBinding := b
+	maxBinding.Scope = maxDot
+	if cp, fresh, err := j.Ingest(ctx, maxBinding, testPage(maxBinding, "", false, FeedItem{ID: "max-msg", Role: Owner})); err != nil || !fresh || cp.Count != 1 {
+		t.Fatal("129-character compound Dot checkpoint", cp, fresh, err)
 	}
 	exec("UPDATE chatgpt_browser_agents SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE account_id=1")
 	if _, err := j.Get(ctx, s, "request-1"); !errors.Is(err, ErrScope) {

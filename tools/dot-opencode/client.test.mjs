@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { once } from "node:events"
 import { localDotClient } from "./client.mjs"
-const input = {account_id:"1",dot_id:"synthetic-dot",room_id:"synthetic-room",request_id:"request1",text:"synthetic"}
+const input = {account_id:"1",dot_id:"synthetic-owner~synthetic-dot",room_id:"synthetic-room",request_id:"request1",text:"synthetic"}
 test("bounded local HTTP request and no hidden retry",async()=>{
   let sends=0
   const server=createServer(async(req,res)=>{

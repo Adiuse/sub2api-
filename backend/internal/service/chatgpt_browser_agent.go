@@ -48,6 +48,7 @@ type BrowserAgentPairing struct {
 
 type BrowserAgentStatus struct {
 	LocalToolsEnabled   bool            `json:"local_tools_enabled"`
+	DotUIProbeEnabled   bool            `json:"dot_ui_probe_enabled"`
 	Settings            json.RawMessage `json:"settings,omitempty"`
 	AgentID             string          `json:"agent_id"`
 	AccountID           int64           `json:"account_id"`
@@ -1572,6 +1573,9 @@ func browserAgentRandomUUID() (string, error) {
 }
 
 func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		return errors.New("Dot UI probe requires the explicit owner operation")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1912,7 +1916,14 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)
 		}()
 	}
-	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		if !chatgptbrowseragent.DotUIProbeEnabled() {
+			return errors.New("Dot UI probe disabled")
+		}
+		if _, err := chatgptbrowseragent.ValidateDotUIProbe(body); err != nil {
+			return err
+		}
+	} else if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
 		(operation != chatgptbrowseragent.MultimodalV2 || !chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")
 	}

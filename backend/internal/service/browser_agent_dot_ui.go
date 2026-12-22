@@ -1,0 +1,84 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
+)
+
+// ProbeDotUI is intentionally outside model dispatch and the account pool.
+// The requesting authenticated administrator must own the existing pairing.
+// It navigates one disposable tab; there is no message send or feed scraping.
+func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID int64, body []byte) (chatgptbrowseragent.DotUIProbeResult, error) {
+	var out chatgptbrowseragent.DotUIProbeResult
+	if !chatgptbrowseragent.DotUIProbeEnabled() || s == nil || accountID <= 0 || adminID <= 0 {
+		return out, errors.New("Dot UI probe unavailable")
+	}
+	target, err := chatgptbrowseragent.ValidateDotUIProbe(body)
+	if err != nil {
+		return out, err
+	}
+	ctx, release, err := s.beginOwnershipUse(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	status, err := s.Status(ctx, accountID, adminID)
+	if err != nil || status == nil || !status.Online || status.Status != "active" {
+		return out, errBrowserAgentOffline
+	}
+	s.mu.RLock()
+	session := s.sessions[accountID]
+	current := browserSessionAvailable(session) && session.adminID == adminID && session.agentID == status.AgentID && session.profileID == status.ProfileID && !session.revoked.Load() && !s.ownerLost.Load()
+	s.mu.RUnlock()
+	if !current {
+		return out, errBrowserAgentOffline
+	}
+	var response bytes.Buffer
+	responseStatus := 0
+	err = session.execute(ctx, chatgptbrowseragent.OperationDotUIProbe, body, func(e chatgptbrowseragent.ResponseEvent) error {
+		switch e.Type {
+		case "headers":
+			responseStatus = e.Status
+		case "chunk":
+			if response.Len()+len(e.Data) > chatgptbrowseragent.ResponseLimit(chatgptbrowseragent.OperationDotUIProbe) {
+				return chatgptbrowseragent.ErrResponseTooLarge
+			}
+			_, _ = response.WriteString(e.Data)
+		default:
+			return chatgptbrowseragent.ErrUnsupportedUpstream
+		}
+		return nil
+	})
+	if err != nil {
+		return out, err
+	}
+	if responseStatus != http.StatusOK || !strictjson.Object(response.Bytes()) {
+		return out, chatgptbrowseragent.ErrUnsupportedUpstream
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(response.Bytes(), &fields); err != nil || len(fields) != 6 || string(fields["room_verified"]) != "false" || string(fields["delivery_verified"]) != "false" || string(fields["page_ready"]) != "true" || string(fields["composer_available"]) != "true" || (string(fields["draft_present"]) != "true" && string(fields["draft_present"]) != "false") {
+		return chatgptbrowseragent.DotUIProbeResult{}, chatgptbrowseragent.ErrDotUIUnavailable
+	}
+	if err = json.Unmarshal(response.Bytes(), &out); err != nil || out.DotID != target.DotID {
+		return chatgptbrowseragent.DotUIProbeResult{}, chatgptbrowseragent.ErrDotUIUnavailable
+	}
+
+	// Never return evidence from a stale or revoked connection.
+	status, err = s.Status(ctx, accountID, adminID)
+	s.mu.RLock()
+	current = s.sessions[accountID] == session && !session.revoked.Load() && !s.ownerLost.Load()
+	s.mu.RUnlock()
+	if err != nil || status == nil || !status.Online || !current {
+		return chatgptbrowseragent.DotUIProbeResult{}, errBrowserAgentOffline
+	}
+	return out, nil
+}

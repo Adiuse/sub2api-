@@ -2,6 +2,7 @@
 // It deliberately does not retry POST, even on timeout or a lost response.
 const operations = new Set(["submit", "status", "refresh"])
 const states = new Set(["intent", "unknown", "rejected", "accepted", "completed", "failed"])
+const dotPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}~[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const idPattern = /^[A-Za-z0-9_.:@-]{1,128}$/
 function validateBase(value) {
   const url = new URL(value)
@@ -20,7 +21,8 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
     if (!operations.has(op)) throw new Error("Unsupported Dot operation")
     if (!input || Object.keys(input).some(k => !["account_id","dot_id","room_id","request_id","text"].includes(k)) ||
         typeof input.account_id !== "string" || !/^[1-9][0-9]{0,18}$/.test(input.account_id) ||
-        !["dot_id","room_id","request_id"].every(k => typeof input[k] === "string" && idPattern.test(input[k])) ||
+        typeof input.dot_id !== "string" || dotPattern.exec(input.dot_id)?.[0] !== input.dot_id ||
+        !["room_id","request_id"].every(k => typeof input[k] === "string" && idPattern.test(input[k])) ||
         (op === "submit" ? typeof input.text !== "string" || !input.text || new TextEncoder().encode(input.text).length > 65536 : input.text !== undefined)) {
       throw new Error("Invalid Dot request")
     }

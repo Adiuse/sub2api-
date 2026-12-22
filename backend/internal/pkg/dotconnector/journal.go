@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"regexp"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotidentity"
 )
 
 var (
@@ -70,7 +72,7 @@ var agentPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f
 
 func validID(s string) bool { return idPattern.MatchString(s) }
 func (s Scope) valid() bool {
-	return s.AccountID > 0 && s.AdminID > 0 && agentPattern.MatchString(s.AgentID) && profilePattern.MatchString(s.ProfileID) && s.IdentityHash != [32]byte{} && profilePattern.MatchString(s.IdentityKeyVersion) && validID(s.DotID) && validID(s.RoomID)
+	return s.AccountID > 0 && s.AdminID > 0 && agentPattern.MatchString(s.AgentID) && profilePattern.MatchString(s.ProfileID) && s.IdentityHash != [32]byte{} && profilePattern.MatchString(s.IdentityKeyVersion) && dotidentity.Valid(s.DotID) && validID(s.RoomID)
 }
 func (s Scope) args() []any {
 	return []any{s.AgentID, s.AccountID, s.AdminID, s.ProfileID, s.IdentityHash[:], s.IdentityKeyVersion, s.DotID, s.RoomID}

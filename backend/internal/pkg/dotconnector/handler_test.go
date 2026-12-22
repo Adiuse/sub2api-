@@ -32,7 +32,7 @@ func TestLocalHTTPGuardAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := `{"account_id":"1","dot_id":"synthetic-dot","room_id":"synthetic-room","request_id":"r"`
+	base := `{"account_id":"1","dot_id":"synthetic-owner~synthetic-dot","room_id":"synthetic-room","request_id":"r"`
 	submit := base + `,"text":"synthetic message"}`
 	status := base + `}`
 	call := func(path, body, auth string) (int, localResponse) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotidentity"
 	"unicode/utf8"
 )
 
@@ -86,7 +88,7 @@ func NewCoordinator(resolver BindingResolver, journal Ledger, transport Transpor
 }
 
 func (c *Coordinator) binding(ctx context.Context, target Target) (Binding, error) {
-	if c == nil || ctx == nil || target.AccountID <= 0 || !validID(target.DotID) || !validID(target.RoomID) {
+	if c == nil || ctx == nil || target.AccountID <= 0 || !dotidentity.Valid(target.DotID) || !validID(target.RoomID) {
 		return Binding{}, ErrScope
 	}
 	b, err := c.resolver.Resolve(ctx, target)

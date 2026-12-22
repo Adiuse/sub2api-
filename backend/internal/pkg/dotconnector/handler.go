@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotidentity"
 	"unicode/utf8"
 )
 
@@ -107,7 +109,7 @@ func (h *localHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account, err := strconv.ParseInt(in.AccountID, 10, 64)
-	if err != nil || account <= 0 || strconv.FormatInt(account, 10) != in.AccountID || !validID(in.DotID) || !validID(in.RoomID) || !validID(in.RequestID) || (op != "submit" && in.Text != "") || (op == "submit" && (len(in.Text) == 0 || len(in.Text) > maxMessageBytes)) {
+	if err != nil || account <= 0 || strconv.FormatInt(account, 10) != in.AccountID || !dotidentity.Valid(in.DotID) || !validID(in.RoomID) || !validID(in.RequestID) || (op != "submit" && in.Text != "") || (op == "submit" && (len(in.Text) == 0 || len(in.Text) > maxMessageBytes)) {
 		fail(http.StatusBadRequest, "invalid_request")
 		return
 	}

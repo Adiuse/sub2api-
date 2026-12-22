@@ -117,6 +117,7 @@ type Agent struct {
 	profileDir        string
 	deviceID          string
 	identityMu        sync.Mutex
+	dotUIMu           sync.Mutex
 	boundIdentityID   string
 	bindingAccountID  int64
 	bindingProfileID  string

@@ -1574,7 +1574,7 @@ func browserAgentRandomUUID() (string, error) {
 
 func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
 	if operation == chatgptbrowseragent.OperationDotUIProbe {
-		return errors.New("Dot UI probe requires the explicit owner operation")
+		return errors.New("dot UI probe requires the explicit owner operation")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1971,7 +1971,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	if operation == chatgptbrowseragent.OperationDotUIProbe {
 		if !chatgptbrowseragent.DotUIProbeEnabled() {
-			return errors.New("Dot UI probe disabled")
+			return errors.New("dot UI probe disabled")
 		}
 		if _, err := chatgptbrowseragent.ValidateDotUIProbe(body); err != nil {
 			return err

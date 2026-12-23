@@ -69,6 +69,7 @@ type Transport interface {
 }
 
 type Ledger interface {
+	ReadAdmission
 	Reserve(context.Context, Scope, string, [32]byte) (Record, bool, error)
 	Get(context.Context, Scope, string) (Record, error)
 	Observe(context.Context, Scope, string, Observation) (Record, error)
@@ -111,7 +112,7 @@ const readTimeout = 15 * time.Second
 // Submit records intent, then submits once. It returns immediately after
 // acceptance (not completion). On any ambiguous failure after reservation the
 // record stays non-retryable, including a crash before recording Unknown.
-func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text string) (Record, error) {
+func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text string) (record Record, resultErr error) {
 	if !validID(requestID) || len(text) == 0 || len(text) > maxMessageBytes || !utf8.ValidString(text) {
 		return Record{}, ErrConflict
 	}
@@ -119,6 +120,8 @@ func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text
 	if err != nil {
 		return Record{}, err
 	}
+	doneAudit := startAudit(ctx, b, "submit", requestID)
+	defer func() { doneAudit(resultErr, record.MessageID) }()
 	digest, err := Digest(b.Key[:], []byte(text))
 	if err != nil {
 		return Record{}, err
@@ -138,16 +141,43 @@ func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text
 		}
 		return r, nil
 	}
+	permit, err := c.ledger.AcquireRead(ctx, b)
+	if err != nil {
+		// Admission failed before external dispatch. A real hold is a
+		// definite rejection, not an ambiguous receipt or a reason to retry.
+		if errors.Is(err, ErrReadHeld) {
+			if updated, e := c.ledger.Observe(ctx, b.Scope, requestID, Observation{State: Rejected}); e == nil {
+				if current, e := c.binding(ctx, target); e == nil && current == b {
+					return updated, ErrReadHeld
+				}
+			}
+		}
+		return c.uncertain(ctx, b, r)
+	}
+	finishKind, finishAfter := Incompatible, time.Duration(0)
+	defer func() {
+		if e := finishReservation(ctx, c.ledger, b, permit, finishKind, finishAfter); e != nil && resultErr == nil {
+			record = Record{RequestID: requestID, State: Unknown}
+			resultErr = ErrUncertain
+		}
+	}()
 	// Establish a second binding immediately before dispatch; an adapter
 	// must recheck it atomically at the actual send point as well.
 	current, err := c.binding(ctx, target)
 	if err != nil || current != b {
 		return c.uncertain(ctx, b, r)
 	}
+	if err = c.ledger.CheckReadPermit(ctx, b, permit, 32*time.Second); err != nil {
+		return c.uncertain(ctx, b, r)
+	}
 	callCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	receipt, err := c.transport.Send(callCtx, b, requestID, text)
+	callErr := callCtx.Err()
 	cancel()
-	if err != nil || receipt.Scope != b.Scope || receipt.Generation != b.Generation || receipt.RequestID != requestID {
+	if err != nil || callErr != nil {
+		finishKind, finishAfter = observationFailure(err, callErr)
+	}
+	if err != nil || callErr != nil || receipt.Scope != b.Scope || receipt.Generation != b.Generation || receipt.RequestID != requestID {
 		return c.uncertain(ctx, b, r)
 	}
 	obs := Observation{State: Accepted, MessageID: receipt.MessageID, TaskID: receipt.TaskID}
@@ -171,6 +201,7 @@ func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text
 	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
 		return Record{RequestID: requestID, State: Unknown}, ErrUncertain
 	}
+	finishKind = 0
 	return updated, nil
 }
 
@@ -188,7 +219,7 @@ func (c *Coordinator) uncertain(ctx context.Context, b Binding, r Record) (Recor
 
 // Status never performs upstream I/O. It can be polled even while a task is
 // long-running. Scope validation is repeated on each call.
-func (c *Coordinator) Status(ctx context.Context, target Target, requestID string) (Record, error) {
+func (c *Coordinator) Status(ctx context.Context, target Target, requestID string) (record Record, resultErr error) {
 	if !validID(requestID) {
 		return Record{}, ErrConflict
 	}
@@ -196,6 +227,8 @@ func (c *Coordinator) Status(ctx context.Context, target Target, requestID strin
 	if err != nil {
 		return Record{}, err
 	}
+	doneAudit := startAudit(ctx, b, "status", requestID)
+	defer func() { doneAudit(resultErr, record.MessageID) }()
 	r, err := c.ledger.Get(ctx, b.Scope, requestID)
 	if err != nil {
 		return Record{}, err
@@ -209,7 +242,7 @@ func (c *Coordinator) Status(ctx context.Context, target Target, requestID strin
 // Refresh performs exactly one bounded read-only observation. In particular,
 // recovery of intent/unknown cannot trigger a new Send. It only accepts a
 // correlated receipt or an explicit terminal event for an accepted request.
-func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID string) (Record, error) {
+func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID string) (record Record, resultErr error) {
 	if !validID(requestID) {
 		return Record{}, ErrConflict
 	}
@@ -217,6 +250,8 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	if err != nil {
 		return Record{}, err
 	}
+	doneAudit := startAudit(ctx, b, "refresh", requestID)
+	defer func() { doneAudit(resultErr, record.MessageID) }()
 	r, err := c.ledger.Get(ctx, b.Scope, requestID)
 	if err != nil {
 		return Record{}, err
@@ -227,9 +262,30 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	if r.State == Completed || r.State == Failed || r.State == Rejected {
 		return r, nil
 	}
+	permit, err := c.ledger.AcquireRead(ctx, b)
+	if err != nil {
+		return Record{}, err
+	}
+	finishKind, finishAfter := Incompatible, time.Duration(0)
+	defer func() {
+		if e := finishReservation(ctx, c.ledger, b, permit, finishKind, finishAfter); e != nil && resultErr == nil {
+			record = Record{}
+			resultErr = e
+		}
+	}()
+	if current, e := c.binding(ctx, target); e != nil || current != b {
+		return Record{}, ErrScope
+	}
+	if err = c.ledger.CheckReadPermit(ctx, b, permit, 17*time.Second); err != nil {
+		return Record{}, err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	snap, err := c.transport.Observe(callCtx, b, r)
+	callErr := callCtx.Err()
 	cancel()
+	if err != nil || callErr != nil {
+		finishKind, finishAfter = observationFailure(err, callErr)
+	}
 	// Recheck even for an UNKNOWN observation or transport error: neither
 	// path is allowed to return previous room metadata after a rebind.
 	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
@@ -238,6 +294,9 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	if err != nil {
 		return r, err
 	}
+	if callErr != nil {
+		return r, callErr
+	}
 	if snap.Scope != b.Scope || snap.Generation != b.Generation || snap.RequestID != requestID {
 		return r, ErrEvidence
 	}
@@ -245,6 +304,7 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 		if snap.MessageID != "" || snap.TaskID != "" || snap.EvidenceRef != "" {
 			return r, ErrEvidence
 		}
+		finishKind = 0
 		return r, nil
 	}
 	if snap.State != Accepted && snap.State != Completed && snap.State != Failed {
@@ -273,6 +333,9 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	updated, err := c.ledger.Observe(ctx, b.Scope, requestID, Observation{State: snap.State, MessageID: snap.MessageID, TaskID: snap.TaskID, EvidenceRef: snap.EvidenceRef})
 	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
 		return Record{}, ErrScope
+	}
+	if err == nil {
+		finishKind = 0
 	}
 	return updated, err
 }

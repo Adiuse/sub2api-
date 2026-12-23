@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotconnector"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,6 +76,7 @@ func TestDotGatewayProbeError(t *testing.T) {
 	}{
 		{&chatgptweb.UpstreamError{StatusCode: 429, Message: "private"}, 429, "rate_limited", ""},
 		{service.ErrDotProbeCooldown, 429, "dot_probe_cooldown", "10"},
+		{dotconnector.ErrReadHeld, 429, "rate_limited", ""},
 		{chatgptbrowseragent.ErrDotUIBusy, 429, chatgptbrowseragent.CodeDotUIBusy, "10"},
 		{context.DeadlineExceeded, 504, chatgptbrowseragent.CodeDotUITimeout, ""},
 		{chatgptbrowseragent.ErrDotUIInteractionRequired, 409, chatgptbrowseragent.CodeDotUIInteraction, ""},

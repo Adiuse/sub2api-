@@ -1,5 +1,7 @@
 # بررسی سازگاری ریپوهای Dot Connector با احراز هویت Sub2API+
 
+> آخرین مرجع ممیزی دوسویه ۱۶ الزام: [گزارش نهایی و ماتریس ۵۸ ردیفی](DOT_CONNECTOR_REQUIREMENT_AUDIT_FINAL_FA.md) و [CSV](DOT_CONNECTOR_REQUIREMENT_TRACE.csv). بخش‌های محلی recovery، read admission، approval journal و file/task evidence تکمیل شده‌اند؛ مسیرهای upstream واقعی همچنان غیرفعال هستند.
+
 > آخرین وضعیت توسعه و پذیرش: [بازممیزی و ماتریس PR7](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md). فقط Browser Agent موجود؛ OAuth/Hermes، MCP سفارشی، احراز هویت موازی و fallback وارد نشده‌اند. تکمیل زندهٔ ۱۶ معیار احراز نشده است.
 
 کد و مستندات هر شش ریپو را در GitHub بررسی کردم. از نظر سازگاری با روش احراز هویت Browser Agent که در PR #4 و PR #6 توسعه دادیم، **Agent Tincan نزدیک‌ترین گزینه به معماری ماست.**

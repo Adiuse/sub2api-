@@ -10,6 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotconnector"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -73,7 +74,7 @@ func (h *OpenAIGatewayHandler) ProbePinnedDotUI(c *gin.Context) {
 		return
 	}
 	r := http.MaxBytesReader(c.Writer, c.Request.Body, 512)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	body, err := io.ReadAll(r)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
@@ -116,6 +117,8 @@ func writeDotProbeError(c *gin.Context, err error) {
 	var upstream *chatgptweb.UpstreamError
 	switch {
 	case errors.As(err, &upstream) && upstream.StatusCode == http.StatusTooManyRequests:
+		status, code = http.StatusTooManyRequests, "rate_limited"
+	case errors.Is(err, dotconnector.ErrReadHeld):
 		status, code = http.StatusTooManyRequests, "rate_limited"
 	case errors.Is(err, service.ErrDotProbeCooldown):
 		status, code = http.StatusTooManyRequests, "dot_probe_cooldown"

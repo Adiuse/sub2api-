@@ -240,3 +240,14 @@ test("strict response JSON rejects duplicate or case-aliased evidence and extra 
   raw='{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}'
   assert.equal((await probe("probe",{dot_id:"owner~dot"})).page_ready,true)
 })
+
+test("job read holds and timeouts are explicit without retrying a submission",async()=>{
+  let status=429,calls=0
+  const call=localDotClient({baseURL:"https://gateway.example.test/dot",gatewayToken:"fixture",fetchImpl:async()=>{calls++;return Response.json({error:"private raw body"},{status})}})
+  const {text,...read}=input
+  assert.equal((await call("refresh",read)).error,"rate_limited")
+  assert.equal((await call("submit",input)).error,"delivery_uncertain_do_not_resend")
+  status=504
+  assert.equal((await call("status",read)).error,"timeout")
+  assert.equal(calls,3)
+})

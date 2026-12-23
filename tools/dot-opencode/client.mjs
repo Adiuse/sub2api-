@@ -86,7 +86,7 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
       return { request_id: input.request_id, error: op === "submit" ? "delivery_uncertain_do_not_resend" : "unavailable" }
     }
     // Never pass a gateway error body, HTML, headers or secret through to a model.
-    if (![200,202].includes(response.status)) { await response.body?.cancel().catch(()=>{}); return { request_id: input.request_id, error: response.status === 403 || response.status === 404 ? "not_authorized_or_not_found" : response.status === 409 ? "conflict" : op === "submit" ? "delivery_uncertain_do_not_resend" : "unavailable" } }
+    if (![200,202].includes(response.status)) { await response.body?.cancel().catch(()=>{}); return { request_id: input.request_id, error: response.status === 403 || response.status === 404 ? "not_authorized_or_not_found" : response.status === 409 ? "conflict" : op === "submit" ? "delivery_uncertain_do_not_resend" : response.status === 429 ? "rate_limited" : response.status === 504 ? "timeout" : "unavailable" } }
     const reader = response.body?.getReader()
     if (!reader) return { request_id: input.request_id, error: "invalid_response_do_not_resend" }
     let raw = "", size = 0

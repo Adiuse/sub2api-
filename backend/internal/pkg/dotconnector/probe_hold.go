@@ -6,7 +6,7 @@ import (
 	"errors"
 )
 
-var ErrProbeCooldown = errors.New("Dot UI probe cooldown")
+var ErrProbeCooldown = errors.New("dot UI probe cooldown")
 
 // ReserveProbeHold atomically reserves one bounded read-only navigation for
 // the currently active native binding. The hold is per account, not per
@@ -19,7 +19,7 @@ func ReserveProbeHold(ctx context.Context, db *sql.DB, accountID, adminID int64,
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var one int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM chatgpt_browser_agents
  WHERE id=$1 AND account_id=$2 AND created_by_admin_id=$3 AND profile_id=$4
@@ -37,6 +37,14 @@ func ReserveProbeHold(ctx context.Context, db *sql.DB, accountID, adminID int64,
 	}
 	if err != nil {
 		return err
+	}
+	var held bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM dot_connector_read_holds WHERE account_id=$1 AND not_before>clock_timestamp())`, accountID).Scan(&held)
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrReadHeld
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO dot_connector_probe_holds(account_id,not_before)
  VALUES($1,clock_timestamp()+INTERVAL '10 seconds')

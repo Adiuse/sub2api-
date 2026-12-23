@@ -1,5 +1,7 @@
 # Dot Connector — وضعیت توسعه و ممیزی PR7
 
+> آخرین مرجع ممیزی دوسویه ۱۶ الزام: [گزارش نهایی و ماتریس ۵۸ ردیفی](DOT_CONNECTOR_REQUIREMENT_AUDIT_FINAL_FA.md) و [CSV](DOT_CONNECTOR_REQUIREMENT_TRACE.csv). بخش‌های محلی recovery، read admission، approval journal و file/task evidence تکمیل شده‌اند؛ مسیرهای upstream واقعی همچنان غیرفعال هستند.
+
 > آخرین وضعیت توسعه و پذیرش: [بازممیزی و ماتریس PR7](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md). فقط Browser Agent موجود؛ OAuth/Hermes، MCP سفارشی، احراز هویت موازی و fallback وارد نشده‌اند. تکمیل زندهٔ ۱۶ معیار احراز نشده است.
 > به‌روزرسانی دور استاتیک: [بخش ۶ باز‌ممیزی](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md#۶-دور-تکمیل-استاتیک-مستقل-از-حساب-واقعی)؛ guard پایدار re-pair و ack مصرف‌کننده در لایه داخلی تکمیل و با PostgreSQL 17 آزمایشی اثبات شدند. بخش‌های تاریخی زیر وضعیت همان دورها را گزارش می‌دهند.
 

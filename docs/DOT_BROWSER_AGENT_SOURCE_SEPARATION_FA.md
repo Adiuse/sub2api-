@@ -1,5 +1,7 @@
 # ممیزی تفکیک احراز هویت از ارتباط Dot — مرحله تحقیق
 
+> آخرین مرجع ممیزی دوسویه ۱۶ الزام: [گزارش نهایی و ماتریس ۵۸ ردیفی](DOT_CONNECTOR_REQUIREMENT_AUDIT_FINAL_FA.md) و [CSV](DOT_CONNECTOR_REQUIREMENT_TRACE.csv). بخش‌های محلی recovery، read admission، approval journal و file/task evidence تکمیل شده‌اند؛ مسیرهای upstream واقعی همچنان غیرفعال هستند.
+
 > آخرین وضعیت توسعه و پذیرش: [بازممیزی و ماتریس PR7](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md). فقط Browser Agent موجود؛ OAuth/Hermes، MCP سفارشی، احراز هویت موازی و fallback وارد نشده‌اند. تکمیل زندهٔ ۱۶ معیار احراز نشده است.
 
 تاریخ: 2026-12-22. دامنه: مطالعه استاتیک مسیرهای مرتبط با Dot در Agent Tincan و Beeper و تطبیق با Browser Agent فعلی. این سند مکمل DOT_CONNECTOR_AUTH_RESEARCH_FA.md است؛ جایگزین آن نیست. هیچ کد اجرایی منتقل یا اجرا نشده است.

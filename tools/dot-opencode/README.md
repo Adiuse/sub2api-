@@ -68,3 +68,15 @@ The latest static audit uses migration 267 for the read-only probe's
 per-account hold. A successful response requires confirmed disposal of
 the probe target; if cleanup or the authorized binding cannot be verified,
 the probe fails closed. See the [16-criterion independent audit](../../docs/DOT_CONNECTOR_STATIC_AUDIT_16_FA.md).
+
+
+## Requirement-by-requirement audit
+
+See [the 58-row traceability matrix](../../docs/DOT_CONNECTOR_REQUIREMENT_TRACE.csv)
+and [the independent final audit](../../docs/DOT_CONNECTOR_REQUIREMENT_AUDIT_FINAL_FA.md).
+Migrations 268–269 implement a durable per-account operation reservation /
+Retry-After hold and a metadata-only single-attempt approval journal. Local
+recovery, task results and bounded attachment validation are exercised with
+synthetic adapters and real PostgreSQL. No additional operational OpenCode
+tools are registered; those functions require a verified permitted upstream
+contract, real owner authorization, and acceptance on the owner's deployment.

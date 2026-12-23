@@ -36,7 +36,9 @@ func TestScopeAndDigest(t *testing.T) {
 	if testDigest(t, "message") == testDigest(t, "other") {
 		t.Fatal("different payload digest matched")
 	}
-	if testDigest(t, "message") != testDigest(t, "message") {
+	first := testDigest(t, "message")
+	second := testDigest(t, "message")
+	if first != second {
 		t.Fatal("unstable digest")
 	}
 	if _, _, err := NewJournal(nil).Reserve(context.Background(), s, "request", testDigest(t, "message")); !errors.Is(err, ErrScope) {

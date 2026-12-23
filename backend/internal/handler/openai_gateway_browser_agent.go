@@ -206,7 +206,7 @@ func (h *OpenAIGatewayHandler) ProbeBrowserAgentDotUI(c *gin.Context) {
 		return
 	}
 	r := http.MaxBytesReader(c.Writer, c.Request.Body, 512)
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	if c.ContentType() != "application/json" {
 		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "expected_json"})
 		return

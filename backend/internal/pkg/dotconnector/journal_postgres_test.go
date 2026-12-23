@@ -42,7 +42,11 @@ func TestJournalPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ctl.Close()
+	defer func() {
+		if err := ctl.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if _, err = ctl.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +68,11 @@ func TestJournalPostgres(t *testing.T) {
 		return db
 	}
 	db := open()
-	defer func() { db.Close() }()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
@@ -114,7 +122,7 @@ func TestJournalPostgres(t *testing.T) {
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item',1,$9)`, append(legacy.args(), descLegacy.Digest[:])...)
 	exec(`INSERT INTO dot_connector_feed_seen(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,item_id)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item')`, legacy.args()...)
-	apply("265_dot_connector_dispatch_guard.sql", "266_dot_connector_pending_feed_page.sql", "267_dot_connector_probe_hold.sql")
+	apply("265_dot_connector_dispatch_guard.sql", "266_dot_connector_pending_feed_page.sql", "267_dot_connector_probe_hold.sql", "268_dot_connector_read_recovery.sql", "269_dot_connector_approval_journal.sql")
 	if cp, already, err := NewJournal(db).PreparePage(ctx, legacyBinding, legacyPage); err != nil || !already || cp.Count != 1 {
 		t.Fatal("legacy feed replay", cp, already, err)
 	}
@@ -157,6 +165,193 @@ func TestJournalPostgres(t *testing.T) {
 		t.Fatal("isolated account probe", e)
 	}
 	j := NewJournal(db)
+	// A stalled/replaced reservation can never authorize later network I/O.
+	permitBinding := fixtureBinding()
+	firstPermit, err := j.AcquireRead(ctx, permitBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.CheckReadPermit(ctx, permitBinding, firstPermit, 35*time.Second); err != nil {
+		t.Fatal("fresh permit denied", err)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	if err = j.CheckReadPermit(ctx, permitBinding, firstPermit, 0); !errors.Is(err, ErrReadHeld) {
+		t.Fatal("expired permit", err)
+	}
+	secondPermit, err := j.AcquireRead(ctx, permitBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.CheckReadPermit(ctx, permitBinding, firstPermit, 0); !errors.Is(err, ErrReadHeld) {
+		t.Fatal("replaced permit", err)
+	}
+	if err = j.FinishRead(ctx, permitBinding, firstPermit, 0, 0); !errors.Is(err, ErrConflict) {
+		t.Fatal("old permit cleared new hold", err)
+	}
+	if err = j.FinishRead(ctx, permitBinding, secondPermit, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Durable recovery with real PostgreSQL: multiple pages, a lost ack,
+	// retry from the last acknowledged cursor after restart, and a rate
+	// hold that is shared across rooms and also blocks a UI probe.
+	recoveryBinding := fixtureBinding()
+	recoveryBinding.Scope.RoomID = "recovery-room"
+	recoveryResolver := &testResolver{binding: recoveryBinding}
+	recovery, _ := NewCoordinator(recoveryResolver, j, &testTransport{})
+	seenReads := []string{}
+	reader := feedReaderFunc(func(_ context.Context, scope Scope, generation, after string) (FeedPage, error) {
+		if scope != recoveryBinding.Scope || generation != recoveryBinding.Generation {
+			t.Fatal("wrong recovery scope")
+		}
+		seenReads = append(seenReads, after)
+		switch after {
+		case "":
+			return testPage(recoveryBinding, "", true, FeedItem{ID: "first", Role: Dot}), nil
+		case "first":
+			return testPage(recoveryBinding, "first", false, FeedItem{ID: "second", Role: Dot}), nil
+		default:
+			return FeedPage{}, ErrGap
+		}
+	})
+	consumer := consumerFunc(func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		return PageAcknowledgement{Page: d, Durable: true}, nil
+	})
+	result, err := recovery.RecoverFeed(ctx, fixtureTarget(recoveryBinding), 1, j, reader, consumer)
+	if err != nil || result.Checkpoint.Cursor != "first" || !result.More {
+		t.Fatal("bounded recovery", result, err)
+	}
+	// Simulate lost ack. Cursor stays at first; pending second can be re-read.
+	lost := consumerFunc(func(context.Context, PageDelivery, FeedPage) (PageAcknowledgement, error) {
+		return PageAcknowledgement{}, context.DeadlineExceeded
+	})
+	if _, err := recovery.RecoverFeed(ctx, fixtureTarget(recoveryBinding), 2, j, reader, lost); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("lost ack", err)
+	}
+	if cp, err := j.Checkpoint(ctx, recoveryBinding); err != nil || cp.Cursor != "first" {
+		t.Fatal("cursor advanced without ack", cp, err)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	j = NewJournal(db)
+	recovery, _ = NewCoordinator(recoveryResolver, j, &testTransport{})
+	result, err = recovery.HandleFeedSignal(ctx, fixtureTarget(recoveryBinding), FeedSignal{Scope: recoveryBinding.Scope, Generation: recoveryBinding.Generation, Kind: "connection_restored"}, 2, j, reader, consumer)
+	if err != nil || result.Checkpoint.Cursor != "second" || result.More || strings.Join(seenReads, ",") != ",first,first" {
+		t.Fatal("restart recovery", result, seenReads, err)
+	}
+	rateReader := feedReaderFunc(func(context.Context, Scope, string, string) (FeedPage, error) {
+		return FeedPage{}, &ReadObservationError{Kind: RateLimited, RetryAfter: time.Hour}
+	})
+	if _, err = recovery.RecoverFeed(ctx, fixtureTarget(recoveryBinding), 1, j, rateReader, consumer); err == nil {
+		t.Fatal("rate limit not reported")
+	}
+	otherRoom := recoveryBinding
+	otherRoom.Scope.RoomID = "other-recovery-room"
+	if _, err := j.AcquireRead(ctx, otherRoom); !errors.Is(err, ErrReadHeld) {
+		t.Fatal("read hold bypass by room", err)
+	}
+	if err := ReserveProbeHold(ctx, db, s.AccountID, s.AdminID, s.AgentID, s.ProfileID); !errors.Is(err, ErrReadHeld) {
+		t.Fatal("read hold bypass by UI probe", err)
+	}
+	var until time.Time
+	if err := db.QueryRowContext(ctx, "SELECT not_before FROM dot_connector_read_holds WHERE account_id=1").Scan(&until); err != nil || time.Until(until) < 59*time.Minute {
+		t.Fatal("Retry-After shortened", until, err)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	// Approval tests use actual PostgreSQL journal and only synthetic
+	// trusted owner/transport fixtures. No real approval is requested.
+	approvalBinding := fixtureBinding()
+	approvalBinding.Scope.RoomID = "approval-room"
+	forgedApproval := approvalBinding.Scope
+	forgedApproval.AdminID = 3
+	if _, err := db.ExecContext(ctx, `INSERT INTO dot_connector_approval_journal(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,approval_id,decision_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'forged',decode(repeat('01',32),'hex'))`, forgedApproval.args()...); err == nil {
+		t.Fatal("DB accepted forged approval origin")
+	}
+
+	approvalResolver := &testResolver{binding: approvalBinding}
+	baseCoordinator, _ := NewCoordinator(approvalResolver, j, &testTransport{})
+	ap := &approvalTransportFixture{request: fixtureApproval(approvalBinding, "decision"), apply: fixtureApply}
+	ownerDenied := authorizerFunc(func(ctx context.Context, r ApprovalRequest, choice string) (OwnerDecision, error) {
+		d, e := fixtureDecision(ctx, r, choice)
+		d.Explicit = false
+		return d, e
+	})
+	approval, _ := NewApprovalCoordinator(baseCoordinator, j, ap, ownerDenied)
+	if _, err := approval.Decide(ctx, fixtureTarget(approvalBinding), "decision", "rev-1", "yes"); !errors.Is(err, ErrApprovalDenied) || ap.applies.Load() != 0 {
+		t.Fatal("implicit decision", err)
+	}
+	approval, _ = NewApprovalCoordinator(baseCoordinator, j, ap, authorizerFunc(fixtureDecision))
+	// The definition changes after the explicit choice but before dispatch.
+	var approvalReads int
+	ap.observe = func() ApprovalRequest {
+		approvalReads++
+		r := ap.request
+		if approvalReads > 1 {
+			r.Options = []string{"yes", "another"}
+		}
+		return r
+	}
+	if _, err := approval.Decide(ctx, fixtureTarget(approvalBinding), "decision", "rev-1", "yes"); !errors.Is(err, ErrEvidence) || ap.applies.Load() != 0 {
+		t.Fatal("changed approval definition", err)
+	}
+	ap.observe = nil
+	out, err := approval.Decide(ctx, fixtureTarget(approvalBinding), "decision", "rev-1", "yes")
+	if err != nil || out.State != ApprovalApplied || ap.applies.Load() != 1 {
+		t.Fatal("owner decision", out, err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE dot_connector_approval_journal SET state='unknown',receipt_id=NULL WHERE account_id=1 AND approval_id='decision'"); err == nil {
+		t.Fatal("DB allowed approval downgrade")
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE dot_connector_approval_journal SET decision_digest=decode(repeat('02',32),'hex') WHERE account_id=1 AND approval_id='decision'"); err == nil {
+		t.Fatal("DB allowed decision digest mutation")
+	}
+	out, err = approval.Decide(ctx, fixtureTarget(approvalBinding), "decision", "rev-1", "yes")
+	if err != nil || out.State != ApprovalApplied || ap.applies.Load() != 1 {
+		t.Fatal("replayed decision", out, err)
+	}
+	if _, err := approval.Decide(ctx, fixtureTarget(approvalBinding), "decision", "rev-1", "no"); !errors.Is(err, ErrConflict) {
+		t.Fatal("changed prior decision", err)
+	}
+	ap.request = fixtureApproval(approvalBinding, "lost-decision")
+	ap.apply = func(ApprovalRequest, OwnerDecision) (ApprovalReceipt, error) {
+		return ApprovalReceipt{}, context.DeadlineExceeded
+	}
+	out, err = approval.Decide(ctx, fixtureTarget(approvalBinding), "lost-decision", "rev-1", "yes")
+	if !errors.Is(err, ErrUncertain) || out.State != ApprovalUnknown || ap.applies.Load() != 2 {
+		t.Fatal("lost approval ack", out, err)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	j = NewJournal(db)
+	baseCoordinator, _ = NewCoordinator(approvalResolver, j, &testTransport{})
+	approval, _ = NewApprovalCoordinator(baseCoordinator, j, ap, authorizerFunc(fixtureDecision))
+	out, err = approval.Status(ctx, fixtureTarget(approvalBinding), "lost-decision")
+	if err != nil || out.State != ApprovalUnknown {
+		t.Fatal("lost approval state", out, err)
+	}
+	out, err = approval.Decide(ctx, fixtureTarget(approvalBinding), "lost-decision", "rev-1", "yes")
+	if !errors.Is(err, ErrUncertain) || ap.applies.Load() != 2 {
+		t.Fatal("approval redispatched after restart", out, err)
+	}
+	forgedReceipt := approvalOutcomeFunc(func(_ context.Context, s Scope, g, id string) (ApprovalReceipt, error) {
+		return ApprovalReceipt{Scope: s, Generation: g, ID: id, Revision: "rev-1", Choice: "no", ReceiptID: "forged"}, nil
+	})
+	if _, err := approval.Reconcile(ctx, fixtureTarget(approvalBinding), "lost-decision", forgedReceipt); !errors.Is(err, ErrEvidence) || ap.applies.Load() != 2 {
+		t.Fatal("forged approval reconciliation", err)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	receiptReader := approvalOutcomeFunc(func(_ context.Context, s Scope, g, id string) (ApprovalReceipt, error) {
+		return ApprovalReceipt{Scope: s, Generation: g, ID: id, Revision: "rev-1", Choice: "yes", ReceiptID: "late-receipt"}, nil
+	})
+	out, err = approval.Reconcile(ctx, fixtureTarget(approvalBinding), "lost-decision", receiptReader)
+	if err != nil || out.State != ApprovalApplied || out.ReceiptID != "late-receipt" || ap.applies.Load() != 2 {
+		t.Fatal("read-only reconciliation", out, err)
+	}
 	digest := testDigest(t, "synthetic request")
 	var freshCount atomic.Int64
 	var wg sync.WaitGroup
@@ -208,7 +403,9 @@ func TestJournalPostgres(t *testing.T) {
 	if _, err := j.Observe(ctx, s, "request-1", Observation{State: Unknown}); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	db = open()
 	j = NewJournal(db)
 	if r, fresh, err := j.Reserve(ctx, s, "request-1", digest); err != nil || fresh || r.State != Unknown {
@@ -262,7 +459,9 @@ func TestJournalPostgres(t *testing.T) {
 	if _, _, err := j.AcknowledgePage(ctx, ackBinding, pending, PageAcknowledgement{Page: desc}); !errors.Is(err, ErrEvidence) {
 		t.Fatal("non-durable ack", err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	db = open()
 	j = NewJournal(db)
 	ackBinding.Generation = "generation2"
@@ -320,7 +519,9 @@ func TestJournalPostgres(t *testing.T) {
 	if cp, fresh, err := testConsume(ctx, j, b, p2); err != nil || !fresh || cp.Count != 3 {
 		t.Fatal("second page", cp, fresh, err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	db = open()
 	j = NewJournal(db)
 	if cp, fresh, err := testConsume(ctx, j, b, p2); err != nil || fresh || cp.Count != 3 {
@@ -352,7 +553,9 @@ func TestJournalPostgres(t *testing.T) {
 	if rec, err := coordinator.Submit(ctx, jobTarget, "job-request", "synthetic job"); err != nil || rec.State != Accepted {
 		t.Fatal("submit through PG", rec, err)
 	}
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	db = open()
 	j = NewJournal(db)
 	coordinator, err = NewCoordinator(jobResolver, j, jobTransport)
@@ -386,11 +589,17 @@ func TestJournalPostgres(t *testing.T) {
 	// Re-pair creates a new native agent ID/profile; cascade removes the
 	// old journal, but must not authorize duplicate dispatch or unblock an
 	// unresolved send in the same room.
+	// Synthetic provider hold still active when native binding is replaced.
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()+INTERVAL '1 hour' WHERE account_id=1")
 	exec("DELETE FROM chatgpt_browser_agents WHERE account_id=1")
 	rebound := s
 	rebound.AgentID = "33333333-3333-4333-8444-555555555555"
 	rebound.ProfileID = "new-profile"
 	insert(rebound)
+	if _, e := j.AcquireRead(ctx, Binding{Scope: rebound, Generation: "rebound", Key: [32]byte{1}}); !errors.Is(e, ErrReadHeld) {
+		t.Fatal("re-pair reset rate hold", e)
+	}
+	exec("UPDATE dot_connector_read_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
 	if e := ReserveProbeHold(ctx, db, rebound.AccountID, rebound.AdminID, rebound.AgentID, rebound.ProfileID); !errors.Is(e, ErrProbeCooldown) {
 		t.Fatal("re-pair reset probe hold", e)
 	}
@@ -420,6 +629,13 @@ func TestJournalPostgres(t *testing.T) {
 	rebound.RoomID = "unrelated-room"
 	if _, fresh, err := j.Reserve(ctx, rebound, "request-3", digest); err != nil || !fresh {
 		t.Fatalf("unrelated authorized room blocked: %v %v", fresh, err)
+	}
+	rebound.RoomID = "approval-room"
+	if _, err := j.ApprovalStatus(ctx, rebound, "decision"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("approval evidence leaked after re-pair", err)
+	}
+	if _, _, err := j.ReserveApproval(ctx, rebound, "decision", digest); !errors.Is(err, ErrConflict) {
+		t.Fatal("approval replay after re-pair", err)
 	}
 	rebound.RoomID = "legacy-room"
 	if _, _, err := j.Reserve(ctx, rebound, "legacy-accepted", legacyDigest); !errors.Is(err, ErrConflict) {

@@ -73,7 +73,7 @@ func TestDotUIProbeCDP(t *testing.T) {
 					done <- false
 					return
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				methods := []string{"Target.createTarget", "Target.attachToTarget", "Page.enable", "Runtime.enable", "Page.navigate", "Page.getFrameTree"}
 				if tc.url == dotPageURL("owner~dot") {
 					methods = append(methods, "Page.createIsolatedWorld", "Runtime.evaluate")
@@ -163,7 +163,7 @@ func TestDotUIProbeCDP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			a := &Agent{cdp: c}
 			result, err := a.probeDotPage(ctx, "owner~dot")
 			if !errors.Is(err, tc.want) {
@@ -218,7 +218,7 @@ func TestDotUIEvidenceCDPSettling(t *testing.T) {
 			done <- err
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		prefix := []string{"Target.createTarget", "Target.attachToTarget", "Page.enable", "Runtime.enable", "Page.navigate"}
 		loop := []string{"Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"}
 		index, reads := 0, 0
@@ -301,7 +301,7 @@ func TestDotUIEvidenceCDPSettling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	a := &Agent{cdp: c}
 	result, err := a.probeDotPage(ctx, "owner~dot", true)
 	if err != nil || result.UIEvidence == nil || result.UIEvidence.VisibleMessageMarkers != 2 {

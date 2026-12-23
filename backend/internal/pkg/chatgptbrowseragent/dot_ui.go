@@ -24,9 +24,9 @@ const dotUIResponseLimit = 4096
 
 // The Dot UI capability is independent of model-account availability. A
 // page mismatch must not invalidate an otherwise verified model session.
-var ErrDotUIUnavailable = errors.New("Dot UI unavailable or unverified")
-var ErrDotUIInteractionRequired = errors.New("Dot UI requires user interaction")
-var ErrDotUIBusy = errors.New("Dot UI probe already running")
+var ErrDotUIUnavailable = errors.New("dot UI unavailable or unverified")
+var ErrDotUIInteractionRequired = errors.New("dot UI requires user interaction")
+var ErrDotUIBusy = errors.New("dot UI probe already running")
 
 // Dot-specific errors do not imply that the paired account has lost its identity.
 const (
@@ -56,7 +56,7 @@ func safeDotLogRequestID(id string) string {
 			}
 			continue
 		}
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return ""
 		}
 	}
@@ -180,7 +180,7 @@ func (a *Agent) executeDotUIProbe(ctx context.Context, request OperationRequest,
 		slog.InfoContext(ctx, "dot_ui_probe_finished", "request_id", safeDotLogRequestID(request.Scope.Request), "account_id", request.AccountID, "code", code, "ok", resultErr == nil, "duration_ms", time.Since(start).Milliseconds())
 	}()
 	if !DotUIProbeEnabled() {
-		return errors.New("Dot UI probe disabled")
+		return errors.New("dot UI probe disabled")
 	}
 	p, err := ValidateDotUIProbe(request.Body)
 	if err != nil {

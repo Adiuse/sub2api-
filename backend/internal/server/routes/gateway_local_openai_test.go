@@ -80,8 +80,10 @@ func TestGatewayLocalOpenAIRoutesAndVariationPolicy(t *testing.T) {
 	// Streaming conversations are now supported. Both Gateway aliases must
 	// reach the scoped lookup, rather than the former blanket 400 rejection.
 	for _, path := range []string{"/v1/responses", "/responses"} {
-		mock.ExpectQuery("SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects").
-			WithArgs(int64(1), int64(1), "conversation", "conv_local_test").
+		// Native account-pin isolation is part of the production lookup
+		// introduced on main; an unpinned key must use the exact zero pin.
+		mock.ExpectQuery(`SELECT id, kind, metadata, content, created_at, expires_at FROM local_openai_objects .*browser_account_id=\$5`).
+			WithArgs(int64(1), int64(1), "conversation", "conv_local_test", int64(0)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "kind", "metadata", "content", "created_at", "expires_at"}))
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"approved-model","conversation":"conv_local_test","input":"hi","stream":true}`))
 		req.Header.Set("Authorization", "Bearer test-key")

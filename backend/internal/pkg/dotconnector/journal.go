@@ -88,7 +88,7 @@ func (j *Journal) transaction(ctx context.Context, s Scope, fn func(*sql.Tx) err
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	// Serialize operations and recheck the native binding. No alternative
 	// account, OAuth, or GPT path. Do not select any account secrets.
 	var one int
@@ -281,8 +281,12 @@ func Digest(key, payload []byte) ([32]byte, error) {
 		return out, ErrConflict
 	}
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte("dot-journal-payload-v1\x00"))
-	mac.Write(payload)
+	if _, err := mac.Write([]byte("dot-journal-payload-v1\x00")); err != nil {
+		return out, err
+	}
+	if _, err := mac.Write(payload); err != nil {
+		return out, err
+	}
 	copy(out[:], mac.Sum(nil))
 	return out, nil
 }

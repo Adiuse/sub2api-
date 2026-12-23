@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type testResolver struct {
@@ -38,6 +39,18 @@ func (t *testTransport) Observe(_ context.Context, b Binding, r Record) (Snapsho
 type memoryLedger struct {
 	mu sync.Mutex
 	r  map[string]Record
+}
+
+// Synthetic-only admission. The PostgreSQL integration exercises the real
+// account-wide lease/hold, including restart and different rooms.
+func (m *memoryLedger) AcquireRead(_ context.Context, b Binding) (ReadPermit, error) {
+	return ReadPermit{Scope: b.Scope, Generation: b.Generation, ID: "fixture"}, nil
+}
+func (m *memoryLedger) CheckReadPermit(context.Context, Binding, ReadPermit, time.Duration) error {
+	return nil
+}
+func (m *memoryLedger) FinishRead(context.Context, Binding, ReadPermit, ReadFailure, time.Duration) error {
+	return nil
 }
 
 func (m *memoryLedger) Reserve(_ context.Context, s Scope, id string, d [32]byte) (Record, bool, error) {
@@ -256,5 +269,49 @@ func TestCoordinatorRevocationAtCommit(t *testing.T) {
 	got, err = c.Refresh(context.Background(), fixtureTarget(b), "request")
 	if !errors.Is(err, ErrScope) || got.MessageID != "" || got.EvidenceRef != "" {
 		t.Fatal(got, err)
+	}
+}
+
+// Test-only override of the local store's operation admission, to ensure the
+// coordinator does not dispatch a new message when a durable hold rejects it.
+type heldLedger struct{ Ledger }
+
+func (h heldLedger) AcquireRead(context.Context, Binding) (ReadPermit, error) {
+	return ReadPermit{}, ErrReadHeld
+}
+func TestCoordinatorAccountHoldPreventsDispatch(t *testing.T) {
+	b := fixtureBinding()
+	l := heldLedger{Ledger: &memoryLedger{r: map[string]Record{}}}
+	tr := &testTransport{}
+	c, _ := NewCoordinator(&testResolver{binding: b}, l, tr)
+	r, err := c.Submit(t.Context(), fixtureTarget(b), "held", "synthetic")
+	if !errors.Is(err, ErrReadHeld) || r.State != Rejected || tr.sends.Load() != 0 {
+		t.Fatal(r, err, tr.sends.Load())
+	}
+	got, err := c.Status(t.Context(), fixtureTarget(b), "held")
+	if err != nil || got.State != Rejected {
+		t.Fatal(got, err)
+	}
+}
+
+type finishFailureLedger struct{ Ledger }
+
+func (f finishFailureLedger) FinishRead(context.Context, Binding, ReadPermit, ReadFailure, time.Duration) error {
+	return errors.New("synthetic hold write failure")
+}
+func TestCoordinatorDoesNotClaimSuccessIfAdmissionPersistenceFails(t *testing.T) {
+	b := fixtureBinding()
+	l := finishFailureLedger{Ledger: &memoryLedger{r: map[string]Record{}}}
+	tr := &testTransport{send: func(b Binding, id string) (SendReceipt, error) {
+		return SendReceipt{Scope: b.Scope, Generation: b.Generation, RequestID: id, MessageID: "m"}, nil
+	}}
+	c, _ := NewCoordinator(&testResolver{binding: b}, l, tr)
+	got, err := c.Submit(t.Context(), fixtureTarget(b), "request", "synthetic")
+	if !errors.Is(err, ErrUncertain) || got.State != Unknown || got.MessageID != "" || tr.sends.Load() != 1 {
+		t.Fatal(got, err)
+	}
+	got, err = c.Status(t.Context(), fixtureTarget(b), "request")
+	if err != nil || got.State != Accepted || got.MessageID != "m" {
+		t.Fatal("durable receipt lost", got, err)
 	}
 }

@@ -27,7 +27,7 @@ func TestDotUIOnlyOwnerOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	svc = NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "8"}, Status: StatusActive, Schedulable: true}}, make([]byte, 32))
 	if !svc.publishOwnership(t.Context()) {
 		t.Fatal("ownership unavailable")
@@ -65,7 +65,7 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			svc := NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "7"}, Status: StatusActive, Schedulable: true}}, make([]byte, 32))
 			if !svc.publishOwnership(ctx) {
 				t.Fatal("ownership unavailable")
@@ -83,12 +83,12 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 			defer server.Close()
 			client, resp, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 			if resp != nil {
-				defer resp.Body.Close()
+				defer func() { _ = resp.Body.Close() }()
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer client.Close()
+			defer func() { _ = client.Close() }()
 			sess := &browserAgentSession{conn: <-opened, accountID: 42, adminID: 7, agentID: "agent", profileID: "work", closed: make(chan struct{}), pending: make(map[string]chan browserAgentFrame)}
 			defer sess.close()
 			sess.ready.Store(true)
@@ -102,6 +102,7 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT 1 FROM chatgpt_browser_agents").WithArgs("agent", int64(42), int64(7), "work").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
 				mock.ExpectQuery("SELECT 1 FROM chatgpt_browser_agents").WithArgs("agent").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+				mock.ExpectQuery("SELECT EXISTS").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"held"}).AddRow(false))
 				rows := sqlmock.NewRows([]string{"one"})
 				if allow {
 					rows.AddRow(1)
@@ -125,7 +126,9 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 			}
 			go func() { _, err := svc.ProbeDotUI(ctx, 42, 7, []byte(requestBody)); done <- err }()
 			var req browserAgentFrame
-			client.SetReadDeadline(time.Now().Add(4 * time.Second))
+			if err := client.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			if err = client.ReadJSON(&req); err != nil {
 				t.Fatal(err)
 			}
@@ -184,7 +187,7 @@ func TestDotUIGrantedServiceCannotBypassGroupOrTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	repo := &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "7"}, Status: StatusActive, Schedulable: true, GroupIDs: []int64{12}}}
 	s := NewBrowserAgentService(db, repo, make([]byte, 32))
 	if !s.publishOwnership(ctx) {

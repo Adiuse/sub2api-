@@ -58,6 +58,7 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 		"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",
 		"/stt":                       "speech transcription is not a text-generation prompt",
 		"/custom-voices":             "voice profile management has no model prompt",
+		"/sub2api/dot/probe":         "explicit read-only Dot UI availability probe; only a validated compound Dot ID and optional redacted evidence flag, no model prompt or send",
 	}
 
 	unclassified := make([]string, 0)

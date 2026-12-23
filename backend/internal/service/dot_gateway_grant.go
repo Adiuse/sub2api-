@@ -29,7 +29,7 @@ func parseDotGrantID(s string) (int64, bool) {
 
 func resolveDotGatewayGrant(raw string, ctx context.Context, key *APIKey) (DotGatewayGrant, error) {
 	var grant DotGatewayGrant
-	deny := errors.New("Dot gateway access is not configured for this key")
+	deny := errors.New("dot gateway access is not configured for this key")
 	pin, pinned := PinnedBrowserAccount(ctx)
 	if len(raw) == 0 || len(raw) > 16384 || !pinned || pin <= 0 ||
 		key == nil || key.ID <= 0 || key.User == nil || key.UserID != key.User.ID ||

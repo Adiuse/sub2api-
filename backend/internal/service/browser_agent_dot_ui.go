@@ -43,14 +43,14 @@ func (s *BrowserAgentService) probeDotUI(ctx context.Context, accountID, adminID
 		slog.InfoContext(ctx, "dot_probe_finished", "component", "audit.dot_connector", "account_id", accountID, "stage", stage, "code", code, "duration_ms", time.Since(started).Milliseconds(), "ok", resultErr == nil)
 	}()
 	if !chatgptbrowseragent.DotUIProbeEnabled() || s == nil || accountID <= 0 || adminID <= 0 {
-		return out, errors.New("Dot UI probe unavailable")
+		return out, errors.New("dot UI probe unavailable")
 	}
 	target, err := chatgptbrowseragent.ValidateDotUIProbe(body)
 	if err != nil {
 		return out, err
 	}
 	if grant != nil && !grant.Allows(target.DotID) {
-		return out, errors.New("Dot target is not authorized")
+		return out, errors.New("dot target is not authorized")
 	}
 	checkAccount := func(ctx context.Context) error {
 		if grant != nil {

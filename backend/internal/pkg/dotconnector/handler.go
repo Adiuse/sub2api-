@@ -89,7 +89,7 @@ func (h *localHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, 512<<10)
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	// JSON duplicate fields are rejected as well as unknown fields, so no
 	// ambiguity between authorization and dispatch can be introduced.
 	raw, err := io.ReadAll(body)
@@ -139,6 +139,10 @@ func (h *localHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(http.StatusAccepted, out)
 	case errors.Is(err, ErrScope), errors.Is(err, sql.ErrNoRows):
 		fail(http.StatusNotFound, "not_found_or_not_authorized")
+	case errors.Is(err, ErrReadHeld):
+		fail(http.StatusTooManyRequests, "rate_limited")
+	case errors.Is(err, context.DeadlineExceeded):
+		fail(http.StatusGatewayTimeout, "timeout")
 	case errors.Is(err, ErrConflict), errors.Is(err, ErrBusy):
 		fail(http.StatusConflict, "conflict")
 	case errors.Is(err, ErrEvidence):

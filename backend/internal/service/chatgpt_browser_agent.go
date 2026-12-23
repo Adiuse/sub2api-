@@ -1752,6 +1752,25 @@ func browserAgentResultError(response browserAgentFrame) error {
 	}
 }
 
+// Dot-local failures travel in the v5 bounded Error field, so older
+// gateways preserve connectivity and report a generic error. Only interpret
+// these values for a Dot operation; ordinary model errors stay unchanged.
+func browserAgentOperationResultError(operation chatgptbrowseragent.OperationID, response browserAgentFrame) error {
+	if operation == chatgptbrowseragent.OperationDotUIProbe && response.ErrorCode == "" && response.Status < 400 {
+		switch response.Error {
+		case chatgptbrowseragent.CodeDotUIUnavailable:
+			return chatgptbrowseragent.ErrDotUIUnavailable
+		case chatgptbrowseragent.CodeDotUIInteraction:
+			return chatgptbrowseragent.ErrDotUIInteractionRequired
+		case chatgptbrowseragent.CodeDotUIBusy:
+			return chatgptbrowseragent.ErrDotUIBusy
+		case chatgptbrowseragent.CodeDotUITimeout:
+			return context.DeadlineExceeded
+		}
+	}
+	return browserAgentResultError(response)
+}
+
 func (session *browserAgentSession) write(frame browserAgentFrame) error {
 	session.writeMu.Lock()
 	defer session.writeMu.Unlock()
@@ -1905,16 +1924,24 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if _, pinned := browserAgentPolicy(ctx); pinned {
+	if _, pinned := browserAgentPolicy(ctx); pinned || operation == chatgptbrowseragent.OperationDotUIProbe {
 		start := time.Now()
 		defer func() {
 			// No browser identity, payload, headers or raw error text.
-			slog.DebugContext(ctx, "pinned browser operation finished",
+			log := slog.DebugContext
+			component := "browser_agent"
+			dotCode := ""
+			if operation == chatgptbrowseragent.OperationDotUIProbe {
+				log = slog.InfoContext
+				component = "audit.dot_connector"
+				dotCode = chatgptbrowseragent.DotUIErrorCode(resultErr)
+			}
+			log(ctx, "pinned browser operation finished", "component", component,
 				"request_id", requestID, "gateway_request_id", ctx.Value(browserGatewayRequestIDKey{}),
 				"account_id", session.accountID, "connection_id", session.connectionID,
 				"operation", operation, "duration_ms", time.Since(start).Milliseconds(),
 				"canceled", errors.Is(ctx.Err(), context.Canceled),
-				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)
+				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil, "dot_error_code", dotCode)
 		}()
 	}
 	if operation == chatgptbrowseragent.OperationDotUIProbe {
@@ -2014,7 +2041,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				if response.Error == "" && response.ErrorCode == "" && response.Status < 400 && !headersSeen {
 					return session.protocolError()
 				}
-				if err := browserAgentResultError(response); err != nil {
+				if err := browserAgentOperationResultError(operation, response); err != nil {
 					return err
 				}
 				return nil

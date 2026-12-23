@@ -872,6 +872,16 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 					case errors.Is(err, ErrIdentityNotBound):
 						result.ErrorCode = "identity_not_bound"
 					}
+					// Dot page-specific failures are not account identity failures.
+					// Keep the existing identity gate for genuine authentication errors.
+					if request.OperationID == string(OperationDotUIProbe) && result.ErrorCode == "" {
+						if code := DotUIErrorCode(err); code != "" {
+							// v5 peers already accept a bounded Error string.
+							// Do not introduce an unknown ErrorCode that an older
+							// gateway would treat as a protocol violation.
+							result.Error = code
+						}
+					}
 					if result.ErrorCode != "" && result.ErrorCode != "response_too_large" && result.ErrorCode != CodeRateLimited {
 						health.readyAt.Store(0)
 						_ = send(remoteScopeFrame(remoteFrame{Type: "identity_required", Error: result.Error, ErrorCode: result.ErrorCode}, welcome))

@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -25,6 +29,7 @@ func dotGatewayGrant(c *gin.Context) (service.DotGatewayGrant, bool) {
 	key, _ := middleware.GetAPIKeyFromContext(c)
 	grant, err := service.ResolveDotGatewayGrant(c.Request.Context(), key)
 	if err != nil {
+		slog.InfoContext(c.Request.Context(), "dot_gateway_access_denied", "component", "audit.dot_connector", "reason", "grant")
 		c.JSON(http.StatusForbidden, gin.H{"error": "not_authorized"})
 		return service.DotGatewayGrant{}, false
 	}
@@ -48,7 +53,7 @@ func (h *OpenAIGatewayHandler) ListPinnedDotTargets(c *gin.Context) {
 		return
 	}
 	status, err := agent.Status(c.Request.Context(), grant.AccountID, grant.AdminID)
-	if err != nil || status == nil || !status.Online || status.Status != "active" {
+	if err != nil || status == nil || !status.Online || status.Status != "active" || agent.CheckDotGatewayAccount(c.Request.Context(), grant) != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
 		return
 	}
@@ -80,6 +85,7 @@ func (h *OpenAIGatewayHandler) ProbePinnedDotUI(c *gin.Context) {
 		return
 	}
 	if !grant.Allows(target.DotID) {
+		slog.InfoContext(c.Request.Context(), "dot_gateway_access_denied", "component", "audit.dot_connector", "reason", "target")
 		c.JSON(http.StatusForbidden, gin.H{"error": "not_authorized"})
 		return
 	}
@@ -92,9 +98,35 @@ func (h *OpenAIGatewayHandler) ProbePinnedDotUI(c *gin.Context) {
 		return
 	}
 	result, err := agent.ProbeDotUI(c.Request.Context(), grant.AccountID, grant.AdminID, body)
-	if err != nil || agent.CheckDotGatewayAccount(c.Request.Context(), grant) != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "dot_ui_unavailable_or_unverified"})
+	if err != nil {
+		writeDotProbeError(c, err)
+		return
+	}
+	if agent.CheckDotGatewayAccount(c.Request.Context(), grant) != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
 		return
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+// The gateway never exposes raw upstream errors or automatically retries.
+func writeDotProbeError(c *gin.Context, err error) {
+	status := http.StatusConflict
+	code := "dot_ui_unavailable_or_unverified"
+	var upstream *chatgptweb.UpstreamError
+	switch {
+	case errors.As(err, &upstream) && upstream.StatusCode == http.StatusTooManyRequests:
+		status, code = http.StatusTooManyRequests, "rate_limited"
+	case errors.Is(err, service.ErrDotProbeCooldown):
+		status, code = http.StatusTooManyRequests, "dot_probe_cooldown"
+		c.Header("Retry-After", "10")
+	case errors.Is(err, chatgptbrowseragent.ErrDotUIBusy):
+		status, code = http.StatusTooManyRequests, chatgptbrowseragent.CodeDotUIBusy
+		c.Header("Retry-After", "10")
+	case errors.Is(err, context.DeadlineExceeded):
+		status, code = http.StatusGatewayTimeout, chatgptbrowseragent.CodeDotUITimeout
+	case errors.Is(err, chatgptbrowseragent.ErrDotUIInteractionRequired):
+		code = chatgptbrowseragent.CodeDotUIInteraction
+	}
+	c.JSON(status, gin.H{"error": code})
 }

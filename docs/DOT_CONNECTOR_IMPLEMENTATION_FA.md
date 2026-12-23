@@ -1,5 +1,7 @@
 # Dot Connector — وضعیت توسعه و ممیزی PR7
 
+> آخرین وضعیت توسعه و پذیرش: [بازممیزی و ماتریس PR7](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md). فقط Browser Agent موجود؛ OAuth/Hermes، MCP سفارشی، احراز هویت موازی و fallback وارد نشده‌اند. تکمیل زندهٔ ۱۶ معیار احراز نشده است.
+
 مبنای شاخه: `18a6583fb1cd846f8604dccf5bac129501bfd82d`؛ main: `a808bfac65d1466d273262198cb84bf9098a6ad8`.
 
 ## نتیجه و مرز فعلی

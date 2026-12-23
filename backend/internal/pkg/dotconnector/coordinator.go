@@ -125,6 +125,14 @@ func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text
 		return Record{}, err
 	}
 	if !fresh {
+		// An existing unresolved intent is not a successful receipt. A caller
+		// retrying after restart must get an explicit uncertain response.
+		if current, err := c.binding(ctx, target); err != nil || current != b {
+			return Record{}, ErrScope
+		}
+		if r.State == Intent || r.State == Unknown {
+			return r, ErrUncertain
+		}
 		return r, nil
 	}
 	// Establish a second binding immediately before dispatch; an adapter
@@ -180,7 +188,14 @@ func (c *Coordinator) Status(ctx context.Context, target Target, requestID strin
 	if err != nil {
 		return Record{}, err
 	}
-	return c.ledger.Get(ctx, b.Scope, requestID)
+	r, err := c.ledger.Get(ctx, b.Scope, requestID)
+	if err != nil {
+		return Record{}, err
+	}
+	if current, err := c.binding(ctx, target); err != nil || current != b {
+		return Record{}, ErrScope
+	}
+	return r, nil
 }
 
 // Refresh performs exactly one bounded read-only observation. In particular,
@@ -198,12 +213,20 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	if err != nil {
 		return Record{}, err
 	}
+	if current, err := c.binding(ctx, target); err != nil || current != b {
+		return Record{}, ErrScope
+	}
 	if r.State == Completed || r.State == Failed || r.State == Rejected {
 		return r, nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	snap, err := c.transport.Observe(callCtx, b, r)
 	cancel()
+	// Recheck even for an UNKNOWN observation or transport error: neither
+	// path is allowed to return previous room metadata after a rebind.
+	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
+		return Record{}, ErrScope
+	}
 	if err != nil {
 		return r, err
 	}
@@ -235,7 +258,7 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 		return r, ErrEvidence
 	}
 	if current, err := c.binding(ctx, target); err != nil || current != b {
-		return r, ErrScope
+		return Record{}, ErrScope
 	}
 	// A running task may obtain its task ID after the message is accepted.
 	// The Journal transition protects against any subsequent ID change.

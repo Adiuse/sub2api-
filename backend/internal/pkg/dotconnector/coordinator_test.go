@@ -97,7 +97,7 @@ func TestCoordinatorRecoveryAndLateTask(t *testing.T) {
 	// No dispatch after restart, even if request didn't receive its ack.
 	c, _ = NewCoordinator(r, l, tr)
 	got, err = c.Submit(ctx, target, "request", "synthetic")
-	if err != nil || got.State != Unknown || tr.sends.Load() != 1 {
+	if !errors.Is(err, ErrUncertain) || got.State != Unknown || tr.sends.Load() != 1 {
 		t.Fatalf("%+v %v", got, err)
 	}
 	_, err = c.Submit(ctx, target, "request", "changed")
@@ -163,7 +163,7 @@ func TestCoordinatorConcurrencyAndBinding(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrUncertain) {
 			t.Fatal(err)
 		}
 	}
@@ -197,5 +197,24 @@ func TestCoordinatorForgedReceipt(t *testing.T) {
 	got, err := c.Submit(context.Background(), fixtureTarget(b), "request", "synthetic")
 	if !errors.Is(err, ErrUncertain) || got.State != Unknown {
 		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestCoordinatorUnknownAfterRevocation(t *testing.T) {
+	b := fixtureBinding()
+	resolver := &testResolver{binding: b}
+	tr := &testTransport{send: func(b Binding, id string) (SendReceipt, error) {
+		return SendReceipt{Scope: b.Scope, Generation: b.Generation, RequestID: id, MessageID: "m"}, nil
+	}}
+	c, _ := NewCoordinator(resolver, &memoryLedger{r: map[string]Record{}}, tr)
+	if _, err := c.Submit(t.Context(), fixtureTarget(b), "request", "synthetic"); err != nil {
+		t.Fatal(err)
+	}
+	tr.read = func(b Binding, r Record) (Snapshot, error) {
+		resolver.deny = true
+		return Snapshot{Scope: b.Scope, Generation: b.Generation, RequestID: r.RequestID, State: Unknown}, nil
+	}
+	if rec, err := c.Refresh(t.Context(), fixtureTarget(b), "request"); !errors.Is(err, ErrScope) || rec.RequestID != "" {
+		t.Fatalf("stale observation returned: %+v %v", rec, err)
 	}
 }

@@ -29,6 +29,9 @@ test("production browser probe expression on isolated Chromium fixtures",async()
       ["draft",composer.replace("TEXT","synthetic private draft"),true,true,false],
       ["ambiguous",composer+composer,false,false,false],
       ["hidden",'<div style="display:none">'+composer+"</div>",false,false,false],
+      ["transparent",'<div style="opacity:0">'+composer+"</div>",false,false,false],
+      ["inert",'<div inert>'+composer+"</div>",false,false,false],
+      ["aria disabled",'<div aria-disabled="true">'+composer+"</div>",false,false,false],
       ["dialog",composer+'<div role="dialog">synthetic approval</div>',true,true,true],
       ["login",'<a data-testid="login-button" href="/auth/login">sign in</a>',false,false,true],
     ]){

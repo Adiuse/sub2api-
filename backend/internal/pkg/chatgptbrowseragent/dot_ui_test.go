@@ -296,3 +296,29 @@ func TestDotUIEvidenceCDPSettling(t *testing.T) {
 		t.Fatal("missing cleanup")
 	}
 }
+
+func TestDotUIErrorCodesArePageLocal(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{ErrDotUIUnavailable, CodeDotUIUnavailable}, {ErrDotUIInteractionRequired, CodeDotUIInteraction}, {ErrDotUIBusy, CodeDotUIBusy}, {context.DeadlineExceeded, CodeDotUITimeout}, {ErrIdentityMismatch, ""}, {ErrUpstreamInteractionRequired, ""},
+	} {
+		got := DotUIErrorCode(tc.err)
+		if got != tc.code || isDotPageErrorCode(got) != (tc.code != "") {
+			t.Fatalf("unexpected classification %q", got)
+		}
+	}
+}
+
+func TestDotUILogRequestIDRejectsSensitiveValues(t *testing.T) {
+	valid := "12345678-1234-1234-abcd-123456789abc"
+	if safeDotLogRequestID(valid) != valid {
+		t.Fatal("valid correlation lost")
+	}
+	for _, bad := range []string{"synthetic secret token", "12345678-1234-1234-abcd-123456789abZ", strings.Repeat("x", 36), "12345678-1234-1234-abcd-123456789abc\n"} {
+		if safeDotLogRequestID(bad) != "" {
+			t.Fatal("peer-controlled correlation logged")
+		}
+	}
+}

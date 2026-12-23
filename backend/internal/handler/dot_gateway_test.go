@@ -1,6 +1,10 @@
 package handler
 
 import (
+	"context"
+	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptweb"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -60,5 +64,27 @@ func TestDotGatewayHandlerScope(t *testing.T) {
 				t.Fatal("unexpected response")
 			}
 		})
+	}
+}
+
+func TestDotGatewayProbeError(t *testing.T) {
+	for _, tc := range []struct {
+		err         error
+		status      int
+		code, retry string
+	}{
+		{&chatgptweb.UpstreamError{StatusCode: 429, Message: "private"}, 429, "rate_limited", ""},
+		{service.ErrDotProbeCooldown, 429, "dot_probe_cooldown", "10"},
+		{chatgptbrowseragent.ErrDotUIBusy, 429, chatgptbrowseragent.CodeDotUIBusy, "10"},
+		{context.DeadlineExceeded, 504, chatgptbrowseragent.CodeDotUITimeout, ""},
+		{chatgptbrowseragent.ErrDotUIInteractionRequired, 409, chatgptbrowseragent.CodeDotUIInteraction, ""},
+		{errors.New("synthetic private error"), 409, "dot_ui_unavailable_or_unverified", ""},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		writeDotProbeError(c, tc.err)
+		if recorder.Code != tc.status || recorder.Header().Get("Retry-After") != tc.retry || recorder.Body.String() != `{"error":"`+tc.code+`"}` {
+			t.Fatalf("invalid classification %d %s", recorder.Code, recorder.Body.String())
+		}
 	}
 }

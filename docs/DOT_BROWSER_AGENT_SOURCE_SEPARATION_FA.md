@@ -1,5 +1,7 @@
 # ممیزی تفکیک احراز هویت از ارتباط Dot — مرحله تحقیق
 
+> آخرین وضعیت توسعه و پذیرش: [بازممیزی و ماتریس PR7](DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md). فقط Browser Agent موجود؛ OAuth/Hermes، MCP سفارشی، احراز هویت موازی و fallback وارد نشده‌اند. تکمیل زندهٔ ۱۶ معیار احراز نشده است.
+
 تاریخ: 2026-12-22. دامنه: مطالعه استاتیک مسیرهای مرتبط با Dot در Agent Tincan و Beeper و تطبیق با Browser Agent فعلی. این سند مکمل DOT_CONNECTOR_AUTH_RESEARCH_FA.md است؛ جایگزین آن نیست. هیچ کد اجرایی منتقل یا اجرا نشده است.
 
 ## ۱. مبانی ثابت و منابع
@@ -65,7 +67,7 @@ Tincan دارای Chrome extension، native messaging host، Tailscale relay و 
 | [pkg/chatgpt/media.go](https://github.com/beeper/chatgpt-dots/blob/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt/media.go), [download.go](https://github.com/beeper/chatgpt-dots/blob/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt/download.go) | Upload, DownloadAttachment | مرجع مدیریت attachment؛ قرارداد و مجوز جدا، بررسی محدودیت نوع/حجم/origin و عدم نشت credentials. |
 | [pkg/chatgpt/elicitation.go](https://github.com/beeper/chatgpt-dots/blob/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt/elicitation.go) | ReadElicitation, RespondElicitation, RespondElicitationChoice | مرجع ساختار approval؛ هیچ تأیید خودکار و هیچ تغییر سطح مجوز بدون تصمیم کاربر. |
 
-Beeper برخلاف Tincan یک HTTP client مستقل، ذخیره اعتبار، refresh و WebSocket مستقل دارد. قابلیت ارتباطی آن کاملاً مستقل از auth نیست: همه متدهای شبکه به Client.do/doAt و Identity و verified room map وابسته‌اند. تفکیک عملی مستلزم طراحی جدید transport با عملیات محدود در Browser Agent است؛ نه فقط تعویض یک header یا وارد کردن package. برای AGPL/LGPL، انتقال مستقیم کد Beeper بدون بررسی حقوقی/تصمیم مجوز مجاز نیست؛ در این فاز تنها رفتار، invariantها و ایده‌های معماری ثبت می‌شوند، پیاده‌سازی مستقل و تست مستقل در مرحله بعد. حتی انتقال به سرویس جدا به‌خودی‌خود تعیین‌کننده نتیجه حقوقی نیست.
+Beeper برخلاف Tincan یک HTTP client مستقل، ذخیره اعتبار، refresh و WebSocket مستقل دارد. قابلیت ارتباطی آن کاملاً مستقل از auth نیست: همه متدهای شبکه به Client.do/doAt و Identity و verified room map وابسته‌اند. تفکیک عملی مستلزم طراحی جدید transport با عملیات محدود در Browser Agent است؛ نه فقط تعویض یک header یا وارد کردن package. در این فاز رفتار، invariant و معماری برای انتقال فنی بررسی می‌شوند؛ دلیل جداسازی، وابستگی transport به auth مستقل و نبود قرارداد تأییدشده برای Browser Agent است. مسائل توزیع و مجوز مستقل از تصمیم فنی هستند.
 
 ### مثال نقض
 

@@ -61,6 +61,9 @@ func TestDotGatewayAccountEligibility(t *testing.T) {
 	if err := s.CheckDotGatewayAccount(ctx, grant); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.CheckDotAdminAccount(context.Background(), 42, 7); err != nil {
+		t.Fatal(err)
+	}
 	for name, modify := range map[string]func(*Account){
 		"wrong account":  func(a *Account) { a.ID = 43 },
 		"wrong owner":    func(a *Account) { a.Credentials["browser_owner"] = "8" },
@@ -77,6 +80,9 @@ func TestDotGatewayAccountEligibility(t *testing.T) {
 			modify(repo.account)
 			if err := s.CheckDotGatewayAccount(ctx, grant); err == nil {
 				t.Fatal("unavailable account accepted")
+			}
+			if name != "wrong group" && s.CheckDotAdminAccount(context.Background(), 42, 7) == nil {
+				t.Fatal("admin probe bypassed account hold/ownership")
 			}
 		})
 	}

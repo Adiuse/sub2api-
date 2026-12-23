@@ -95,8 +95,27 @@ export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fet
       })
     } catch { return {error:"unavailable"} }
     if(response.status!==200) {
-      await response.body?.cancel().catch(()=>{})
-      return {error:response.status===403||response.status===401?"not_authorized":response.status===429?"rate_limited":"unavailable"}
+      // Only honor one of two exact, bounded gateway-generated 409 codes.
+      // Never return arbitrary text, HTML, duplicate keys or upstream data.
+      if(response.status===409 && response.body) {
+        const reader=response.body.getReader()
+        let raw="",bytes=0
+        try {
+          const decoder=new TextDecoder("utf-8",{fatal:true})
+          for(;;){
+            const {done,value}=await reader.read()
+            if(done)break
+            bytes+=value.byteLength
+            if(bytes>256){await reader.cancel();throw new Error("Oversized error")}
+            raw+=decoder.decode(value,{stream:true})
+          }
+          raw+=decoder.decode()
+          for(const code of ["dot_ui_interaction_required","dot_binding_unavailable"]){
+            if(raw.trim()===JSON.stringify({error:code}))return {error:code}
+          }
+        } catch {} finally {reader.releaseLock()}
+      }else await response.body?.cancel().catch(()=>{})
+      return {error:response.status===403||response.status===401?"not_authorized":response.status===429?"rate_limited":response.status===504?"timeout":"unavailable"}
     }
     const reader=response.body?.getReader()
     if(!reader) return {error:"invalid_response"}
@@ -152,15 +171,16 @@ export function pinnedDotUIConnections(env=process.env,fetchImpl=globalThis.fetc
   if(config){
     if(config.length>4096||env.SUB2API_DOT_GATEWAY_TOKEN)throw new Error("Ambiguous Dot connection configuration")
     const entries=config.split(",")
-    const seen=new Set()
+    const seen=new Set(), credentials=new Set()
     if(entries.length>16)throw new Error("Too many explicit Dot connections")
     for(const entry of entries){
       const parts=entry.split(":")
       const [alias,tokenName]=parts
       if(parts.length!==2||/^[a-z][a-z0-9_-]{0,31}$/.exec(alias)?.[0]!==alias||
          /^SUB2API_DOT_KEY_[A-Z0-9_]{1,48}$/.exec(tokenName)?.[0]!==tokenName||
-         clients.has(alias)||seen.has(tokenName)||!env[tokenName])throw new Error("Invalid Dot connection configuration")
+         clients.has(alias)||seen.has(tokenName)||!env[tokenName]||credentials.has(env[tokenName]))throw new Error("Invalid Dot connection configuration")
       seen.add(tokenName)
+      credentials.add(env[tokenName])
       clients.set(alias,pinnedDotUIClient({baseURL,gatewayToken:env[tokenName],fetchImpl}))
     }
   }else if(env.SUB2API_DOT_GATEWAY_TOKEN){

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,5 +139,23 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDotUIWireErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		code     string
+		expected error
+	}{
+		{chatgptbrowseragent.CodeDotUIUnavailable, chatgptbrowseragent.ErrDotUIUnavailable},
+		{chatgptbrowseragent.CodeDotUIInteraction, chatgptbrowseragent.ErrDotUIInteractionRequired},
+		{chatgptbrowseragent.CodeDotUIBusy, chatgptbrowseragent.ErrDotUIBusy},
+		{chatgptbrowseragent.CodeDotUITimeout, context.DeadlineExceeded},
+	} {
+		frame := browserAgentFrame{Error: tc.code}
+		if validBrowserAgentResultErrorCode(tc.code) || !validBrowserAgentResultErrorCode("") || !errors.Is(browserAgentOperationResultError(chatgptbrowseragent.OperationDotUIProbe, frame), tc.expected) ||
+			errors.Is(browserAgentOperationResultError(chatgptbrowseragent.OperationModelsList, frame), tc.expected) {
+			t.Fatalf("unrecognized fixed error code %s", tc.code)
+		}
 	}
 }

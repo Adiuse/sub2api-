@@ -215,9 +215,17 @@ func (h *OpenAIGatewayHandler) ProbeBrowserAgentDotUI(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_dot_id"})
 		return
 	}
+	if agent.CheckDotAdminAccount(c.Request.Context(), accountID, adminID) != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
+		return
+	}
 	out, err := agent.ProbeDotUI(c.Request.Context(), accountID, adminID, body)
 	if err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "dot_ui_probe_unavailable_or_unverified"})
+		writeDotProbeError(c, err)
+		return
+	}
+	if agent.CheckDotAdminAccount(c.Request.Context(), accountID, adminID) != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
 		return
 	}
 	c.JSON(http.StatusOK, out)

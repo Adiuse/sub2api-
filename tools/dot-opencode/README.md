@@ -36,3 +36,17 @@ node smoke.mjs default 'YOUR_CONFIGURED_COMPOUND_DOT_ID' --diagnose
 Replace `default` with the selected local alias if using multiple accounts. The command does not submit a message or read message content. It uses the same restricted CDP probe and outputs only a fixed-size versioned set of selector-candidate buckets: **0** = none observed, **1** = one, **2** = two or more. Candidate marker types on the composer ancestors are reported separately; visible message-marker/role/log/link/control buckets are also included. The Agent waits for equal samples spanning at least 1.2 seconds to reduce early-render false negatives. Stable zero is not proof of absence. No Dot/account IDs, URLs, credentials, DOM contents or attribute values are printed in diagnostic mode.
 
 For a useful comparison, use a dedicated test Dot/room you own. Run once before a manually sent harmless synthetic test message and once after its reply is visible, observing the probe cooldown (at least 10 seconds between API requests). Share only the two JSON objects. The diagnostic does not click Send, download a file, approve anything, infer an actual room ID, or confirm reply delivery; both verification flags deliberately remain false. If no stable candidate appears, a fully automatic room/receipt adapter cannot be completed using this UI-only method without a different supported interface or further public UI evidence. Do not retry repeatedly or switch accounts to get around a hold.
+
+
+### Read-only acceptance report
+
+`node smoke.mjs default YOUR_DOT_ID --audit` gathers the same redacted
+production probe (no sends, history, credentials or room claims) and emits
+all 16 acceptance statuses. Exit 3 means the full connector remains
+unavailable; exit 1 denotes an actual probe/configuration failure. The
+ordinary `--diagnose` output and exit convention are unchanged. Rebuild
+both Gateway and Browser Agent from the same commit for the new error
+classification. Older peers keep the v5 bounded Error field and see a
+generic failure instead of a protocol violation. No fallback or automatic retry.
+Gateway system logs can be searched under `audit.dot_connector`; Agent
+stdout uses `dot_ui_probe_finished` with the WSS correlation UUID.

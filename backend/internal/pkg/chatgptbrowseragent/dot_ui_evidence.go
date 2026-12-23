@@ -101,7 +101,7 @@ if (state.ready && state.available && !state.blocked) {
     visible_log_regions:count('[role="log"]',visible),
     visible_message_link_candidates:count('a[href*="message_id="],a[href*="message-id="]',visible),
     visible_send_controls:count(send,visible),
-    enabled_send_controls:count(send,e=>visible(e)&&!e.disabled&&e.getAttribute("aria-disabled")!=="true"),
+    enabled_send_controls:count(send,e=>interactive(e)&&!e.disabled),
     file_input_candidates:count('input[type="file"]',e=>e.isConnected)
   };
 }

@@ -106,11 +106,23 @@ func (s *BrowserAgentService) CheckDotGatewayAccount(ctx context.Context, grant 
 	if !pinned || pin != grant.AccountID {
 		return deny
 	}
-	account, err := s.accountRepo.GetByID(ctx, grant.AccountID)
-	if err != nil || account == nil || account.ID != grant.AccountID ||
-		account.Platform != PlatformOpenAI || account.IsShadow() ||
-		!account.matchesSchedulingGroup(&grant.GroupID) || !account.IsSchedulable() ||
-		!account.browserPairingAllowed(grant.AdminID) {
+	return s.checkDotAccount(ctx, grant.AccountID, grant.AdminID, &grant.GroupID)
+}
+
+// CheckDotAdminAccount applies the same eligibility gate to the Admin probe.
+// The Admin path is owner-scoped but has no gateway API key scheduling group.
+func (s *BrowserAgentService) CheckDotAdminAccount(ctx context.Context, accountID, adminID int64) error {
+	return s.checkDotAccount(ctx, accountID, adminID, nil)
+}
+
+func (s *BrowserAgentService) checkDotAccount(ctx context.Context, accountID, adminID int64, groupID *int64) error {
+	deny := errors.New("pinned Dot account is unavailable")
+	if s == nil || s.accountRepo == nil || accountID <= 0 || adminID <= 0 || s.ownerLost.Load() {
+		return deny
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil || account.ID != accountID || account.Platform != PlatformOpenAI || account.IsShadow() ||
+		(groupID != nil && !account.matchesSchedulingGroup(groupID)) || !account.IsSchedulable() || !account.browserPairingAllowed(adminID) {
 		return deny
 	}
 	return nil

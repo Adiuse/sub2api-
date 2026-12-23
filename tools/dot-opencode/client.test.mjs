@@ -85,6 +85,7 @@ test("multiple explicit connection aliases never fall back or expose credentials
   assert.equal(observed.length,2)
   assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_GATEWAY_TOKEN:"ambiguous"}))
   assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_CONNECTIONS:"first:PATH"}))
+  assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_KEY_SECOND:env.SUB2API_DOT_KEY_FIRST}))
   assert.throws(()=>pinnedDotUIConnections({...env,SUB2API_DOT_CONNECTIONS:"first:SUB2API_DOT_KEY_FIRST,first:SUB2API_DOT_KEY_SECOND"}))
 })
 
@@ -162,5 +163,32 @@ test("owner smoke --diagnose prints only shareable candidate buckets",async()=>{
     assert.equal(exit,0,stderr)
     assert.deepEqual(JSON.parse(stdout),{schema:"dot-ui-candidate-buckets-v1",ui_evidence:evidence,room_verified:false,delivery_verified:false,acceptance:"candidate_diagnostic_only"})
     for(const sensitive of [dot,key,account,"draft_present","http://","https://"])assert.equal((stdout+stderr).includes(sensitive),false)
+    const audit=spawn(process.execPath,[fileURLToPath(new URL("./smoke.mjs",import.meta.url)),"default",dot,"--audit"],{env:{SUB2API_DOT_GATEWAY_URL:"http://127.0.0.1:"+server.address().port+"/v1/sub2api/dot",SUB2API_DOT_GATEWAY_TOKEN:key},stdio:["ignore","pipe","pipe"]})
+    let auditOutput=""
+    audit.stdout.on("data",c=>auditOutput+=c)
+    const [auditExit]=await once(audit,"close")
+    const report=JSON.parse(auditOutput)
+    assert.equal(auditExit,3)
+    assert.equal(report.checks.length,16)
+    assert.ok(report.checks.every(c=>c.status!=="PASS"))
+    assert.equal(report.delivery_verified,false)
+    for(const sensitive of [dot,key,account,"draft_present","http://","https://"])assert.equal(auditOutput.includes(sensitive),false)
   }finally{server.closeAllConnections();server.close()}
+})
+
+test("probe errors preserve cooldown and timeout without retry or raw body",async()=>{
+ const {pinnedDotUIClient}=await import("./client.mjs")
+ let calls=0,status=429,body="DO_NOT_RETURN_UPSTREAM_PRIVATE"
+ const call=pinnedDotUIClient({baseURL:"http://127.0.0.1:34788/v1/sub2api/dot",gatewayToken:"fixture",fetchImpl:async()=>{
+   calls++
+   return Response.json({error:body},{status})
+ }})
+ assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"rate_limited"})
+ status=504
+ assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"timeout"})
+ status=409;body="dot_ui_interaction_required"
+ assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"dot_ui_interaction_required"})
+ body="DO_NOT_RETURN_UPSTREAM_PRIVATE"
+ assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"unavailable"})
+ assert.equal(calls,4)
 })

@@ -87,3 +87,23 @@ func TestLocalHTTPGuardAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLocalHTTPUncertainReplay(t *testing.T) {
+	b := fixtureBinding()
+	tr := &testTransport{send: func(Binding, string) (SendReceipt, error) { return SendReceipt{}, context.DeadlineExceeded }}
+	c, _ := NewCoordinator(&testResolver{binding: b}, &memoryLedger{r: map[string]Record{}}, tr)
+	h, _ := NewLocalHandler(c, &testGuard{allow: true, write: true})
+	for range 2 {
+		req := httptest.NewRequest("POST", "/submit", strings.NewReader(`{"account_id":"1","dot_id":"synthetic-owner~synthetic-dot","room_id":"synthetic-room","request_id":"r","text":"synthetic"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer synthetic-test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 202 || !strings.Contains(w.Body.String(), "delivery_uncertain_do_not_resend") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	if tr.sends.Load() != 1 {
+		t.Fatal("replayed dispatch")
+	}
+}

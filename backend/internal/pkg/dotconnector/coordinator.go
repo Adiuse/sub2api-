@@ -91,6 +91,9 @@ func (c *Coordinator) binding(ctx context.Context, target Target) (Binding, erro
 	if c == nil || ctx == nil || target.AccountID <= 0 || !dotidentity.Valid(target.DotID) || !validID(target.RoomID) {
 		return Binding{}, ErrScope
 	}
+	if err := ctx.Err(); err != nil {
+		return Binding{}, err
+	}
 	b, err := c.resolver.Resolve(ctx, target)
 	if err != nil {
 		return Binding{}, err

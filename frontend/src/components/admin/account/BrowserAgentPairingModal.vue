@@ -89,7 +89,7 @@
         </template>
       </div>
 
-      <section v-if="status?.online && status.dot_ui_probe_enabled" class="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+      <section v-if="probeScope !== null" class="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-dark-600">
         <p class="font-semibold">{{ t('admin.accounts.chatgptBrowserAgent.dotProbeTitle') }}</p>
         <p class="text-xs">{{ t('admin.accounts.chatgptBrowserAgent.dotProbeHint') }}</p>
         <label class="block">
@@ -139,6 +139,7 @@ import { adminAPI } from '@/api/admin'
 import type { Account } from '@/types'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { useAppStore } from '@/stores/app'
+import { dotProbeScope, validDotPageID, validDotProbeResult } from './dotProbeState'
 import type { ChatGPTBrowserAgentPairing, ChatGPTBrowserAgentStatus, DotUIProbeResult } from '@/api/admin/accounts'
 import { launchCommand, validLaunch } from './browserLaunch'
 import { readBrowserSelection } from './chatgptBrowserProfile'
@@ -160,16 +161,16 @@ const copied = ref(false)
 const dotId = ref('')
 const probePending = ref(false)
 const dotProbeResult = ref<DotUIProbeResult | null>(null)
-const validDotId = computed(() => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}~[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(dotId.value))
+const validDotId = computed(() => validDotPageID(dotId.value))
+const probeScope = computed(() => dotProbeScope(status.value))
 let probeEpoch = 0
-watch(dotId, () => { probeEpoch++; probePending.value = false; dotProbeResult.value = null }, { flush: 'sync' })
-watch(() => [status.value?.agent_id, status.value?.profile_id, status.value?.online] as const, ([agent, profile, online], previous) => {
-  if (!online || (previous && (agent !== previous[0] || profile !== previous[1]))) {
-    probeEpoch++
-    probePending.value = false
-    dotProbeResult.value = null
-  }
-})
+const invalidateProbe = () => {
+  probeEpoch++
+  probePending.value = false
+  dotProbeResult.value = null
+}
+watch(dotId, invalidateProbe, { flush: 'sync' })
+watch(probeScope, invalidateProbe, { flush: 'sync' })
 const origin = window.location.origin
 const fields = ['user_agent', 'locale', 'timezone', 'proxy'] as const
 const defaults = () => ({ user_agent: '', locale: '', timezone: '', proxy: '' })
@@ -265,16 +266,17 @@ async function createPairing() {
 }
 
 async function probeDotUI() {
-  if (!props.account || !status.value?.online || !status.value.dot_ui_probe_enabled || !validDotId.value || probePending.value || revoking.value) return
+  if (!props.account || probeScope.value === null || status.value?.account_id !== props.account.id || !validDotId.value || probePending.value || revoking.value) return
   const accountId = props.account.id
+  const scope = probeScope.value
   const target = dotId.value
   const epoch = ++probeEpoch
   probePending.value = true
   dotProbeResult.value = null
   try {
     const result = await adminAPI.accounts.probeBrowserAgentDotUI(accountId, target)
-    if (probeEpoch !== epoch || !props.show || props.account?.id !== accountId || !status.value?.online) return
-    if (result.dot_id !== target || !result.page_ready || !result.composer_available || result.room_verified !== false || result.delivery_verified !== false) {
+    if (probeEpoch !== epoch || !props.show || props.account?.id !== accountId || probeScope.value !== scope || dotId.value !== target) return
+    if (!validDotProbeResult(result, target)) {
       appStore.showError(t('admin.accounts.chatgptBrowserAgent.dotProbeInvalid'))
       return
     }

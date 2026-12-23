@@ -97,7 +97,7 @@ func (h *OpenAIGatewayHandler) ProbePinnedDotUI(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
 		return
 	}
-	result, err := agent.ProbeDotUI(c.Request.Context(), grant.AccountID, grant.AdminID, body)
+	result, err := agent.ProbeGrantedDotUI(c.Request.Context(), grant, body)
 	if err != nil {
 		writeDotProbeError(c, err)
 		return

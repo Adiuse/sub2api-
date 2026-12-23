@@ -30,6 +30,8 @@ test("production browser probe expression on isolated Chromium fixtures",async()
       ["ambiguous",composer+composer,false,false,false],
       ["hidden",'<div style="display:none">'+composer+"</div>",false,false,false],
       ["transparent",'<div style="opacity:0">'+composer+"</div>",false,false,false],
+      ["zero area",composer.replace('min-height:20px','width:0;height:0;min-height:0;overflow:hidden'),false,false,false],
+      ["content hidden",'<div style="content-visibility:hidden">'+composer+"</div>",false,false,false],
       ["inert",'<div inert>'+composer+"</div>",false,false,false],
       ["aria disabled",'<div aria-disabled="true">'+composer+"</div>",false,false,false],
       ["dialog",composer+'<div role="dialog">synthetic approval</div>',true,true,true],
@@ -73,4 +75,27 @@ test("owner diagnostic observes only candidate buckets, never DOM contents or at
     await page.goto(url)
     assert.equal((await page.evaluate(expression)).ui_evidence,undefined)
   }finally{await context.close();await browser.close()}
+})
+
+test("Chromium confirms closing only the disposable CDP target",async()=>{
+  const browser=await chromium.launch({executablePath:await sparticuz.executablePath(),args:[...sparticuz.args,"--disable-background-networking"],headless:true})
+  try{
+    const context=await browser.newContext({serviceWorkers:"block"})
+    await context.route("**/*",route=>route.abort())
+    const kept=await context.newPage()
+    const cdp=await browser.newBrowserCDPSession()
+    const created=await cdp.send("Target.createTarget",{url:"about:blank",background:true})
+    assert.ok(created.targetId)
+    const closed=await cdp.send("Target.closeTarget",{targetId:created.targetId})
+    assert.equal(closed.success,true)
+    assert.equal(kept.isClosed(),false)
+    let remaining=true
+    for(let i=0;i<60&&remaining;i++){
+      const targets=await cdp.send("Target.getTargets")
+      remaining=targets.targetInfos.some(t=>t.targetId===created.targetId)
+      if(remaining)await new Promise(r=>setTimeout(r,50))
+    }
+    assert.equal(remaining,false)
+    await context.close()
+  } finally {await browser.close()}
 })

@@ -13,7 +13,7 @@ test("bounded local HTTP request and no hidden retry",async()=>{
     assert.equal(JSON.parse(Buffer.concat(chunks).toString()).request_id,input.request_id)
     if(req.url==="/dot/submit"){sends++;res.destroy();return}
     res.setHeader("content-type","application/json")
-    res.end(JSON.stringify({request_id:input.request_id,state:"accepted",message_id:"synthetic-message",ignored:"never expose"}))
+    res.end(JSON.stringify({request_id:input.request_id,state:"accepted",message_id:"synthetic-message"}))
   })
   server.listen(0,"127.0.0.1");await once(server,"listening")
   try {
@@ -218,4 +218,25 @@ test("job response cannot turn uncertain or uncorrelated metadata into a receipt
   assert.deepEqual(await call("submit",input),body)
   const {text,...read}=input
   assert.equal((await call("status",read)).error,"invalid_response_do_not_resend")
+})
+
+
+test("strict response JSON rejects duplicate or case-aliased evidence and extra job fields",async()=>{
+  let raw
+  const call=localDotClient({baseURL:"https://gateway.example.test/dot",gatewayToken:"fixture",fetchImpl:async()=>new Response(raw)})
+  for(const payload of [
+    '{"request_id":"request1","state":"rejected","state":"accepted","message_id":"m"}',
+    '{"request_id":"request1","state":"accepted","message_id":"wrong","message_id":"m"}',
+    '{"request_id":"request1","State":"rejected","state":"accepted","message_id":"m"}',
+    '{"request_id":"request1","state":"accepted","message_id":"m","extra":"untrusted"}'
+  ]){
+    raw=payload
+    assert.equal((await call("submit",input)).error,"invalid_response_do_not_resend")
+  }
+  const {pinnedDotUIClient}=await import("./client.mjs")
+  const probe=pinnedDotUIClient({baseURL:"https://gateway.example.test/v1/sub2api/dot",gatewayToken:"fixture",fetchImpl:async()=>new Response(raw)})
+  raw='{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":true,"room_verified":false,"delivery_verified":false}'
+  assert.deepEqual(await probe("probe",{dot_id:"owner~dot"}),{error:"invalid_response"})
+  raw='{"dot_id":"owner~dot","page_ready":true,"composer_available":true,"draft_present":false,"room_verified":false,"delivery_verified":false}'
+  assert.equal((await probe("probe",{dot_id:"owner~dot"})).page_ready,true)
 })

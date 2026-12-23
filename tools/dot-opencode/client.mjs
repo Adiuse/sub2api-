@@ -6,6 +6,49 @@ const dotPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}~[A-Za-z0-9][A-Za-z0-9_-]{0,6
 const idPattern = /^[A-Za-z0-9_.:@-]{1,128}$/
 const exactID = value => typeof value === "string" && idPattern.exec(value)?.[0] === value
 const exactAccount = value => typeof value === "string" && /^[1-9][0-9]{0,18}$/.exec(value)?.[0] === value && BigInt(value) <= 9223372036854775807n
+// JSON.parse normalizes duplicate object keys (including escaped aliases).
+// Check exact tokens before trusting any receipt or read-only evidence. The
+// caller already enforces a response byte limit, and this traversal is bounded.
+function parseStrictResponse(raw) {
+  const out=JSON.parse(raw)
+  let i=0
+  const space=()=>{ while(i<raw.length && /\s/.test(raw[i])) i++ }
+  const readString=()=>{
+    const start=i++
+    while(i<raw.length) {
+      if(raw[i]==="\\") {i+=2;continue}
+      if(raw[i++]==='"') return JSON.parse(raw.slice(start,i))
+    }
+    throw new Error("Invalid JSON")
+  }
+  const item=depth=>{
+    if(depth>32)throw new Error("Excessive JSON depth")
+    space()
+    if(raw[i]==="{"){
+      i++;space();const keys=new Set()
+      while(raw[i]!=="}"){
+        if(raw[i]!=='"')throw new Error("Invalid key")
+        const key=readString().toUpperCase()
+        if(keys.has(key))throw new Error("Duplicate JSON key")
+        keys.add(key);space();i++;item(depth+1);space()
+        if(raw[i]===","){i++;space()}else break
+      }
+      i++
+    }else if(raw[i]==="["){
+      i++;space()
+      while(raw[i]!=="]"){
+        item(depth+1);space()
+        if(raw[i]===","){i++;space()}else break
+      }
+      i++
+    }else if(raw[i]==='"'){readString()}
+    else {while(i<raw.length&&!/[\s,}\]]/.test(raw[i]))i++}
+  }
+  if(!out||typeof out!=="object"||Array.isArray(out))throw new Error("Expected object")
+  item(0);space()
+  if(i!==raw.length)throw new Error("Trailing JSON")
+  return out
+}
 function validateBase(value) {
   const url = new URL(value)
   const hostname = url.hostname.replace(/\.+$/, "")
@@ -43,7 +86,7 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
       return { request_id: input.request_id, error: op === "submit" ? "delivery_uncertain_do_not_resend" : "unavailable" }
     }
     // Never pass a gateway error body, HTML, headers or secret through to a model.
-    if (![200,202].includes(response.status)) return { request_id: input.request_id, error: response.status === 403 || response.status === 404 ? "not_authorized_or_not_found" : response.status === 409 ? "conflict" : op === "submit" ? "delivery_uncertain_do_not_resend" : "unavailable" }
+    if (![200,202].includes(response.status)) { await response.body?.cancel().catch(()=>{}); return { request_id: input.request_id, error: response.status === 403 || response.status === 404 ? "not_authorized_or_not_found" : response.status === 409 ? "conflict" : op === "submit" ? "delivery_uncertain_do_not_resend" : "unavailable" } }
     const reader = response.body?.getReader()
     if (!reader) return { request_id: input.request_id, error: "invalid_response_do_not_resend" }
     let raw = "", size = 0
@@ -57,8 +100,8 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
         raw += decoder.decode(value,{stream:true})
       }
       raw += decoder.decode()
-      const out = JSON.parse(raw)
-      if (!out || out.request_id !== input.request_id || !states.has(out.state) ||
+      const out = parseStrictResponse(raw)
+      if (!out || Object.keys(out).some(k=>!["request_id","state","message_id","task_id","evidence_ref","error"].includes(k)) || out.request_id !== input.request_id || !states.has(out.state) ||
           ["message_id","task_id","evidence_ref"].some(k => out[k] !== undefined && !exactID(out[k])) ||
           (["accepted","completed","failed"].includes(out.state) !== (out.message_id !== undefined)) ||
           (["completed","failed"].includes(out.state) !== (out.evidence_ref !== undefined)) ||
@@ -133,7 +176,7 @@ export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fet
         raw+=decoder.decode(value,{stream:true})
       }
       raw+=decoder.decode()
-      const out=JSON.parse(raw)
+      const out=parseStrictResponse(raw)
       if(!out||typeof out!=="object"||Array.isArray(out)||out.room_verified!==false)throw new Error("Invalid response")
       if(op==="targets"){
         if(Object.keys(out).length!==4||!exactAccount(out.account_id)||

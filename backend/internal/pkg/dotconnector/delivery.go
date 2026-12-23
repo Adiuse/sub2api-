@@ -50,11 +50,12 @@ func DescribePage(b Binding, p FeedPage) (PageDelivery, error) {
 	return PageDelivery{Scope: b.Scope, Generation: b.Generation, After: p.After, Next: p.Next, Digest: digest}, nil
 }
 
-// FeedConsumer is a local trusted interface. Implementations must deduplicate
+// FeedConsumer does not receive the journal key. It is a local trusted
+// interface. Implementations must deduplicate
 // by delivery digest (and per-item ID) and acknowledge only durable acceptance.
 // A local fixture cannot establish an external client or upstream feed.
 type FeedConsumer interface {
-	Deliver(context.Context, Binding, PageDelivery, FeedPage) (PageAcknowledgement, error)
+	Deliver(context.Context, PageDelivery, FeedPage) (PageAcknowledgement, error)
 }
 
 type FeedCheckpointStore interface {
@@ -91,13 +92,17 @@ func (c *Coordinator) DeliverPage(ctx context.Context, target Target, p FeedPage
 		return Checkpoint{}, false, ErrScope
 	}
 	callCtx, cancel := context.WithTimeout(ctx, readTimeout)
-	ack, err := consumer.Deliver(callCtx, b, delivery, p)
+	ack, err := consumer.Deliver(callCtx, delivery, p)
+	callErr := callCtx.Err()
 	cancel()
 	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
 		return Checkpoint{}, false, ErrScope
 	}
 	if err != nil {
 		return Checkpoint{}, false, err
+	}
+	if callErr != nil {
+		return Checkpoint{}, false, callErr
 	}
 	if !ack.matches(delivery) {
 		return Checkpoint{}, false, ErrEvidence

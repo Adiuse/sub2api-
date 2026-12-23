@@ -114,7 +114,7 @@ func TestJournalPostgres(t *testing.T) {
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item',1,$9)`, append(legacy.args(), descLegacy.Digest[:])...)
 	exec(`INSERT INTO dot_connector_feed_seen(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,item_id)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item')`, legacy.args()...)
-	apply("265_dot_connector_dispatch_guard.sql", "266_dot_connector_pending_feed_page.sql")
+	apply("265_dot_connector_dispatch_guard.sql", "266_dot_connector_pending_feed_page.sql", "267_dot_connector_probe_hold.sql")
 	if cp, already, err := NewJournal(db).PreparePage(ctx, legacyBinding, legacyPage); err != nil || !already || cp.Count != 1 {
 		t.Fatal("legacy feed replay", cp, already, err)
 	}
@@ -124,6 +124,37 @@ func TestJournalPostgres(t *testing.T) {
 	// A forged account paired with a valid agent must fail at the DB boundary too.
 	if _, err := db.ExecContext(ctx, `INSERT INTO dot_connector_journal(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,request_id,payload_digest) VALUES($1,2,$2,$3,$4,$5,$6,$7,'forged',decode(repeat('01',32),'hex'))`, s.AgentID, s.AdminID, s.ProfileID, s.IdentityHash[:], s.IdentityKeyVersion, s.DotID, s.RoomID); err == nil {
 		t.Fatal("database admitted forged binding")
+	}
+	// A persisted diagnostic hold is not reset when a connection or
+	// Gateway changes. All callers share the same account row.
+	var probes atomic.Int64
+	var probeWG sync.WaitGroup
+	probeErrors := make(chan error, 12)
+	for range 12 {
+		probeWG.Add(1)
+		go func() {
+			defer probeWG.Done()
+			e := ReserveProbeHold(ctx, db, s.AccountID, s.AdminID, s.AgentID, s.ProfileID)
+			if e == nil {
+				probes.Add(1)
+			} else if !errors.Is(e, ErrProbeCooldown) {
+				probeErrors <- e
+			}
+		}()
+	}
+	probeWG.Wait()
+	close(probeErrors)
+	for e := range probeErrors {
+		t.Fatal(e)
+	}
+	if probes.Load() != 1 {
+		t.Fatal("probe hold was not exclusive", probes.Load())
+	}
+	if e := ReserveProbeHold(ctx, db, s.AccountID, s.AdminID+1, s.AgentID, s.ProfileID); !errors.Is(e, ErrScope) {
+		t.Fatal("forged probe owner", e)
+	}
+	if e := ReserveProbeHold(ctx, db, other.AccountID, other.AdminID, other.AgentID, other.ProfileID); e != nil {
+		t.Fatal("isolated account probe", e)
 	}
 	j := NewJournal(db)
 	digest := testDigest(t, "synthetic request")
@@ -360,6 +391,13 @@ func TestJournalPostgres(t *testing.T) {
 	rebound.AgentID = "33333333-3333-4333-8444-555555555555"
 	rebound.ProfileID = "new-profile"
 	insert(rebound)
+	if e := ReserveProbeHold(ctx, db, rebound.AccountID, rebound.AdminID, rebound.AgentID, rebound.ProfileID); !errors.Is(e, ErrProbeCooldown) {
+		t.Fatal("re-pair reset probe hold", e)
+	}
+	exec("UPDATE dot_connector_probe_holds SET not_before=clock_timestamp()-INTERVAL '1 second' WHERE account_id=1")
+	if e := ReserveProbeHold(ctx, db, rebound.AccountID, rebound.AdminID, rebound.AgentID, rebound.ProfileID); e != nil {
+		t.Fatal("expired hold did not release", e)
+	}
 	if _, err := j.Get(ctx, rebound, "request-1"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("re-pair disclosed old journal: %v", err)
 	}

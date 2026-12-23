@@ -29,10 +29,10 @@ func (s *fakeDeliveryStore) AcknowledgePage(_ context.Context, b Binding, p Feed
 	return s.cp, true, nil
 }
 
-type consumerFunc func(context.Context, Binding, PageDelivery, FeedPage) (PageAcknowledgement, error)
+type consumerFunc func(context.Context, PageDelivery, FeedPage) (PageAcknowledgement, error)
 
-func (f consumerFunc) Deliver(ctx context.Context, b Binding, d PageDelivery, p FeedPage) (PageAcknowledgement, error) {
-	return f(ctx, b, d, p)
+func (f consumerFunc) Deliver(ctx context.Context, d PageDelivery, p FeedPage) (PageAcknowledgement, error) {
+	return f(ctx, d, p)
 }
 
 func TestDeliveryOnlyAfterDurableCorrelatedAck(t *testing.T) {
@@ -46,25 +46,25 @@ func TestDeliveryOnlyAfterDurableCorrelatedAck(t *testing.T) {
 		fn   consumerFunc
 		want error
 	}{
-		{"lost ack", func(context.Context, Binding, PageDelivery, FeedPage) (PageAcknowledgement, error) {
+		{"lost ack", func(context.Context, PageDelivery, FeedPage) (PageAcknowledgement, error) {
 			return PageAcknowledgement{}, context.DeadlineExceeded
 		}, context.DeadlineExceeded},
-		{"not durable", func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		{"not durable", func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 			return PageAcknowledgement{Page: d}, nil
 		}, ErrEvidence},
-		{"wrong generation", func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		{"wrong generation", func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 			d.Generation = "stale"
 			return PageAcknowledgement{Page: d, Durable: true}, nil
 		}, ErrEvidence},
-		{"wrong scope", func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		{"wrong scope", func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 			d.Scope.RoomID = "other"
 			return PageAcknowledgement{Page: d, Durable: true}, nil
 		}, ErrEvidence},
-		{"wrong digest", func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		{"wrong digest", func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 			d.Digest[0] ^= 1
 			return PageAcknowledgement{Page: d, Durable: true}, nil
 		}, ErrEvidence},
-		{"revoke before commit", func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		{"revoke before commit", func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 			resolve.deny = true
 			return PageAcknowledgement{Page: d, Durable: true}, nil
 		}, ErrScope},
@@ -79,10 +79,25 @@ func TestDeliveryOnlyAfterDurableCorrelatedAck(t *testing.T) {
 	}
 	resolve.deny = false
 	store := &fakeDeliveryStore{}
-	good := consumerFunc(func(_ context.Context, _ Binding, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+	good := consumerFunc(func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
 		return PageAcknowledgement{Page: d, Durable: true}, nil
 	})
 	if cp, fresh, err := c.DeliverPage(context.Background(), target, p, store, good); err != nil || !fresh || store.commits != 1 || cp.Cursor != "m" {
 		t.Fatal(cp, fresh, err)
+	}
+}
+
+func TestDeliveryCanceledCallerDoesNotAcknowledge(t *testing.T) {
+	b := fixtureBinding()
+	c, _ := NewCoordinator(&testResolver{binding: b}, &memoryLedger{r: map[string]Record{}}, &testTransport{})
+	p := testPage(b, "", false, FeedItem{ID: "m", Role: Dot, Text: "synthetic"})
+	ctx, cancel := context.WithCancel(t.Context())
+	store := &fakeDeliveryStore{}
+	consumer := consumerFunc(func(_ context.Context, d PageDelivery, _ FeedPage) (PageAcknowledgement, error) {
+		cancel()
+		return PageAcknowledgement{Page: d, Durable: true}, nil
+	})
+	if _, _, err := c.DeliverPage(ctx, fixtureTarget(b), p, store, consumer); err == nil || store.commits != 0 {
+		t.Fatal(err, store.commits)
 	}
 }

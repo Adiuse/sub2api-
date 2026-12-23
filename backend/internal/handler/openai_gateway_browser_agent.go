@@ -182,6 +182,11 @@ func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
 // It never sends ChatGPT content or exposes an arbitrary CDP command.
 func (h *OpenAIGatewayHandler) ProbeBrowserAgentDotUI(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if c.Request.URL.RawQuery != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
+		return
+	}
 	if !chatgptbrowseragent.DotUIProbeEnabled() {
 		c.JSON(http.StatusNotFound, gin.H{"error": "dot_ui_probe_disabled"})
 		return

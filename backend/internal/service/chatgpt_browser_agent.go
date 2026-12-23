@@ -151,7 +151,6 @@ type browserAgentSession struct {
 	revoked             atomic.Bool
 	lastBeat            atomic.Int64
 	lastLeaseRefresh    atomic.Int64
-	lastDotProbe        atomic.Int64
 }
 
 type browserAgentAccountRepository interface {
@@ -1778,6 +1777,32 @@ func (session *browserAgentSession) write(frame browserAgentFrame) error {
 	return session.conn.WriteJSON(frame)
 }
 
+// Check cancellation again under the writer lock so a Dot probe queued behind
+// another WSS frame cannot navigate after the caller has canceled.
+func (session *browserAgentSession) writeDotProbe(ctx context.Context, frame browserAgentFrame) error {
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if session.revoked.Load() || !browserSessionAvailable(session) {
+		return errBrowserAgentOffline
+	}
+	select {
+	case <-session.closed:
+		return errBrowserAgentOffline
+	default:
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if err := session.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return session.conn.WriteJSON(frame)
+}
+
 func (session *browserAgentSession) close() {
 	session.closeOnce.Do(func() {
 		session.ready.Store(false)
@@ -1971,6 +1996,9 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	if len(session.pending) >= 4 {
 		session.pendingMu.Unlock()
+		if operation == chatgptbrowseragent.OperationDotUIProbe {
+			return chatgptbrowseragent.ErrDotUIBusy
+		}
 		return errBrowserAgentBusy
 	}
 	// A full reply queue must not stall other requests after its caller cancels.
@@ -2002,7 +2030,11 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	if len(body) > 0 {
 		frame.BodyBase64 = base64.StdEncoding.EncodeToString(body)
 	}
-	if err := session.write(frame); err != nil {
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		if err := session.writeDotProbe(ctx, frame); err != nil {
+			return err
+		}
+	} else if err := session.write(frame); err != nil {
 		return err
 	}
 	for {

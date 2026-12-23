@@ -11,7 +11,7 @@ This package registers only three concrete read-only tools. OpenCode uses Sub2AP
    - `SUB2API_DOT_GATEWAY_URL=https://YOUR_GATEWAY/v1/sub2api/dot` (HTTP loopback allowed for local development).
    - `SUB2API_DOT_GATEWAY_TOKEN`: your existing **Sub2API API key** that matches the grant. Never a ChatGPT cookie/token or admin JWT.
 5. For multiple independent accounts, instead of `SUB2API_DOT_GATEWAY_TOKEN`, set `SUB2API_DOT_CONNECTIONS=home:SUB2API_DOT_KEY_HOME,clinic:SUB2API_DOT_KEY_CLINIC` and set those two environment variables to the separately pinned, granted Sub2API API keys. Never place their values in tool arguments. With a single key use alias `default`. The tools `sub2api_dot_connections`, `sub2api_dot_targets` and `sub2api_dot_probe` are available after plugin load; every target or probe call must explicitly select an alias. Targets are **operator configured**, not upstream room discovery. Probe opens a disposable tab in the paired profile and checks visible composer; it always reports `room_verified=false`, `delivery_verified=false`. A returned manual handoff URL must be opened by the owner in the correct paired browser profile; select the room and send there personally. None of these tools submits a message or returns replies.
-6. Owner can run the exact same HTTP client outside OpenCode to test wiring without sending: `node smoke.mjs default owner~first` (use an authorized configured ID). A successful smoke establishes UI access only. Probe requests have a per-connection cooldown; do not loop or rotate accounts.
+6. Owner can run the exact same HTTP client outside OpenCode to test wiring without sending: `node smoke.mjs default owner~first` (use an authorized configured ID). A successful smoke establishes UI access only. Probe requests have a persistent per-account cooldown shared across connections and Gateway restarts; do not loop or rotate accounts.
 
 ## Tests
 
@@ -62,3 +62,9 @@ changes do not register submission/history/file/approval tools. See
 [static re-audit and PostgreSQL evidence](../../docs/DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md).
 Use only an isolated local `dot_connector_test` database for the storage
 regression; never a deployment database.
+
+
+The latest static audit uses migration 267 for the read-only probe's
+per-account hold. A successful response requires confirmed disposal of
+the probe target; if cleanup or the authorized binding cannot be verified,
+the probe fails closed. See the [16-criterion independent audit](../../docs/DOT_CONNECTOR_STATIC_AUDIT_16_FA.md).

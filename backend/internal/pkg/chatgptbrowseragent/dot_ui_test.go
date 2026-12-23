@@ -58,6 +58,7 @@ func TestDotUIProbeCDP(t *testing.T) {
 		want      error
 	}{
 		{"ready", "https://chatgpt.com/dots/owner~dot", false, nil},
+		{"cleanup-unconfirmed", "https://chatgpt.com/dots/owner~dot", false, ErrDotUIUnavailable},
 		{"redirect", "https://chatgpt.com/dots/home", false, ErrDotUIUnavailable},
 		{"cross-origin", "https://other.invalid/dots/owner~dot", false, ErrDotUIUnavailable},
 		{"blocked", "https://chatgpt.com/dots/owner~dot", true, ErrDotUIInteractionRequired},
@@ -78,6 +79,9 @@ func TestDotUIProbeCDP(t *testing.T) {
 					methods = append(methods, "Page.createIsolatedWorld", "Runtime.evaluate")
 				}
 				methods = append(methods, "Target.closeTarget")
+				if tc.name != "cleanup-unconfirmed" {
+					methods = append(methods, "Target.getTargets")
+				}
 				for _, expected := range methods {
 					var cmd struct {
 						ID        uint64         `json:"id"`
@@ -140,6 +144,9 @@ func TestDotUIProbeCDP(t *testing.T) {
 						if cmd.Params["targetId"] != "new-target" {
 							t.Error("closed wrong target")
 						}
+						result = map[string]any{"success": tc.name != "cleanup-unconfirmed"}
+					case "Target.getTargets":
+						result = map[string]any{"targetInfos": []any{map[string]any{"targetId": "existing-user-tab"}}}
 					}
 					if err = conn.WriteJSON(map[string]any{"id": cmd.ID, "result": result}); err != nil {
 						t.Error(err)
@@ -231,7 +238,20 @@ func TestDotUIEvidenceCDPSettling(t *testing.T) {
 					done <- fmt.Errorf("premature/wrong cleanup after %d reads", reads)
 					return
 				}
-				err = conn.WriteJSON(map[string]any{"id": cmd.ID, "result": map[string]any{}})
+				err = conn.WriteJSON(map[string]any{"id": cmd.ID, "result": map[string]any{"success": true}})
+				if err != nil {
+					done <- err
+					return
+				}
+				var verification struct {
+					ID     uint64 `json:"id"`
+					Method string `json:"method"`
+				}
+				if err = conn.ReadJSON(&verification); err != nil || verification.Method != "Target.getTargets" {
+					done <- fmt.Errorf("cleanup verification: %v %s", err, verification.Method)
+					return
+				}
+				err = conn.WriteJSON(map[string]any{"id": verification.ID, "result": map[string]any{"targetInfos": []any{}}})
 				done <- err
 				return
 			}

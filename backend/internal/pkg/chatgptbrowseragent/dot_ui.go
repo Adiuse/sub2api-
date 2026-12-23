@@ -143,10 +143,10 @@ func dotUIProbeExpression(expected string, includeEvidence ...bool) string {
 const expected = ` + string(quoted) + `;
 if (location.href !== expected) return {same:false};
 const visible = e => {
-  if (!e || !e.isConnected || !e.getClientRects().length) return false;
+  if (!e || !e.isConnected || ![...e.getClientRects()].some(r=>r.width>0 && r.height>0)) return false;
   for (let p=e;p;p=p.parentElement) {
     const css=getComputedStyle(p);
-    if (p.hidden || css.visibility==="hidden" || css.visibility==="collapse" || css.display==="none" || Number(css.opacity)===0) return false;
+    if (p.hidden || css.visibility==="hidden" || css.visibility==="collapse" || css.display==="none" || css.contentVisibility==="hidden" || Number(css.opacity)===0) return false;
   }
   return true;
 };
@@ -239,7 +239,15 @@ func (a *Agent) probeDotPage(ctx context.Context, id string, includeEvidence ...
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		_ = a.cdp.command(cleanup, "", "Target.closeTarget", map[string]any{"targetId": target.TargetID}, nil)
+		if err := a.closeDotTarget(cleanup, target.TargetID); err != nil {
+			// A successful closeTarget response alone means the close was
+			// accepted, not that the asynchronous target destruction finished.
+			slog.WarnContext(cleanup, "dot_ui_probe_cleanup_unverified", "code", "dot_ui_cleanup_unverified")
+			if resultErr == nil {
+				result = dotPageProbe{}
+				resultErr = ErrDotUIUnavailable
+			}
+		}
 	}()
 	var attached struct {
 		SessionID string `json:"sessionId"`
@@ -281,7 +289,9 @@ func (a *Agent) probeDotPage(ctx context.Context, id string, includeEvidence ...
 			return dotPageProbe{}, ErrDotUIUnavailable
 		}
 		frame := tree.FrameTree.Frame
-		if frame.URL != "about:blank" {
+		if frame.URL == "about:blank" {
+			equalSamples = 0
+		} else {
 			if !isDotPage(frame.URL, id) || frame.ID == "" {
 				return dotPageProbe{}, ErrDotUIUnavailable
 			}
@@ -334,6 +344,47 @@ func (a *Agent) probeDotPage(ctx context.Context, id string, includeEvidence ...
 		case <-ctx.Done():
 			return dotPageProbe{}, ctx.Err()
 		case <-timer.C:
+		}
+	}
+}
+
+// Only decode target IDs to verify destruction of our own target. No content,
+// title, URL, credential or identity information from other targets is used.
+func (a *Agent) closeDotTarget(ctx context.Context, id string) error {
+	var closed struct {
+		Success bool `json:"success"`
+	}
+	if err := a.cdp.command(ctx, "", "Target.closeTarget", map[string]any{"targetId": id}, &closed); err != nil || !closed.Success {
+		return ErrDotUIUnavailable
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var list struct {
+			TargetInfos []struct {
+				ID string `json:"targetId"`
+			} `json:"targetInfos"`
+		}
+		if err := a.cdp.command(ctx, "", "Target.getTargets", map[string]any{}, &list); err != nil || list.TargetInfos == nil {
+			return ErrDotUIUnavailable
+		}
+		present := false
+		for _, t := range list.TargetInfos {
+			if t.ID == "" {
+				return ErrDotUIUnavailable
+			}
+			if t.ID == id {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
 		}
 	}
 }

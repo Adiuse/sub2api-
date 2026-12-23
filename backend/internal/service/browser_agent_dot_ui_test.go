@@ -28,7 +28,7 @@ func TestDotUIOnlyOwnerOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	svc = NewBrowserAgentService(db, nil, make([]byte, 32))
+	svc = NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "8"}, Status: StatusActive, Schedulable: true}}, make([]byte, 32))
 	if !svc.publishOwnership(t.Context()) {
 		t.Fatal("ownership unavailable")
 	}
@@ -66,7 +66,7 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			svc := NewBrowserAgentService(db, nil, make([]byte, 32))
+			svc := NewBrowserAgentService(db, &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "7"}, Status: StatusActive, Schedulable: true}}, make([]byte, 32))
 			if !svc.publishOwnership(ctx) {
 				t.Fatal("ownership unavailable")
 			}
@@ -98,7 +98,23 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 				now := time.Now()
 				mock.ExpectQuery("SELECT id::text, account_id, profile_id, status").WithArgs(int64(42), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"agent", "account", "profile", "status", "hash", "email", "name", "lastseen", "lease", "changed", "blocked", "settings"}).AddRow("agent", 42, "work", "active", make([]byte, 32), "", "", now, now.Add(time.Minute), now, "", "null"))
 			}
+			expectHold := func(allow bool) {
+				mock.ExpectBegin()
+				mock.ExpectQuery("SELECT 1 FROM chatgpt_browser_agents").WithArgs("agent", int64(42), int64(7), "work").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+				mock.ExpectQuery("SELECT 1 FROM chatgpt_browser_agents").WithArgs("agent").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+				rows := sqlmock.NewRows([]string{"one"})
+				if allow {
+					rows.AddRow(1)
+				}
+				mock.ExpectQuery("INSERT INTO dot_connector_probe_holds").WithArgs(int64(42)).WillReturnRows(rows)
+				if allow {
+					mock.ExpectCommit()
+				} else {
+					mock.ExpectRollback()
+				}
+			}
 			expectStatus()
+			expectHold(true)
 			if tc.pass {
 				expectStatus()
 			}
@@ -130,6 +146,7 @@ func TestDotUIProbeUsesPinnedSession(t *testing.T) {
 			}
 			if tc.pass {
 				expectStatus()
+				expectHold(false)
 				_, err = svc.ProbeDotUI(ctx, 42, 7, []byte(`{"dot_id":"owner~dot"}`))
 				if err == nil || !strings.Contains(err.Error(), "cooldown") {
 					t.Fatalf("second UI navigation was not rate-limited: %v", err)
@@ -157,5 +174,71 @@ func TestDotUIWireErrorClassification(t *testing.T) {
 			errors.Is(browserAgentOperationResultError(chatgptbrowseragent.OperationModelsList, frame), tc.expected) {
 			t.Fatalf("unrecognized fixed error code %s", tc.code)
 		}
+	}
+}
+
+func TestDotUIGrantedServiceCannotBypassGroupOrTarget(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_DOT_UI_PROBE_ENABLED", "1")
+	ctx := WithBrowserAgentPolicy(t.Context(), BrowserAgentPolicy{AccountID: 42})
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "7"}, Status: StatusActive, Schedulable: true, GroupIDs: []int64{12}}}
+	s := NewBrowserAgentService(db, repo, make([]byte, 32))
+	if !s.publishOwnership(ctx) {
+		t.Fatal("ownership unavailable")
+	}
+	grant := DotGatewayGrant{AccountID: 42, AdminID: 7, GroupID: 11, DotIDs: []string{"owner~dot"}}
+	for _, body := range []string{`{"dot_id":"owner~other"}`, `{"dot_id":"owner~dot"}`} {
+		if _, err := s.ProbeGrantedDotUI(ctx, grant, []byte(body)); err == nil {
+			t.Fatal("unauthorized group or Dot admitted")
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDotUIBusyAndCanceledBeforeDispatch(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_DOT_UI_PROBE_ENABLED", "1")
+	body := []byte(`{"dot_id":"owner~dot"}`)
+	s := &browserAgentSession{closed: make(chan struct{}), pending: make(map[string]chan browserAgentFrame)}
+	s.ready.Store(true)
+	s.lastBeat.Store(time.Now().UnixNano())
+	for _, id := range []string{"1", "2", "3", "4"} {
+		s.pending[id] = make(chan browserAgentFrame)
+	}
+	if err := s.execute(t.Context(), chatgptbrowseragent.OperationDotUIProbe, body, func(chatgptbrowseragent.ResponseEvent) error { return nil }); !errors.Is(err, chatgptbrowseragent.ErrDotUIBusy) {
+		t.Fatal(err)
+	}
+	s.pending = make(map[string]chan browserAgentFrame)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.execute(ctx, chatgptbrowseragent.OperationDotUIProbe, body, func(chatgptbrowseragent.ResponseEvent) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestDotUIQueuedWriterCannotNavigateAfterCancellation(t *testing.T) {
+	s := &browserAgentSession{closed: make(chan struct{})}
+	s.ready.Store(true)
+	s.lastBeat.Store(time.Now().UnixNano())
+	ctx, cancel := context.WithCancel(t.Context())
+	s.writeMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		result <- s.writeDotProbe(ctx, browserAgentFrame{Type: "request", OperationID: string(chatgptbrowseragent.OperationDotUIProbe)})
+	}()
+	cancel()
+	s.writeMu.Unlock()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writer did not stop")
 	}
 }

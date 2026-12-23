@@ -10,15 +10,26 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/chatgptbrowseragent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dotconnector"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
 )
 
-var ErrDotProbeCooldown = errors.New("Dot UI probe cooldown")
+var ErrDotProbeCooldown = dotconnector.ErrProbeCooldown
 
 // ProbeDotUI is intentionally outside model dispatch and the account pool.
 // The requesting authenticated administrator must own the existing pairing.
 // It navigates one disposable tab; there is no message send or feed scraping.
-func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID int64, body []byte) (out chatgptbrowseragent.DotUIProbeResult, resultErr error) {
+func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID int64, body []byte) (chatgptbrowseragent.DotUIProbeResult, error) {
+	return s.probeDotUI(ctx, accountID, adminID, nil, body)
+}
+
+// ProbeGrantedDotUI retains the authenticated gateway's group and explicit
+// target grant inside the service, including the final pre-dispatch check.
+func (s *BrowserAgentService) ProbeGrantedDotUI(ctx context.Context, grant DotGatewayGrant, body []byte) (chatgptbrowseragent.DotUIProbeResult, error) {
+	return s.probeDotUI(ctx, grant.AccountID, grant.AdminID, &grant, body)
+}
+
+func (s *BrowserAgentService) probeDotUI(ctx context.Context, accountID, adminID int64, grant *DotGatewayGrant, body []byte) (out chatgptbrowseragent.DotUIProbeResult, resultErr error) {
 	started := time.Now()
 	stage := "admission"
 	defer func() {
@@ -38,6 +49,15 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 	if err != nil {
 		return out, err
 	}
+	if grant != nil && !grant.Allows(target.DotID) {
+		return out, errors.New("Dot target is not authorized")
+	}
+	checkAccount := func(ctx context.Context) error {
+		if grant != nil {
+			return s.CheckDotGatewayAccount(ctx, *grant)
+		}
+		return s.CheckDotAdminAccount(ctx, accountID, adminID)
+	}
 	ctx, release, err := s.beginOwnershipUse(ctx)
 	if err != nil {
 		return out, err
@@ -45,6 +65,9 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 	defer release()
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
+	if err := checkAccount(ctx); err != nil {
+		return out, err
+	}
 	status, err := s.Status(ctx, accountID, adminID)
 	if err != nil || status == nil || !status.Online || status.Status != "active" {
 		return out, errBrowserAgentOffline
@@ -56,12 +79,19 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 	if !current {
 		return out, errBrowserAgentOffline
 	}
-	// Bound UI navigation attempts before WSS dispatch. This is a per-
-	// connection cooldown, not a bypass of any upstream or model limit.
-	now := time.Now().UnixNano()
-	last := session.lastDotProbe.Load()
-	if (last != 0 && now-last < int64(10*time.Second)) || !session.lastDotProbe.CompareAndSwap(last, now) {
-		return out, ErrDotProbeCooldown
+	// Persist the account-scoped hold across connection replacement and
+	// Gateway restarts. No fallback or automatic retry.
+	if err = dotconnector.ReserveProbeHold(ctx, s.db, accountID, adminID, session.agentID, session.profileID); err != nil {
+		return out, err
+	}
+	if err = checkAccount(ctx); err != nil {
+		return out, err
+	}
+	s.mu.RLock()
+	current = s.sessions[accountID] == session && browserSessionAvailable(session) && !session.revoked.Load() && !s.ownerLost.Load()
+	s.mu.RUnlock()
+	if !current {
+		return out, errBrowserAgentOffline
 	}
 	stage = "browser_dispatch"
 	var response bytes.Buffer
@@ -103,10 +133,13 @@ func (s *BrowserAgentService) ProbeDotUI(ctx context.Context, accountID, adminID
 	// Never return evidence from a stale or revoked connection.
 	status, err = s.Status(ctx, accountID, adminID)
 	s.mu.RLock()
-	current = s.sessions[accountID] == session && !session.revoked.Load() && !s.ownerLost.Load()
+	current = s.sessions[accountID] == session && browserSessionAvailable(session) && !session.revoked.Load() && !s.ownerLost.Load()
 	s.mu.RUnlock()
 	if err != nil || status == nil || !status.Online || status.Status != "active" || status.AgentID != session.agentID || status.ProfileID != session.profileID || !current {
 		return chatgptbrowseragent.DotUIProbeResult{}, errBrowserAgentOffline
+	}
+	if err = checkAccount(ctx); err != nil {
+		return chatgptbrowseragent.DotUIProbeResult{}, err
 	}
 	stage = "complete"
 	return out, nil

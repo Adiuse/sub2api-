@@ -166,7 +166,7 @@ type browserAgentAvailabilityRepository interface {
 
 const browserAgentUnavailableReasonPrefix = "browser_agent:"
 
-var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+// The timezone-safe indefinite hold is defined in browser_agent_hold.go.
 
 type BrowserAgentService struct {
 	cluster         *browserCluster

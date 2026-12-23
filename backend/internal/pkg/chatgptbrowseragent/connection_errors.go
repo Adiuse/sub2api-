@@ -3,14 +3,18 @@ package chatgptbrowseragent
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/strictjson"
@@ -35,9 +39,20 @@ type ConnectionError struct {
 	Code       ConnectionErrorCode
 	RetryAfter time.Duration
 	Cause      error
+	Reason     string
+	HTTPStatus int
 }
 
-func (e *ConnectionError) Error() string { return "browser agent connection: " + string(e.Code) }
+func (e *ConnectionError) Error() string {
+	msg := "browser agent connection: " + string(e.Code)
+	if reason := SafeConnectionReason(e.Reason); reason != "" {
+		msg += ": " + reason
+	}
+	if e.HTTPStatus >= 100 && e.HTTPStatus <= 599 {
+		msg += fmt.Sprintf(" (HTTP %d)", e.HTTPStatus)
+	}
+	return msg
+}
 func (e *ConnectionError) Unwrap() error { return e.Cause }
 
 func (e *ConnectionError) Is(target error) bool {
@@ -71,7 +86,11 @@ func NewConnectionError(code ConnectionErrorCode, cause error, retryAfter time.D
 func ClassifyConnectionError(err error, fallback ConnectionErrorCode) *ConnectionError {
 	var typed *ConnectionError
 	if errors.As(err, &typed) {
-		return NewConnectionError(typed.Code, err, typed.RetryAfter)
+		out := NewConnectionErrorWithReason(typed.Code, typed.Reason, err, typed.RetryAfter)
+		if typed.HTTPStatus >= 100 && typed.HTTPStatus <= 599 {
+			out.HTTPStatus = typed.HTTPStatus
+		}
+		return out
 	}
 	var networkErr net.Error
 	var closeErr *websocket.CloseError
@@ -143,22 +162,96 @@ func retryAfterFromMillis(ms int64) time.Duration {
 	return time.Duration(min(max(ms, 0), limit)) * time.Millisecond
 }
 
+// These diagnostic labels are intentionally independent of the existing v5
+// error codes. Never echo remote text, URLs, credentials or response bodies.
+const (
+	ReasonPairingInvalid           = "pairing_code_invalid_or_expired"
+	ReasonPairingExpired           = "pairing_code_expired"
+	ReasonPairingLocked            = "pairing_code_locked"
+	ReasonPairingProfileMismatch   = "pairing_profile_mismatch"
+	ReasonPairingSettingsMismatch  = "pairing_browser_settings_mismatch"
+	ReasonPairingProofInvalid      = "pairing_device_proof_invalid"
+	ReasonPairingClockMismatch     = "pairing_clock_mismatch"
+	ReasonPairingSuperseded        = "pairing_code_consumed_or_superseded"
+	ReasonDeviceCredentialRejected = "device_credential_rejected"
+	ReasonGatewayLookupFailed      = "gateway_pairing_lookup_failed"
+	ReasonGatewayUnavailable       = "gateway_service_unavailable"
+	ReasonGatewayUnspecified       = "gateway_did_not_provide_safe_failure_detail"
+	ReasonHTTPUpgradeRejected      = "gateway_websocket_upgrade_rejected"
+	ReasonHTTPRateLimited          = "gateway_rate_limited"
+	ReasonHTTPRequiresWSS          = "gateway_requires_secure_websocket_or_compatible_protocol"
+	ReasonHTTPServerError          = "gateway_http_server_error"
+	ReasonDialDNS                  = "gateway_dns_resolution_failed"
+	ReasonDialTimeout              = "gateway_connection_timeout"
+	ReasonDialRefused              = "gateway_connection_refused"
+	ReasonDialTLS                  = "gateway_tls_validation_or_handshake_failed"
+	ReasonDialNetwork              = "gateway_network_connection_failed"
+	ReasonChallengeRead            = "gateway_proof_challenge_not_received"
+	ReasonWelcomeRead              = "gateway_welcome_not_received"
+	ReasonReceiptRead              = "gateway_pairing_acknowledgement_not_received"
+	ReasonHandshakeWrite           = "gateway_handshake_write_failed"
+)
+
+func SafeConnectionReason(reason string) string {
+	switch reason {
+	case ReasonPairingInvalid, ReasonPairingExpired, ReasonPairingLocked, ReasonPairingProfileMismatch, ReasonPairingSettingsMismatch, ReasonPairingProofInvalid, ReasonPairingClockMismatch, ReasonPairingSuperseded, ReasonDeviceCredentialRejected, ReasonGatewayLookupFailed, ReasonGatewayUnavailable, ReasonGatewayUnspecified, ReasonHTTPUpgradeRejected, ReasonHTTPRateLimited, ReasonHTTPRequiresWSS, ReasonHTTPServerError, ReasonDialDNS, ReasonDialTimeout, ReasonDialRefused, ReasonDialTLS, ReasonDialNetwork, ReasonChallengeRead, ReasonWelcomeRead, ReasonReceiptRead, ReasonHandshakeWrite:
+		return reason
+	}
+	return ""
+}
+
+func NewConnectionErrorWithReason(code ConnectionErrorCode, reason string, cause error, retryAfter time.Duration) *ConnectionError {
+	out := NewConnectionError(code, cause, retryAfter)
+	out.Reason = SafeConnectionReason(reason)
+	return out
+}
+
+func connectionErrorAt(err error, reason string) *ConnectionError {
+	out := ClassifyConnectionError(err, CodeRetryable)
+	if out.Reason == "" {
+		out.Reason = SafeConnectionReason(reason)
+	}
+	return out
+}
+
 func classifyDialError(response *http.Response, cause error, now time.Time) *ConnectionError {
 	if response == nil {
-		return ClassifyConnectionError(cause, CodeRetryable)
+		reason := ReasonDialNetwork
+		var dns *net.DNSError
+		var netErr net.Error
+		var unknownAuthority x509.UnknownAuthorityError
+		var invalidCert x509.CertificateInvalidError
+		var hostname x509.HostnameError
+		var tlsHeader tls.RecordHeaderError
+		switch {
+		case errors.As(cause, &dns):
+			reason = ReasonDialDNS
+		case errors.Is(cause, syscall.ECONNREFUSED):
+			reason = ReasonDialRefused
+		case errors.As(cause, &unknownAuthority) || errors.As(cause, &invalidCert) || errors.As(cause, &hostname) || errors.As(cause, &tlsHeader):
+			reason = ReasonDialTLS
+		case errors.As(cause, &netErr) && netErr.Timeout():
+			reason = ReasonDialTimeout
+		}
+		return connectionErrorAt(cause, reason)
 	}
 	delay := parseRetryAfter(response.Header.Get("Retry-After"), now)
+	var out *ConnectionError
 	switch {
 	case response.StatusCode == http.StatusTooManyRequests:
-		return NewConnectionError(CodeRateLimited, cause, delay)
+		out = NewConnectionErrorWithReason(CodeRateLimited, ReasonHTTPRateLimited, cause, delay)
 	case response.StatusCode == http.StatusUpgradeRequired:
-		return NewConnectionError(CodeProtocolIncompatible, cause, 0)
+		out = NewConnectionErrorWithReason(CodeProtocolIncompatible, ReasonHTTPRequiresWSS, cause, 0)
 	case response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500:
-		return NewConnectionError(CodeRetryable, cause, delay)
+		out = NewConnectionErrorWithReason(CodeRetryable, ReasonHTTPServerError, cause, delay)
 	default:
 		// An intermediary can return 401/403 without verifying a device token.
-		return NewConnectionError(CodeUnknown, cause, delay)
+		out = NewConnectionErrorWithReason(CodeUnknown, ReasonHTTPUpgradeRejected, cause, delay)
 	}
+	if response.StatusCode >= 100 && response.StatusCode <= 599 {
+		out.HTTPStatus = response.StatusCode
+	}
+	return out
 }
 
 // CredentialReceiptNonce binds a possession receipt to the specific offer.

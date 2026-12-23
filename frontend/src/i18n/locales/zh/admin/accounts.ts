@@ -79,7 +79,7 @@ export default {
         commandHint: '请在运行浏览器个人资料的设备上的交互式终端中执行以下命令。Agent 会隐藏输入内容并提示您输入配对码：',
         copyCommand: '复制命令',
         copyFailed: '无法复制命令，请手动选择并复制。',
-        oneTimeWarning: '此配对码仅显示一次，并在五分钟后过期。请勿分享。',
+        oneTimeWarning: '此配对码仅显示一次，并在十五分钟后过期。请勿分享。配对失败时请查看 Agent 终端的错误原因。',
         disconnect: '断开代理',
         revokeConfirm: '撤销此浏览器代理并删除其设备凭据？',
         disconnected: '浏览器代理已断开并撤销。'

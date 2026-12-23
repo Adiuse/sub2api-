@@ -79,7 +79,7 @@ export default {
         commandHint: 'Run this command in an interactive terminal on the device where the browser profile should run. The Agent will prompt for the pairing code without displaying your keystrokes:',
         copyCommand: 'Copy command',
         copyFailed: 'Could not copy the command. Select and copy it manually.',
-        oneTimeWarning: 'This code is shown only once and expires in five minutes. Do not share it.',
+        oneTimeWarning: 'This code is shown only once and expires in fifteen minutes. Do not share it. Check the Agent terminal for a pairing failure reason.',
         disconnect: 'Disconnect Agent',
         revokeConfirm: 'Revoke this Browser Agent and remove its device credential?',
         disconnected: 'Browser Agent disconnected and revoked.'

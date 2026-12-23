@@ -196,7 +196,7 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		}
 		classified := ClassifyConnectionError(err, CodeRetryable)
 		if classified.Code == CodeCredentialRejected {
-			slog.Warn("browser agent credential rejected", "attempt", attempt, "code", classified.Code)
+			slog.Warn("browser agent credential rejected", "attempt", attempt, "code", classified.Code, "reason", classified.Reason)
 			if !hasCredential && remote.PairingCode != "" {
 				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", classified)
 			}
@@ -221,13 +221,20 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		default:
 		}
 		if classified.Code == CodeProtocolIncompatible {
-			slog.Warn("browser agent protocol incompatible", "attempt", attempt, "code", classified.Code)
+			slog.Warn("browser agent protocol incompatible", "attempt", attempt, "code", classified.Code, "reason", classified.Reason, "http_status", classified.HTTPStatus)
 			return classified
+		}
+		// Do not endlessly retry a rejected initial HTTP upgrade. It is not
+		// proof of credential revocation; established agents retain the
+		// existing reconnect policy and credentials.
+		if !hasCredential && remote.PairingCode != "" && classified.Code == CodeUnknown &&
+			classified.HTTPStatus >= 400 && classified.HTTPStatus < 500 {
+			return fmt.Errorf("browser agent pairing HTTP upgrade failed; check the Gateway URL and WebSocket route: %w", classified)
 		}
 		stable := health.stable(time.Now())
 		delay, cooldown := policy.failure(classified, stable, boundedJitter)
 		slog.Warn("browser agent reconnect scheduled", "attempt", attempt, "code", classified.Code,
-			"delay", delay, "retry_after", classified.RetryAfter, "cooldown", cooldown, "stable_reset", stable)
+			"reason", classified.Reason, "http_status", classified.HTTPStatus, "delay", delay, "retry_after", classified.RetryAfter, "cooldown", cooldown, "stable_reset", stable)
 		if cooldown {
 			slog.Info("browser agent cooldown entered", "attempt", attempt, "delay", delay)
 		}
@@ -441,7 +448,11 @@ func remoteHandshakeError(frame remoteFrame) error {
 	if frame.Type != "error" || frame.Protocol != BindingProtocol {
 		return NewConnectionError(CodeProtocolIncompatible, errRemoteProtocol, 0)
 	}
-	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
+	reason := SafeConnectionReason(frame.Error)
+	if reason == "" {
+		reason = ReasonGatewayUnspecified
+	}
+	return NewConnectionErrorWithReason(ConnectionErrorCode(frame.ErrorCode), reason, nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
 
 // Once a session is bound, the error producer must identify that exact scope.
@@ -562,12 +573,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		hello.PairingCode = remote.PairingCode
 	}
 	if err := send(hello); err != nil {
-		return err
+		return connectionErrorAt(err, ReasonHandshakeWrite)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	challenge, err := readRemoteFrame(conn)
 	if err != nil {
-		return fmt.Errorf("read Browser Agent proof challenge: %w", err)
+		return connectionErrorAt(err, ReasonChallengeRead)
 	}
 	if challenge.Type == "error" {
 		return remoteHandshakeError(challenge)
@@ -582,11 +593,11 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	proofTime := time.Now().Unix()
 	proof := ed25519.Sign(priv, remoteProofMessage(challenge.AgentID, challenge.AccountID, challenge.ProfileID, challenge.Nonce, proofTime))
 	if err := send(remoteFrame{Type: proofType, AgentID: challenge.AgentID, Nonce: challenge.Nonce, Timestamp: proofTime, Signature: base64.RawURLEncoding.EncodeToString(proof)}); err != nil {
-		return err
+		return connectionErrorAt(err, ReasonHandshakeWrite)
 	}
 	welcome, err := readRemoteFrame(conn)
 	if err != nil {
-		return fmt.Errorf("read Browser Agent Gateway welcome: %w", err)
+		return connectionErrorAt(err, ReasonWelcomeRead)
 	}
 	if welcome.Type == "error" {
 		return remoteHandshakeError(welcome)
@@ -617,7 +628,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 		welcome, err = readRemoteFrame(conn)
 		if err != nil {
-			return fmt.Errorf("read pairing commit acknowledgement: %w", err)
+			return connectionErrorAt(err, ReasonReceiptRead)
 		}
 		if welcome.Type == "error" {
 			return remoteHandshakeError(welcome)

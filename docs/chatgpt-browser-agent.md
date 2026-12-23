@@ -98,7 +98,7 @@ Contract V1 rejects attachments. The separate v2.multimodal operation allows v2.
 
 ## Gateway and Account Pool behavior
 
-- Pairing codes expire after five minutes. Browser-only accounts stay unavailable after expiry or revocation until pairing and readiness succeed.
+- Pairing codes expire after fifteen minutes. Browser-only accounts stay unavailable after expiry or revocation until pairing and readiness succeed.
 - A paired account remains unavailable while identity is pending, mismatched, offline or not ready.
 - After identity confirmation and Agent readiness, only the Browser Agent-owned scheduler block is removed. Any pre-existing temporary quota, rate-limit or operator block is restored if it is still active.
 - On Gateway startup, persisted Browser Agent bindings are marked unavailable until their Agent reconnects and reports ready. Stale Browser Agent-only scheduler blocks are reconciled.

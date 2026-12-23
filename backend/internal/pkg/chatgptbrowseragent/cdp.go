@@ -167,6 +167,12 @@ func (c *cdpClient) command(ctx context.Context, sessionID, method string, param
 		return fmt.Errorf("send browser command %s: %w", method, writeErr)
 	}
 
+	return c.awaitCommandResult(ctx, id, method, waiter, output)
+}
+
+func (c *cdpClient) awaitCommandResult(ctx context.Context, id uint64, method string, waiter <-chan cdpResult, output any) error {
+	// Every registered command is completed by readLoop or finish. Waiting on
+	// done here would race a reply queued before a subsequent disconnect.
 	select {
 	case result := <-waiter:
 		if result.err != nil {
@@ -183,8 +189,6 @@ func (c *cdpClient) command(ctx context.Context, sessionID, method string, param
 		delete(c.pending, id)
 		c.mu.Unlock()
 		return ctx.Err()
-	case <-c.done:
-		return errors.New("browser debugging connection is closed")
 	}
 }
 

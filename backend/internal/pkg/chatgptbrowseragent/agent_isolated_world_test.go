@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -24,6 +25,7 @@ func TestMatchesAgentExecutionContext(t *testing.T) {
 
 func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 	upgrader := websocket.Upgrader{}
+	consumed := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -68,8 +70,16 @@ func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 				return
 			}
 		}
+		// Success fixture stays alive until the caller consumes both responses.
+		// The separate CDP tests explicitly exercise disconnect ordering.
+		select {
+		case <-consumed:
+		case <-time.After(5 * time.Second):
+			t.Error("isolated world response not consumed")
+		}
 	}))
 	defer server.Close()
+	defer close(consumed)
 
 	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
 	if response != nil {
@@ -87,7 +97,9 @@ func TestCreateAgentExecutionContextUsesNamedIsolatedWorld(t *testing.T) {
 	defer func() { _ = client.Close() }()
 
 	agent := &Agent{cdp: client, hiddenSession: "hidden-session"}
-	contextID, err := agent.createAgentExecutionContext(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	contextID, err := agent.createAgentExecutionContext(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

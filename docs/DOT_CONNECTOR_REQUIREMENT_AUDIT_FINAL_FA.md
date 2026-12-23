@@ -139,3 +139,13 @@
 پس از این اصلاحات یک مرور نهایی ردیف‌به‌ردیف و معکوس entrypointها، source constraints و شواهد انجام شد: در محدودهٔ آزمون‌های نهایی Dot، نمونهٔ نقض استاتیک قابل‌رفع دیگری بازتولید نشد. موارد قرارداد زنده، adapterهای mount‌نشده و یافته‌های امنیتی unrelated baseline از PASS محلی جدا باقی می‌مانند.
 
 **نتیجهٔ نهایی lint تغییرات:** golangci-lint 2.14.0 با همان تنظیمات مخزن، overlay فقط حذف تست‌های خارج دامنهٔ بررسی و --new-from-rev=a808bfac65d1466d273262198cb84bf9098a6ad8 روی service، handler، routes، middleware، dotconnector و chatgptbrowseragent: **0 issues**. اجرای کامل بسته Route (unit tag) و سپس چهار بستهٔ هدفمند بدون تغییر production و با overlay تست‌های نامرتبط، مجدداً PASS شدند. Cross-lint سراسری همهٔ تست‌های مخزن به دلیل Compile حافظه محدود، به‌عنوان PASS ادعا نمی‌شود.
+
+## ۹. پیگیری شکست متناوب CI پس از dc9a343 (R16.A / X02.A)
+
+[شکست واقعی unit در PR](https://github.com/Adiuse/sub2api-/actions/runs/51311869968/job/158512867500) در TestCreateAgentExecutionContextUsesNamedIsolatedWorld، خط ۹۲، به‌صورت «browser debugging connection is closed» ثبت شد. اجرای همان آزمون قدیمی به تعداد ۱۰۰۰ بار در دو وضعیت پردازنده محلی شکست را بازتولید نکرد؛ بنابراین تنها به اجرای تکراری اکتفا نشد.
+
+**F12:** در cdp.go مسیر readLoop پاسخ را به waiter بافرشده می‌فرستد و پس از EOF، finish کانال done را می‌بندد. وضعیت هم‌زمان آماده بودن waiter و done در select فرمان باعث انتخاب تصادفی خطای قطع اتصال، حتی پس از دریافت پاسخ معتبر، می‌شود. در تست جدید TestCDPReplyBeforeDisconnectIsNotLost این ترتیب به‌صورت کنترل‌شده ایجاد شد؛ روی منطق قبلی (فقط استخراج بدون تغییر تابع انتظار) واقعاً FAIL ثبت شد. اصلاح production: فرمان ثبت‌شده فقط از waiter یا لغو context نتیجه می‌گیرد؛ finish همچنان همهٔ انتظارهای بدون پاسخ را با خطای واقعی خاتمه می‌دهد و پذیرش فرمان جدید پس از done ممنوع است. هیچ retry خودکار، ارسال اضافه، یا تغییر در قرارداد upstream ایجاد نشد.
+
+fixture موفق isolated-world تا مصرف پاسخ باز می‌ماند؛ آزمون مستقل CDP با WebSocket واقعی loopback سه حالت پاسخ و سپس EOF، خطای فرمان و سپس EOF، و EOF بدون پاسخ را آزمایش می‌کند. آزمون لغو نیز حذف صرفاً انتظار متعلق به فرمان لغوشده و خاتمهٔ انتظار دیگر توسط finish را کنترل می‌کند. نتیجهٔ اجرای محلی: ۱۰۰۰ تکرار مجموعهٔ آزمون‌های CDP و isolated-world و ۱۰۰ تکرار همان مجموعه با Go Race، هر دو PASS؛ آزمون Race کامل بستهٔ chatgptbrowseragent و go vet همان بسته نیز PASS. این اصلاح به CI سبز فعلی یا آزمون مالک وابسته نیست. وضعیت ۵۸ ردیف ماتریس و شکاف‌های واقعی قرارداد/پذیرش زنده تغییری نکرده‌اند. نتیجهٔ CI روی کامیت جدید تا پایان اجرای workflow تأیید نشده است.
+
+بازبینی نهایی همین اصلاح: Build باینری Browser Agent با CGO_ENABLED=0 موفق شد؛ golangci-lint 2.14.0 (آرشیو رسمی با SHA256 مطابق checksum انتشار) روی کل بستهٔ chatgptbrowseragent با تنظیمات مخزن ۰ issue گزارش کرد. هیچ‌یک به حساب واقعی متصل نشدند.

@@ -4,6 +4,8 @@ const operations = new Set(["submit", "status", "refresh"])
 const states = new Set(["intent", "unknown", "rejected", "accepted", "completed", "failed"])
 const dotPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}~[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const idPattern = /^[A-Za-z0-9_.:@-]{1,128}$/
+const exactID = value => typeof value === "string" && idPattern.exec(value)?.[0] === value
+const exactAccount = value => typeof value === "string" && /^[1-9][0-9]{0,18}$/.exec(value)?.[0] === value && BigInt(value) <= 9223372036854775807n
 function validateBase(value) {
   const url = new URL(value)
   const hostname = url.hostname.replace(/\.+$/, "")
@@ -21,9 +23,9 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
   return async (op, input, signal) => {
     if (!operations.has(op)) throw new Error("Unsupported Dot operation")
     if (!input || Object.keys(input).some(k => !["account_id","dot_id","room_id","request_id","text"].includes(k)) ||
-        typeof input.account_id !== "string" || !/^[1-9][0-9]{0,18}$/.test(input.account_id) ||
+        !exactAccount(input.account_id) ||
         typeof input.dot_id !== "string" || dotPattern.exec(input.dot_id)?.[0] !== input.dot_id ||
-        !["room_id","request_id"].every(k => typeof input[k] === "string" && idPattern.test(input[k])) ||
+        !["room_id","request_id"].every(k => exactID(input[k])) ||
         (op === "submit" ? typeof input.text !== "string" || !input.text || new TextEncoder().encode(input.text).length > 65536 : input.text !== undefined)) {
       throw new Error("Invalid Dot request")
     }
@@ -57,11 +59,12 @@ export function localDotClient({ baseURL, gatewayToken, fetchImpl = globalThis.f
       raw += decoder.decode()
       const out = JSON.parse(raw)
       if (!out || out.request_id !== input.request_id || !states.has(out.state) ||
-          ["message_id","task_id","evidence_ref"].some(k => out[k] !== undefined && (typeof out[k] !== "string" || !idPattern.test(out[k]))) ||
-          (["accepted","completed","failed"].includes(out.state) && !out.message_id) ||
-          (["completed","failed"].includes(out.state) && !out.evidence_ref) ||
-          (response.status === 202 && out.error !== "delivery_uncertain_do_not_resend") ||
-          (response.status === 200 && out.error !== undefined)) throw new Error("Invalid response")
+          ["message_id","task_id","evidence_ref"].some(k => out[k] !== undefined && !exactID(out[k])) ||
+          (["accepted","completed","failed"].includes(out.state) !== (out.message_id !== undefined)) ||
+          (["completed","failed"].includes(out.state) !== (out.evidence_ref !== undefined)) ||
+          (out.task_id !== undefined && out.message_id === undefined) ||
+          (response.status === 202 && (op !== "submit" || !["intent","unknown"].includes(out.state) || out.error !== "delivery_uncertain_do_not_resend")) ||
+          (response.status === 200 && (out.error !== undefined || (op === "submit" && ["intent","unknown"].includes(out.state))))) throw new Error("Invalid response")
       return {request_id:out.request_id,state:out.state,...(out.message_id ? {message_id:out.message_id}:{}),...(out.task_id ? {task_id:out.task_id}:{}),...(out.evidence_ref ? {evidence_ref:out.evidence_ref}:{}),...(response.status===202 ? {error:"delivery_uncertain_do_not_resend"}:{})}
     } catch {
       return { request_id: input.request_id, error: "invalid_response_do_not_resend" }
@@ -133,7 +136,7 @@ export function pinnedDotUIClient({baseURL,gatewayToken,fetchImpl=globalThis.fet
       const out=JSON.parse(raw)
       if(!out||typeof out!=="object"||Array.isArray(out)||out.room_verified!==false)throw new Error("Invalid response")
       if(op==="targets"){
-        if(Object.keys(out).length!==4||typeof out.account_id!=="string"||/^[1-9][0-9]{0,18}$/.exec(out.account_id)?.[0]!==out.account_id||
+        if(Object.keys(out).length!==4||!exactAccount(out.account_id)||
           out.source!=="operator_configured"||!Array.isArray(out.dot_ids)||out.dot_ids.length<1||out.dot_ids.length>16||
           new Set(out.dot_ids).size!==out.dot_ids.length||
           out.dot_ids.some(id=>typeof id!=="string"||dotPattern.exec(id)?.[0]!==id))throw new Error("Invalid target list")

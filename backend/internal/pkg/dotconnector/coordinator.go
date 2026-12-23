@@ -163,6 +163,11 @@ func (c *Coordinator) Submit(ctx context.Context, target Target, requestID, text
 	if err != nil {
 		return c.uncertain(ctx, b, r)
 	}
+	// The receipt was committed but the permission may have changed during
+	// that transaction. Do not expose prior-scope evidence or suggest retry.
+	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
+		return Record{RequestID: requestID, State: Unknown}, ErrUncertain
+	}
 	return updated, nil
 }
 
@@ -262,5 +267,9 @@ func (c *Coordinator) Refresh(ctx context.Context, target Target, requestID stri
 	}
 	// A running task may obtain its task ID after the message is accepted.
 	// The Journal transition protects against any subsequent ID change.
-	return c.ledger.Observe(ctx, b.Scope, requestID, Observation{State: snap.State, MessageID: snap.MessageID, TaskID: snap.TaskID, EvidenceRef: snap.EvidenceRef})
+	updated, err := c.ledger.Observe(ctx, b.Scope, requestID, Observation{State: snap.State, MessageID: snap.MessageID, TaskID: snap.TaskID, EvidenceRef: snap.EvidenceRef})
+	if current, bindErr := c.binding(ctx, target); bindErr != nil || current != b {
+		return Record{}, ErrScope
+	}
+	return updated, err
 }

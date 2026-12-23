@@ -152,8 +152,19 @@ func (j *Journal) Reserve(ctx context.Context, s Scope, requestID string, payloa
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// Native re-pairing deletes the former journal. The stable account/room
+		// guard survives without preserving private message text or credentials.
 		var one int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM dot_connector_journal WHERE `+scopeWhere+` AND state IN ('intent','unknown') LIMIT 1`, s.args()...).Scan(&one)
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM dot_connector_dispatch_guards
+ WHERE account_id=$1 AND dot_id=$2 AND room_id=$3 AND request_id=$4`, s.AccountID, s.DotID, s.RoomID, requestID).Scan(&one)
+		if err == nil {
+			return ErrConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM dot_connector_dispatch_guards
+ WHERE account_id=$1 AND dot_id=$2 AND room_id=$3 AND unresolved LIMIT 1`, s.AccountID, s.DotID, s.RoomID).Scan(&one)
 		if err == nil {
 			return ErrBusy
 		}

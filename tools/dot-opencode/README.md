@@ -50,3 +50,15 @@ classification. Older peers keep the v5 bounded Error field and see a
 generic failure instead of a protocol violation. No fallback or automatic retry.
 Gateway system logs can be searched under `audit.dot_connector`; Agent
 stdout uses `dot_ui_probe_finished` with the WSS correlation UUID.
+
+
+## Synthetic storage regression (no live account)
+
+The dormant job/consumer contract now uses migrations 265–266: re-pair
+preserves a non-content dispatch guard, and the feed cursor advances only
+after an exact durable consumer acknowledgement. The consumer must deduplicate
+repeated deliveries; no exactly-once external delivery is claimed. These
+changes do not register submission/history/file/approval tools. See
+[static re-audit and PostgreSQL evidence](../../docs/DOT_CONNECTOR_ACCEPTANCE_REAUDIT_FA.md).
+Use only an isolated local `dot_connector_test` database for the storage
+regression; never a deployment database.

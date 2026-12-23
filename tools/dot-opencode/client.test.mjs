@@ -192,3 +192,30 @@ test("probe errors preserve cooldown and timeout without retry or raw body",asyn
  assert.deepEqual(await call("probe",{dot_id:"owner~dot"}),{error:"unavailable"})
  assert.equal(calls,4)
 })
+
+test("job response cannot turn uncertain or uncorrelated metadata into a receipt",async()=>{
+  let body,status=200,calls=0
+  const call=localDotClient({baseURL:"https://gateway.example.test/dot",gatewayToken:"fixture",fetchImpl:async()=>{calls++;return Response.json(body,{status})}})
+  for(const bad of [{account_id:"9223372036854775808"},{request_id:"request1\n"},{room_id:"synthetic-room\n"}]){
+    await assert.rejects(call("submit",{...input,...bad}),/Invalid Dot request/)
+  }
+  assert.equal(calls,0)
+  for(const out of [
+    {state:"accepted",message_id:"m\n"},
+    {state:"accepted",message_id:"m",evidence_ref:"not-terminal"},
+    {state:"rejected",message_id:"m"},
+    {state:"unknown",task_id:"task"},
+    {state:"intent"},
+    {state:"unknown"},
+  ]){
+    body={request_id:input.request_id,...out}
+    assert.equal((await call("submit",input)).error,"invalid_response_do_not_resend")
+  }
+  status=202
+  body={request_id:input.request_id,state:"accepted",message_id:"m",error:"delivery_uncertain_do_not_resend"}
+  assert.equal((await call("submit",input)).error,"invalid_response_do_not_resend")
+  body={request_id:input.request_id,state:"unknown",error:"delivery_uncertain_do_not_resend"}
+  assert.deepEqual(await call("submit",input),body)
+  const {text,...read}=input
+  assert.equal((await call("status",read)).error,"invalid_response_do_not_resend")
+})

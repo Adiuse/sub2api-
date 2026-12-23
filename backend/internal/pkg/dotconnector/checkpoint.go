@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 )
 
@@ -38,30 +37,87 @@ func (j *Journal) Checkpoint(ctx context.Context, b Binding) (Checkpoint, error)
 	return c, nil
 }
 
-// Ingest advances only by one verified page. The scope lock serializes
-// concurrent readers and the cursor and dedup set commit atomically. Exact
-// retries of the most recently committed page are no-ops; older or modified
-// replays are rejected. The caller must not execute any content as a command;
-// consumer delivery/ack is separate from this metadata checkpoint.
-func (j *Journal) Ingest(ctx context.Context, b Binding, p FeedPage) (Checkpoint, bool, error) {
-	if err := ValidatePage(b, p.After, p); err != nil {
+// PreparePage freezes one exact verified page before consumer delivery.
+// A reconnect can repeat an identical pending page; a changed page, a gap,
+// an older item, or a full checkpoint never reaches the consumer. No cursor
+// or seen item advances until acknowledgement.
+func (j *Journal) PreparePage(ctx context.Context, b Binding, p FeedPage) (Checkpoint, bool, error) {
+	delivery, err := DescribePage(b, p)
+	if err != nil {
 		return Checkpoint{}, false, err
 	}
-	// Avoid persisting page or raw hash of private message text.
-	// Generation is verified above but not part of the digest: a reconnect
-	// with an otherwise identical page must not be interpreted as new data.
-	raw, err := json.Marshal(struct {
-		After, Next string
-		Items       []FeedItem
-		More        bool
-	}{p.After, p.Next, p.Items, p.More})
+	var c Checkpoint
+	already := false
+	err = j.transaction(ctx, b.Scope, func(tx *sql.Tx) error {
+		args := b.Scope.args()
+		_, err := tx.ExecContext(ctx, "INSERT INTO dot_connector_feed_cursors(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING", args...)
+		if err != nil {
+			return err
+		}
+		var prior string
+		var recorded, pending []byte
+		err = tx.QueryRowContext(ctx, "SELECT cursor_id,item_count,previous_cursor_id,page_digest,pending_page_digest FROM dot_connector_feed_cursors WHERE "+scopeWhere, args...).Scan(&c.Cursor, &c.Count, &prior, &recorded, &pending)
+		if err != nil {
+			return err
+		}
+		if len(p.Items) == 0 {
+			if p.After != c.Cursor || len(pending) != 0 {
+				return ErrGap
+			}
+			already = true
+			return nil
+		}
+		if p.Next == c.Cursor {
+			if p.After == prior && bytes.Equal(recorded, delivery.Digest[:]) {
+				already = true
+				return nil
+			}
+			return ErrEvidence
+		}
+		if p.After != c.Cursor {
+			return ErrGap
+		}
+		if c.Count > maxSeenItems-len(p.Items) {
+			return ErrFeedLimit
+		}
+		if len(pending) != 0 {
+			if !bytes.Equal(pending, delivery.Digest[:]) {
+				return ErrEvidence
+			}
+			return nil
+		}
+		for _, item := range p.Items {
+			var one int
+			err = tx.QueryRowContext(ctx, "SELECT 1 FROM dot_connector_feed_seen WHERE "+scopeWhere+" AND item_id=$9", append(b.Scope.args(), item.ID)...).Scan(&one)
+			if err == nil {
+				return ErrGap
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE dot_connector_feed_cursors SET pending_page_digest=$9,updated_at=NOW() WHERE "+scopeWhere, append(b.Scope.args(), delivery.Digest[:])...)
+		return err
+	})
 	if err != nil {
+		return Checkpoint{}, false, err
+	}
+	return c, already, nil
+}
+
+// AcknowledgePage advances only after the trusted consumer acknowledges the
+// exact verified page. A lost acknowledgment leaves the old cursor available
+// for retrieval again. A repeated delivery must be idempotent at the consumer;
+// the checkpoint never claims exactly-once external delivery.
+func (j *Journal) AcknowledgePage(ctx context.Context, b Binding, p FeedPage, ack PageAcknowledgement) (Checkpoint, bool, error) {
+	delivery, err := DescribePage(b, p)
+	if err != nil {
+		return Checkpoint{}, false, err
+	}
+	if !ack.matches(delivery) {
 		return Checkpoint{}, false, ErrEvidence
 	}
-	digest, err := Digest(b.Key[:], append([]byte("dot-feed-checkpoint-v1\x00"), raw...))
-	if err != nil {
-		return Checkpoint{}, false, err
-	}
+	digest := delivery.Digest
 	var c Checkpoint
 	fresh := false
 	err = j.transaction(ctx, b.Scope, func(tx *sql.Tx) error {
@@ -71,13 +127,13 @@ func (j *Journal) Ingest(ctx context.Context, b Binding, p FeedPage) (Checkpoint
 			return err
 		}
 		var prior string
-		var recorded []byte
-		err = tx.QueryRowContext(ctx, "SELECT cursor_id,item_count,previous_cursor_id,page_digest FROM dot_connector_feed_cursors WHERE "+scopeWhere, args...).Scan(&c.Cursor, &c.Count, &prior, &recorded)
+		var recorded, pending []byte
+		err = tx.QueryRowContext(ctx, "SELECT cursor_id,item_count,previous_cursor_id,page_digest,pending_page_digest FROM dot_connector_feed_cursors WHERE "+scopeWhere, args...).Scan(&c.Cursor, &c.Count, &prior, &recorded, &pending)
 		if err != nil {
 			return err
 		}
 		if len(p.Items) == 0 {
-			if p.After != c.Cursor {
+			if p.After != c.Cursor || len(pending) != 0 {
 				return ErrGap
 			}
 			return nil
@@ -90,6 +146,9 @@ func (j *Journal) Ingest(ctx context.Context, b Binding, p FeedPage) (Checkpoint
 		}
 		if p.After != c.Cursor {
 			return ErrGap
+		}
+		if !bytes.Equal(pending, digest[:]) {
+			return ErrEvidence
 		}
 		if c.Count > maxSeenItems-len(p.Items) {
 			return ErrFeedLimit
@@ -107,7 +166,7 @@ func (j *Journal) Ingest(ctx context.Context, b Binding, p FeedPage) (Checkpoint
 				return ErrGap
 			}
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE dot_connector_feed_cursors SET cursor_id=$9,previous_cursor_id=$10,page_digest=$11,item_count=$12,updated_at=NOW() WHERE "+scopeWhere, append(b.Scope.args(), p.Next, p.After, digest[:], c.Count+len(p.Items))...)
+		_, err = tx.ExecContext(ctx, "UPDATE dot_connector_feed_cursors SET cursor_id=$9,previous_cursor_id=$10,page_digest=$11,item_count=$12,pending_page_digest=NULL,updated_at=NOW() WHERE "+scopeWhere, append(b.Scope.args(), p.Next, p.After, digest[:], c.Count+len(p.Items))...)
 		if err != nil {
 			return err
 		}

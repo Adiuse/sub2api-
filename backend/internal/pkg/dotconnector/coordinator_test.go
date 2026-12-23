@@ -218,3 +218,43 @@ func TestCoordinatorUnknownAfterRevocation(t *testing.T) {
 		t.Fatalf("stale observation returned: %+v %v", rec, err)
 	}
 }
+
+// A revocation racing between the final resolver check and ledger commit
+// must not expose accepted/terminal metadata through the old binding.
+type revokeOnObserveLedger struct {
+	Ledger
+	resolve *testResolver
+}
+
+func (l *revokeOnObserveLedger) Observe(ctx context.Context, s Scope, id string, obs Observation) (Record, error) {
+	result, err := l.Ledger.Observe(ctx, s, id, obs)
+	l.resolve.deny = true
+	return result, err
+}
+func TestCoordinatorRevocationAtCommit(t *testing.T) {
+	b := fixtureBinding()
+	r := &testResolver{binding: b}
+	memory := &memoryLedger{r: map[string]Record{}}
+	tr := &testTransport{
+		send: func(b Binding, id string) (SendReceipt, error) {
+			return SendReceipt{Scope: b.Scope, Generation: b.Generation, RequestID: id, MessageID: "m"}, nil
+		},
+		read: func(b Binding, rec Record) (Snapshot, error) {
+			return Snapshot{Scope: b.Scope, Generation: b.Generation, RequestID: rec.RequestID, MessageID: rec.MessageID, State: Completed, EvidenceRef: "result"}, nil
+		},
+	}
+	c, _ := NewCoordinator(r, &revokeOnObserveLedger{Ledger: memory, resolve: r}, tr)
+	got, err := c.Submit(context.Background(), fixtureTarget(b), "request", "synthetic")
+	if !errors.Is(err, ErrUncertain) || got.State != Unknown || got.MessageID != "" || tr.sends.Load() != 1 {
+		t.Fatal(got, err)
+	}
+	r.deny = false
+	got, err = c.Submit(context.Background(), fixtureTarget(b), "request", "synthetic")
+	if err != nil || got.State != Accepted || tr.sends.Load() != 1 {
+		t.Fatal(got, err)
+	}
+	got, err = c.Refresh(context.Background(), fixtureTarget(b), "request")
+	if !errors.Is(err, ErrScope) || got.MessageID != "" || got.EvidenceRef != "" {
+		t.Fatal(got, err)
+	}
+}

@@ -86,3 +86,54 @@ node smoke.mjs default YOUR_DOT_ID --audit
 - OpenCode Node: ۹ آزمون PASS (SDK واقعی و loopback، تایپ قرارداد، خطاهای ثابت، audit CLI و عدم fallback)؛ Typecheck PASS.
 - Chromium: ۲ آزمون مستقل روی expression واقعی تولیدشده توسط Go و page fixture PASS، شامل composer نامرئی/inert/disabled و عدم نشت محتوا. درخواست‌های خارج fixture مسدود شدند.
 - بررسی استاتیک دوباره و `git diff --check` موفق؛ Build جامع، Frontend کامل، دیتابیس واقعی، upstream/حساب Plus و OpenCode CLI زنده اجرا نشده‌اند. هیچ تست fixture معادل پذیرش Dot واقعی نیست.
+
+## ۶. دور تکمیل استاتیک مستقل از حساب واقعی
+
+مبنای دور: `32751969250f574b869c5fb5869988b9ea44c66b`. به درخواست مالک، نخست تمام نقص‌های قابل بازتولید در لایهٔ داخلی بررسی شدند؛ نه اجرای حساب واقعی، نه استفاده از endpoint خصوصی و نه تغییر روش احراز هویت.
+
+### یافته‌ها و اصلاحات قابل بازتولید
+
+| یافته | مثال نقض / علت | اصلاح و شاهد |
+|---|---|---|
+| حذف journal در re-pair | `BrowserAgentService.Revoke` ردیف agent را حذف می‌کند؛ FK آبشاری journal را حذف می‌کرد و request قبلی دوباره قابل Reserve بود | migration 265 و تریگر تراکنشی guard: کلید پایدار account/Dot/room/request، hold حالت مبهم و receipt یکتا حتی بعد از re-pair. بدون متن، hash محتوا، فایل یا credential. حذف حساب، guard را نیز حذف می‌کند. خواندن نتیجهٔ agent قبلی از scope جدید ممنوع است. `TestJournalPostgres` آزمون re-pair واقعی DB، receipt قبلی، hold قدیمی، اتاق مستقل، rollback، backfill 264 و حذف حساب |
+| جلو افتادن checkpoint از تحویل | cursor قبلاً با Ingest جلو می‌رفت، حتی اگر مصرف‌کننده پیام را نگرفته بود | migration 266، `PreparePage` و `AcknowledgePage`: ثبت HMAC صفحهٔ pending بدون متن، رد صفحهٔ تغییرکرده/شناسه تکراری، cursor و seen فقط بعد از ack پایدار همبسته به همان scope/generation/digest. تکرار دقیق pending قابل بازیابی پس از reconnect؛ صفحهٔ قبلاً commit‌شده redeliver نمی‌شود. `Coordinator.DeliverPage` و `FeedConsumer` قرارداد داخلی هستند. `TestDeliveryOnlyAfterDurableCorrelatedAck` و `TestJournalPostgres` |
+| حذف مجوز در فاصلهٔ ثبت نهایی | post-commit recheck وجود نداشت؛ نتیجهٔ قدیمی می‌توانست پس از rebind/revoke به caller بازگردد | `coordinator.go`: بازبینی بعد از Observe در Submit/Refresh، خروجی Submit مبهم و بدون receipt/task قبلی، Refresh رد scope. `TestCoordinatorRevocationAtCommit` |
+| قبول receipt نامعتبر در کلاینت محلی | regex JS می‌توانست newline پایانی را قبول کند؛ ۲۰۰ unknown در Submit یا ۲۰۲ accepted و evidence غیرنهایی پذیرفته می‌شد | `client.mjs`: ID دقیق، محدودیت int64، رابطهٔ state/message/task/evidence و کد HTTP؛ عدم retry. تست `job response cannot turn uncertain or uncorrelated metadata into a receipt` |
+
+### قرارداد بازیابی و حریم داده
+
+- `PreparePage` و `AcknowledgePage` در همان lock و scope جدول native binding انجام می‌شوند. فقط HMAC دقیق، متادیتای cursor و شناسه‌ها ذخیره می‌شوند. digest سازگار با checkpoint قبلی v1 است؛ generation جداگانه بررسی می‌شود.
+- گارانتی مصرف‌کننده: تحویل حداقل یک‌بار در صورت crash پیش از ack، به شرط feed قابل تکرار و مصرف‌کنندهٔ idempotent (scope + digest و item ID). **Exactly-once** برای سرویس خارجی ادعا نمی‌شود؛ ack معتبر تنها از مصرف‌کنندهٔ مورد اعتماد، نه ورودی مدل یا JSON عمومی.
+- tombstone های dispatch حاوی شناسه‌های غیرمحتوایی و پرچم unresolved هستند. برای re-pair، request ID یا receipt قبلی پذیرفته نمی‌شود و hold نامعلوم به‌صورت خودکار منقضی یا حذف نمی‌شود. به محض حذف واقعی account، FK دادهٔ guard را حذف می‌کند. اگر دادهٔ قبلی متناقض باشد، migration fail-closed است؛ پاکسازی خودکار یا force resend تعریف نشده. رفع hold قدیمی بدون شاهد مجاز همچنان نیازمند فرآیند تطبیق مالک است.
+- guard و checkpoint تنها زیرساخت داخلی هستند. هیچ مسیر عمومی submit، history، فایل یا approval جدیدی mount نشده و هیچ schema خصوصی upstream حدس زده نشده است.
+
+### تعیین بخش‌های استاتیک و وابسته به قرارداد زنده در هر ۱۶ معیار
+
+| # | بخش تکمیل/تقویت شدهٔ مستقل | بخش باقی‌مانده که به مسیر واقعی وابسته است |
+|---|---|---|
+|۱| اعتبارسنجی ID و allowlist مالک، targets | discovery حقیقی از upstream |
+|۲| scope، pin، eligibility، lease و کنترل generation در DB/HTTP/WSS | احراز مالک، Dot و room واقعی |
+|۳| probe composer و جلوگیری از draft/interaction unsafe | Send و receipt معتبر؛ بدون حدس room نمی‌توان Send را فعال کرد |
+|۴| قرارداد send، intent قبل از write، guard re-pair و عدم retry مبهم | transport مستقیم مجاز و guard مالک در مسیر dispatch واقعی |
+|۵| گروه‌بندی چند بخش بر پایه reply-to صریح | استخراج شناسه/parent واقعی و تحویل |
+|۶| validation صفحه و checkpoint دو مرحله‌ای، digest و dedup | صفحه‌بندی واقعی feed |
+|۷| سه ابزار خواندنی ثبت‌شده، client contract کارها و validation | ابزارهای عملیاتی submit/history/events/result بعد از transport/guard |
+|۸| WSS بومی با scope محدود برای probe؛ قرارداد FeedConsumer | قرارداد رویداد upstream، subscription و مصرف‌کننده عملیاتی |
+|۹| pending durable و ack، replay، رد gap و صفحه تغییرکرده | backfill قابل تکرار واقعی؛ اثبات idempotency مصرف‌کننده خارجی |
+|۱۰| reserve اتمیک، guard مستقل از agent، rejection receipt تکراری، re-pair tested | اتصال gate به dispatch واقعی و reconciliation مجاز hold |
+|۱۱| submit/status/refresh مجزا، timeout و task ID دیرهنگام | اجرای طولانی واقعی و scheduler/worker مبتنی بر منبع معتبر |
+|۱۲| state monotone و recheck بعد از commit، عدم extrapolate | وضعیت واقعی upstream و شواهد terminal |
+|۱۳| evidence ref و reply grouping/ack | محتوای نتیجه واقعی و مجوز تحویل |
+|۱۴| شناسه opaque معتبر و محدود، بدون URL فایل | API/نوع فایل/عمر URL/مالکیت واقعی؛ upload/download پیش از این قرارداد طراحی حدسی نمی‌شود |
+|۱۵| guard تزریقی و deny در نبود اجازه، عدم auto-approval | شناسه درخواست تأیید، نمایش تصمیم واقعی مالک و receipt؛ هیچ endpoint تصمیم ساختگی |
+|۱۶| خطای ثابت، timeout/cooldown، سیاست retry محدود، هدایت خطا امن | اجرای hold و retry رویدادهای واقعی، پذیرش end-to-end |
+
+**نتیجهٔ پذیرش واقعی تغییر نکرد:** ۱۳ FAIL، ۳ EVIDENCE GAP، ۰ live PASS. آزمون داخلی PostgreSQL این دور پاس شده اما نمی‌تواند وضعیت منبع ChatGPT را اثبات کند. همهٔ عملیات وابسته به قرارداد زنده، تا احراز آن مسدود می‌مانند. این ماتریس بخش‌های مستقل موجود را از کار نیازمند مشاهدهٔ واقعی تفکیک می‌کند؛ ادعای تکمیل نهایی همهٔ ۱۶ قابلیت نیست.
+
+### نتایج آزمون بدون حساب واقعی
+
+- PostgreSQL 17.12 واقعی در schema ساختگی روی TCP loopback، migrationهای 258/259/262/263/264 سپس upgrade 265/266 با journal و checkpoint قدیمی. `TestJournalPostgres` PASS: ۱۲ reserve و ۱۲ page رقابتی، restart، cross-account/room، lost ack، stale generation، re-pair، guard، duplicate receipt و account cascade. PostgreSQL آزمایشی فقط در مدت اجرای تست فعال بود.
+- Go 1.27.5: آزمون همهٔ بسته‌های dotidentity، dotconnector، chatgptbrowseragent PASS؛ Race با DSN محلی برای dotidentity و dotconnector PASS؛ تست هدفمند چهاربستهٔ Agent/service/handler/routes PASS. همهٔ داده‌ها synthetic.
+- Node: ۱۰/۱۰ PASS، Typecheck PASS؛ اجرای واقعی OpenCode CLI، ChatGPT، frontend/build جامع و deployment حساب کاربر انجام نشد.
+- هیچ تغییری در main، PR دیگر، حساب واقعی، limits یا احراز هویت ایجاد نشده؛ PR7 Draft می‌ماند.
+- `go vet ./internal/pkg/dotconnector` PASS؛ Build باینری Linux `./cmd/chatgpt-browser-agent` با Go 1.27.5 PASS. باینری اجرا یا به حساب متصل نشد.

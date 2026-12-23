@@ -72,14 +72,18 @@ func TestJournalPostgres(t *testing.T) {
 		}
 	}
 	exec(`CREATE TABLE users(id bigint PRIMARY KEY); CREATE TABLE accounts(id bigint PRIMARY KEY); INSERT INTO users VALUES (2),(3); INSERT INTO accounts VALUES (1),(2);`)
-	for _, name := range []string{"258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql", "263_dot_connector_feed.sql", "264_dot_connector_compound_id.sql"} {
-		p := filepath.Join("..", "..", "..", "migrations", name)
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
+	apply := func(names ...string) {
+		t.Helper()
+		for _, name := range names {
+			p := filepath.Join("..", "..", "..", "migrations", name)
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec(string(b))
 		}
-		exec(string(b))
 	}
+	apply("258_chatgpt_browser_agents.sql", "259_browser_agent_state.sql", "262_dot_connector_journal.sql", "263_dot_connector_feed.sql", "264_dot_connector_compound_id.sql")
 	s := testScope()
 	insert := func(s Scope) {
 		exec(`INSERT INTO chatgpt_browser_agents(id,account_id,created_by_admin_id,profile_id,device_id,device_public_key,device_token_hash,status,chatgpt_user_id_hash,identity_key_version,identity_confirmed_at,lease_expires_at) VALUES($1,$2,$3,$4,'synthetic',decode('01','hex'),$5,'active',$5,$6,NOW(),NOW()+INTERVAL '1 hour')`, s.args()[:6]...)
@@ -91,6 +95,32 @@ func TestJournalPostgres(t *testing.T) {
 	other.AgentID = "22222222-2222-4333-8444-555555555555"
 	other.IdentityHash = [32]byte{2}
 	insert(other)
+	// Upgrade an existing 264 database, including accepted/unknown rows and
+	// the v1 feed digest. No metadata is discarded by the new migrations.
+	legacyBinding := fixtureBinding()
+	legacyBinding.Scope.RoomID = "legacy-room"
+	legacy := legacyBinding.Scope
+	legacyDigest := testDigest(t, "legacy")
+	exec(`INSERT INTO dot_connector_journal(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,request_id,payload_digest,state,message_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-accepted',$9,'accepted','legacy-receipt')`, append(legacy.args(), legacyDigest[:])...)
+	exec(`INSERT INTO dot_connector_journal(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,request_id,payload_digest,state)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-unknown',$9,'unknown')`, append(legacy.args(), legacyDigest[:])...)
+	legacyPage := testPage(legacyBinding, "", false, FeedItem{ID: "legacy-item", Role: Dot, Text: "synthetic"})
+	descLegacy, err := DescribePage(legacyBinding, legacyPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO dot_connector_feed_cursors(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,cursor_id,item_count,page_digest)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item',1,$9)`, append(legacy.args(), descLegacy.Digest[:])...)
+	exec(`INSERT INTO dot_connector_feed_seen(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,item_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,'legacy-item')`, legacy.args()...)
+	apply("265_dot_connector_dispatch_guard.sql", "266_dot_connector_pending_feed_page.sql")
+	if cp, already, err := NewJournal(db).PreparePage(ctx, legacyBinding, legacyPage); err != nil || !already || cp.Count != 1 {
+		t.Fatal("legacy feed replay", cp, already, err)
+	}
+	if _, _, err := NewJournal(db).Reserve(ctx, legacy, "legacy-new", legacyDigest); !errors.Is(err, ErrBusy) {
+		t.Fatal("migration lost unresolved hold", err)
+	}
 	// A forged account paired with a valid agent must fail at the DB boundary too.
 	if _, err := db.ExecContext(ctx, `INSERT INTO dot_connector_journal(agent_id,account_id,admin_id,profile_id,identity_hash,identity_key_version,dot_id,room_id,request_id,payload_digest) VALUES($1,2,$2,$3,$4,$5,$6,$7,'forged',decode(repeat('01',32),'hex'))`, s.AgentID, s.AdminID, s.ProfileID, s.IdentityHash[:], s.IdentityKeyVersion, s.DotID, s.RoomID); err == nil {
 		t.Fatal("database admitted forged binding")
@@ -175,6 +205,47 @@ func TestJournalPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := fixtureBinding()
+	// A staged page may survive a lost consumer ack and process restart,
+	// but must not advance, accept changed data, or accept an old generation.
+	ackBinding := b
+	ackBinding.Scope.RoomID = "ack-room"
+	pending := testPage(ackBinding, "", false, FeedItem{ID: "first", Role: Dot, Text: "synthetic"})
+	desc, err := DescribePage(ackBinding, pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := PageAcknowledgement{Page: desc, Durable: true}
+	if _, _, err := j.AcknowledgePage(ctx, ackBinding, pending, ack); !errors.Is(err, ErrEvidence) {
+		t.Fatal("unprepared ack", err)
+	}
+	if cp, already, err := j.PreparePage(ctx, ackBinding, pending); err != nil || already || cp.Count != 0 {
+		t.Fatal("prepare", cp, already, err)
+	}
+	if cp, err := j.Checkpoint(ctx, ackBinding); err != nil || cp.Count != 0 {
+		t.Fatal("advanced without ack", cp, err)
+	}
+	changed := testPage(ackBinding, "", false, FeedItem{ID: "first", Role: Dot, Text: "different"})
+	if _, _, err := j.PreparePage(ctx, ackBinding, changed); !errors.Is(err, ErrEvidence) {
+		t.Fatal("changed pending page", err)
+	}
+	if _, _, err := j.AcknowledgePage(ctx, ackBinding, pending, PageAcknowledgement{Page: desc}); !errors.Is(err, ErrEvidence) {
+		t.Fatal("non-durable ack", err)
+	}
+	db.Close()
+	db = open()
+	j = NewJournal(db)
+	ackBinding.Generation = "generation2"
+	pending.Generation = ackBinding.Generation
+	newDesc, err := DescribePage(ackBinding, pending)
+	if err != nil || newDesc.Digest != desc.Digest {
+		t.Fatal("generation changed stable digest", err)
+	}
+	if _, _, err := j.AcknowledgePage(ctx, ackBinding, pending, ack); !errors.Is(err, ErrEvidence) {
+		t.Fatal("stale ack", err)
+	}
+	if cp, fresh, err := testConsume(ctx, j, ackBinding, pending); err != nil || !fresh || cp.Count != 1 {
+		t.Fatal("restart ack", cp, fresh, err)
+	}
 	// 12 racing copies of one page are committed once. Cursor and dedup
 	// are durable and share the native account binding.
 	p1 := testPage(b, "", true, FeedItem{ID: "owner-1", Role: Owner}, FeedItem{ID: "reply-1", Role: Dot, ReplyTo: "owner-1", Text: "part 1"})
@@ -184,7 +255,7 @@ func TestJournalPostgres(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			checkpoint, fresh, err := j.Ingest(ctx, b, p1)
+			checkpoint, fresh, err := testConsume(ctx, j, b, p1)
 			if err != nil {
 				pageErrors <- err
 				return
@@ -207,7 +278,7 @@ func TestJournalPostgres(t *testing.T) {
 		t.Fatal("checkpoint replay not idempotent")
 	}
 	bad := testPage(b, "reply-1", false, FeedItem{ID: "new-part", Role: Dot}, FeedItem{ID: "owner-1", Role: Owner})
-	if _, _, err := j.Ingest(ctx, b, bad); !errors.Is(err, ErrGap) {
+	if _, _, err := testConsume(ctx, j, b, bad); !errors.Is(err, ErrGap) {
 		t.Fatal("previous message accepted", err)
 	}
 	cp, err := j.Checkpoint(ctx, b)
@@ -215,17 +286,17 @@ func TestJournalPostgres(t *testing.T) {
 		t.Fatal("partial cursor advance", cp, err)
 	}
 	p2 := testPage(b, "reply-1", false, FeedItem{ID: "new-part", Role: Dot, ReplyTo: "owner-1", Text: "part 2"})
-	if cp, fresh, err := j.Ingest(ctx, b, p2); err != nil || !fresh || cp.Count != 3 {
+	if cp, fresh, err := testConsume(ctx, j, b, p2); err != nil || !fresh || cp.Count != 3 {
 		t.Fatal("second page", cp, fresh, err)
 	}
 	db.Close()
 	db = open()
 	j = NewJournal(db)
-	if cp, fresh, err := j.Ingest(ctx, b, p2); err != nil || fresh || cp.Count != 3 {
+	if cp, fresh, err := testConsume(ctx, j, b, p2); err != nil || fresh || cp.Count != 3 {
 		t.Fatal("reconnect replay", cp, fresh, err)
 	}
 	p2.Items[0].Text = "changed"
-	if _, _, err := j.Ingest(ctx, b, p2); !errors.Is(err, ErrEvidence) {
+	if _, _, err := testConsume(ctx, j, b, p2); !errors.Is(err, ErrEvidence) {
 		t.Fatal("changed replay accepted", err)
 	}
 	bOther := b
@@ -270,7 +341,7 @@ func TestJournalPostgres(t *testing.T) {
 	}
 	maxBinding := b
 	maxBinding.Scope = maxDot
-	if cp, fresh, err := j.Ingest(ctx, maxBinding, testPage(maxBinding, "", false, FeedItem{ID: "max-msg", Role: Owner})); err != nil || !fresh || cp.Count != 1 {
+	if cp, fresh, err := testConsume(ctx, j, maxBinding, testPage(maxBinding, "", false, FeedItem{ID: "max-msg", Role: Owner})); err != nil || !fresh || cp.Count != 1 {
 		t.Fatal("129-character compound Dot checkpoint", cp, fresh, err)
 	}
 	exec("UPDATE chatgpt_browser_agents SET lease_expires_at=NOW()-INTERVAL '1 second' WHERE account_id=1")
@@ -281,4 +352,60 @@ func TestJournalPostgres(t *testing.T) {
 	if _, err := j.Observe(ctx, s, "request-2", Observation{State: Unknown}); !errors.Is(err, ErrScope) {
 		t.Fatalf("revoked binding: %v", err)
 	}
+	// Re-pair creates a new native agent ID/profile; cascade removes the
+	// old journal, but must not authorize duplicate dispatch or unblock an
+	// unresolved send in the same room.
+	exec("DELETE FROM chatgpt_browser_agents WHERE account_id=1")
+	rebound := s
+	rebound.AgentID = "33333333-3333-4333-8444-555555555555"
+	rebound.ProfileID = "new-profile"
+	insert(rebound)
+	if _, err := j.Get(ctx, rebound, "request-1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("re-pair disclosed old journal: %v", err)
+	}
+	if _, _, err := j.Reserve(ctx, rebound, "request-1", digest); !errors.Is(err, ErrConflict) {
+		t.Fatalf("re-pair reused a completed request: %v", err)
+	}
+	if _, _, err := j.Reserve(ctx, rebound, "request-3", digest); !errors.Is(err, ErrBusy) {
+		t.Fatalf("re-pair cleared the unresolved hold: %v", err)
+	}
+	rebound.RoomID = "synthetic-job-room"
+	if _, fresh, err := j.Reserve(ctx, rebound, "new-job", digest); err != nil || !fresh {
+		t.Fatal("completed room prevented a new authorized request", fresh, err)
+	}
+	if _, err := j.Observe(ctx, rebound, "new-job", Observation{State: Accepted, MessageID: "job-message"}); err == nil {
+		t.Fatal("old receipt reused after re-pair")
+	}
+	if rec, err := j.Get(ctx, rebound, "new-job"); err != nil || rec.State != Intent {
+		t.Fatal("failed receipt reuse corrupted journal", rec, err)
+	}
+	rebound.RoomID = "unrelated-room"
+	if _, fresh, err := j.Reserve(ctx, rebound, "request-3", digest); err != nil || !fresh {
+		t.Fatalf("unrelated authorized room blocked: %v %v", fresh, err)
+	}
+	rebound.RoomID = "legacy-room"
+	if _, _, err := j.Reserve(ctx, rebound, "legacy-accepted", legacyDigest); !errors.Is(err, ErrConflict) {
+		t.Fatal("backfill did not survive re-pair", err)
+	}
+	if _, _, err := j.Reserve(ctx, rebound, "legacy-new", legacyDigest); !errors.Is(err, ErrBusy) {
+		t.Fatal("backfilled hold lost on re-pair", err)
+	}
+	exec("DELETE FROM accounts WHERE id=1")
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dot_connector_dispatch_guards WHERE account_id=1").Scan(&count); err != nil || count != 0 {
+		t.Fatal("account deletion retained guards", count, err)
+	}
+}
+
+// Synthetic consumer: returns only the exact durable page acknowledgement.
+func testConsume(ctx context.Context, j *Journal, b Binding, p FeedPage) (Checkpoint, bool, error) {
+	cp, already, err := j.PreparePage(ctx, b, p)
+	if err != nil || already {
+		return cp, false, err
+	}
+	delivery, err := DescribePage(b, p)
+	if err != nil {
+		return Checkpoint{}, false, err
+	}
+	return j.AcknowledgePage(ctx, b, p, PageAcknowledgement{Page: delivery, Durable: true})
 }

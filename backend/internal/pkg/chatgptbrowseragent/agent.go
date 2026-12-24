@@ -1104,7 +1104,24 @@ func (a *Agent) Close() error {
 			_ = a.cdp.Close()
 		}
 		if a.process != nil && a.process.Process != nil {
-			_ = a.process.Process.Kill()
+			// Browser.close may acknowledge before Chrome flushes its profile,
+			// or disconnect CDP before replying. Allow its process to exit before
+			// forcing termination. This also applies to failed startup and Ctrl+C.
+			if a.cdp != nil {
+				select {
+				case <-a.done:
+					a.releaseProfileLock()
+					return
+				case <-time.After(5 * time.Second):
+				}
+			}
+			select {
+			case <-a.done:
+				a.releaseProfileLock()
+				return
+			default:
+				_ = a.process.Process.Kill()
+			}
 			select {
 			case <-a.done:
 			case <-time.After(3 * time.Second):

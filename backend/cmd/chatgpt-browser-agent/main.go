@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -136,15 +137,41 @@ func main() {
 // The owner interacts with the genuine visible browser. No automatic
 // login, challenge handling, or account verification occurs at this prompt.
 func confirmManualLogin(ctx context.Context) error {
-	fmt.Fprintln(os.Stderr, "One login window is open. Complete sign-in manually in that window. When finished, press Enter here (Ctrl+C to cancel).")
+	return waitForExplicitLoginConfirmation(ctx, os.Stdin, os.Stderr)
+}
+
+// A newline left in the terminal input after hidden code entry must not
+// count as deliberate confirmation of completed sign-in.
+func waitForExplicitLoginConfirmation(ctx context.Context, input io.Reader, output io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Fprintln(output, "One login window is open. Complete sign-in manually in that window. When finished, type READY and press Enter here (Ctrl+C to cancel).")
 	result := make(chan error, 1)
-	go func() { _, err := bufio.NewReader(os.Stdin).ReadString('\n'); result <- err }()
+	go func() {
+		reader := bufio.NewReader(input)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				result <- fmt.Errorf("manual login confirmation interrupted: %w", err)
+				return
+			}
+			if strings.TrimRight(line, "\r\n") == "READY" {
+				result <- nil
+				return
+			}
+			if ctx.Err() != nil {
+				result <- ctx.Err()
+				return
+			}
+		}
+	}()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-result:
 		if err != nil {
-			return fmt.Errorf("manual login confirmation interrupted: %w", err)
+			return err
 		}
 		return ctx.Err()
 	}

@@ -139,6 +139,13 @@ type Agent struct {
 }
 
 func Start(ctx context.Context, config Config) (*Agent, error) {
+	return startBrowser(ctx, config, true)
+}
+
+// A login-only start opens the visible browser without creating or
+// navigating a second page. The caller must explicitly begin background
+// processing after the owner has finished interacting with the browser.
+func startBrowser(ctx context.Context, config Config, background bool) (*Agent, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -244,16 +251,36 @@ func Start(ctx context.Context, config Config) (*Agent, error) {
 	if err != nil {
 		return fail(err)
 	}
-	a.visibleSession, err = a.createPageTarget(startupCtx, false)
-	if err != nil {
+	if err := a.initializePageTargets(startupCtx, background); err != nil {
 		return fail(err)
 	}
-	a.hiddenSession, err = a.createPageTarget(startupCtx, true)
-	if err != nil {
-		return fail(err)
-	}
-	go a.dispatchEvents()
 	return a, nil
+}
+
+func (a *Agent) initializePageTargets(ctx context.Context, background bool) error {
+	visible, err := a.createPageTarget(ctx, false)
+	if err != nil {
+		return err
+	}
+	a.visibleSession = visible
+	if background {
+		return a.startBackground(ctx)
+	}
+	return nil
+}
+
+// Called once, before remote operations/events are started.
+func (a *Agent) startBackground(ctx context.Context) error {
+	if a.hiddenSession != "" {
+		return nil
+	}
+	session, err := a.createPageTarget(ctx, true)
+	if err != nil {
+		return err
+	}
+	a.hiddenSession = session
+	go a.dispatchEvents()
+	return nil
 }
 
 func normalizeConfig(config Config) (Config, error) {
@@ -456,10 +483,36 @@ func (a *Agent) createPageTarget(ctx context.Context, hidden bool) (string, erro
 	var target struct {
 		TargetID string `json:"targetId"`
 	}
-	if err := a.cdp.command(ctx, "", "Target.createTarget", map[string]any{
-		"url": "about:blank", "newWindow": hidden,
-	}, &target); err != nil {
-		return "", fmt.Errorf("create browser page target: %w", err)
+	// The launcher already opens about:blank. Reuse its unique page
+	// instead of making a redundant login tab. Never close or adopt an
+	// arbitrary existing page when the initial target is ambiguous.
+	if !hidden {
+		var existing struct {
+			TargetInfos []struct {
+				TargetID string `json:"targetId"`
+				Type     string `json:"type"`
+				URL      string `json:"url"`
+				Attached bool   `json:"attached"`
+			} `json:"targetInfos"`
+		}
+		if err := a.cdp.command(ctx, "", "Target.getTargets", map[string]any{}, &existing); err == nil {
+			for _, info := range existing.TargetInfos {
+				if info.Type == "page" && info.URL == "about:blank" && !info.Attached && info.TargetID != "" {
+					if target.TargetID != "" {
+						target.TargetID = ""
+						break
+					}
+					target.TargetID = info.TargetID
+				}
+			}
+		}
+	}
+	if target.TargetID == "" {
+		if err := a.cdp.command(ctx, "", "Target.createTarget", map[string]any{
+			"url": "about:blank", "newWindow": hidden,
+		}, &target); err != nil {
+			return "", fmt.Errorf("create browser page target: %w", err)
+		}
 	}
 	var attached struct {
 		SessionID string `json:"sessionId"`

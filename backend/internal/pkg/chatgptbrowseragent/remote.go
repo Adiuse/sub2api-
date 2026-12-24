@@ -44,6 +44,10 @@ type RemoteConfig struct {
 	ReconnectMax           time.Duration
 	ReconnectFailureBudget int
 	ReconnectCooldown      time.Duration
+	// OwnerLoginReady is an optional interactive confirmation during initial
+	// pairing. It is not proof of identity; the normal binding handshake
+	// and administrator confirmation still follow.
+	OwnerLoginReady func(context.Context) error
 }
 
 type remoteCredential struct {
@@ -115,7 +119,8 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 		}
 	}
 	for {
-		agent, err := Start(ctx, config)
+		manualLogin := remote.PairingCode != "" && remote.OwnerLoginReady != nil
+		agent, err := startBrowser(ctx, config, !manualLogin)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -123,6 +128,22 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			return err
 		}
 		log.Printf("profile %s browser started", agent.config.Profile)
+		if manualLogin {
+			if err := waitForOwnerLogin(ctx, agent.done, remote.OwnerLoginReady); err != nil {
+				_ = agent.Close()
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			backgroundCtx, cancel := context.WithTimeout(ctx, agent.config.StartupTimeout)
+			err := agent.startBackground(backgroundCtx)
+			cancel()
+			if err != nil {
+				_ = agent.Close()
+				return err
+			}
+		}
 		var credential remoteCredential
 		hasCredential := false
 		if remote.PairingCode != "" {
@@ -165,6 +186,40 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			continue
 		}
 		return runErr
+	}
+}
+
+// Wait only for explicit owner interaction; never treat keypress as proof of
+// authentication or attempt to handle a website challenge. A canceled login
+// cannot launch a background target or begin pairing.
+func waitForOwnerLogin(ctx context.Context, browserDone <-chan struct{}, confirm func(context.Context) error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-browserDone:
+		return errRemoteBrowserExited
+	default:
+	}
+	loginCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- confirm(loginCtx) }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-browserDone:
+		return errRemoteBrowserExited
+	case err := <-result:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-browserDone:
+			return errRemoteBrowserExited
+		default:
+		}
+		return err
 	}
 }
 

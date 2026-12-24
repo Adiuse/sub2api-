@@ -37,7 +37,7 @@ For Gateway pairing, create a pairing intent in Admin UI, then run the command s
   --pairing-code-prompt
 ```
 
-The Agent prompts for the pairing code without echoing it. Use an interactive terminal. The CLI then opens the dedicated ChatGPT profile; sign in directly at `chatgpt.com`. Keep the Agent process and its background browser page running.
+The Agent prompts for the pairing code without echoing it. Use an interactive terminal. During initial interactive pairing the CLI opens only its visible login window; complete sign-in and any website challenge manually at `chatgpt.com`, then press Enter in the terminal at the owner-confirmation prompt. Only after that explicit action does the Agent create its separate minimized processing window and commence pairing. The prompt is not identity verification: the existing Gateway binding and administrator confirmation still apply. Ctrl+C or closing the browser cancels the unsent pairing attempt. Keep the Agent process and its background browser page running once paired. Local-only profile mode (no Gateway URL) does not create a processing window. The pairing lifetime starts when the Admin issues the code, not when Enter is pressed.
 
 Supported browser values are `chrome`, `chromium`, and `edge`. Profile names are limited to lowercase letters, digits, underscores, and hyphens. Native launch paths are defined for Linux, Windows and macOS. Platform acceptance is pending.
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -98,6 +99,10 @@ func main() {
 	}
 
 	if gatewayURL != "" {
+		var ownerLoginReady func(context.Context) error
+		if pairingCode != "" && term.IsTerminal(int(os.Stdin.Fd())) {
+			ownerLoginReady = confirmManualLogin
+		}
 		err := chatgptbrowseragent.RunRemoteProfiles(ctx, config, profiles, chatgptbrowseragent.RemoteConfig{
 			IdleTimeout:            *idle,
 			ControlDir:             *controls,
@@ -108,6 +113,7 @@ func main() {
 			ReconnectMax:           *reconnectMax,
 			ReconnectFailureBudget: *reconnectBudget,
 			ReconnectCooldown:      *reconnectCooldown,
+			OwnerLoginReady:        ownerLoginReady,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ChatGPT Browser Agent stopped:", err)
@@ -124,5 +130,22 @@ func main() {
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ChatGPT Browser Agent stopped:", err)
 		os.Exit(1)
+	}
+}
+
+// The owner interacts with the genuine visible browser. No automatic
+// login, challenge handling, or account verification occurs at this prompt.
+func confirmManualLogin(ctx context.Context) error {
+	fmt.Fprintln(os.Stderr, "One login window is open. Complete sign-in manually in that window. When finished, press Enter here (Ctrl+C to cancel).")
+	result := make(chan error, 1)
+	go func() { _, err := bufio.NewReader(os.Stdin).ReadString('\n'); result <- err }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-result:
+		if err != nil {
+			return fmt.Errorf("manual login confirmation interrupted: %w", err)
+		}
+		return ctx.Err()
 	}
 }

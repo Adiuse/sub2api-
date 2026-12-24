@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -629,6 +630,7 @@ func TestFrontendServer_Middleware(t *testing.T) {
 			"/models",
 			"/v1/models",
 			"/v1beta/chat",
+			"/browser-agent/connect",
 			"/backend-api/codex/responses",
 			"/backend-api/codex/responses/compact",
 			"/antigravity/test",
@@ -931,6 +933,7 @@ func TestServeEmbeddedFrontend(t *testing.T) {
 			"/models",
 			"/v1/models",
 			"/v1beta/chat",
+			"/browser-agent/connect",
 			"/backend-api/codex/responses",
 			"/backend-api/codex/responses/compact",
 			"/antigravity/test",
@@ -1059,5 +1062,62 @@ func BenchmarkFrontendServerServeIndexHTML(b *testing.B) {
 		c.Set(middleware.CSPNonceKey, "test-nonce")
 
 		server.serveIndexHTML(c)
+	}
+}
+
+// The production binary installs an embedded SPA middleware before registering
+// Gateway routes. A real WebSocket handshake must reach the registered route,
+// not return HTML with an apparently successful HTTP 200.
+func TestBrowserAgentWebSocketThroughEmbeddedFrontend(t *testing.T) {
+	modern, err := NewFrontendServer(&mockSettingsProvider{settings: map[string]string{"test": "value"}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name       string
+		middleware gin.HandlerFunc
+	}{
+		{"settings_injection", modern.Middleware()},
+		{"legacy", ServeEmbeddedFrontend()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.Use(tc.middleware)
+			router.GET("/browser-agent/connect", func(c *gin.Context) {
+				u := websocket.Upgrader{}
+				conn, err := u.Upgrade(c.Writer, c.Request, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_ = conn.WriteMessage(websocket.TextMessage, []byte("synthetic handshake"))
+			})
+			s := httptest.NewServer(router)
+			defer s.Close()
+			conn, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(s.URL, "http")+"/browser-agent/connect", nil)
+			if response != nil && response.Body != nil {
+				defer func() { _ = response.Body.Close() }()
+			}
+			if err != nil {
+				if response != nil {
+					t.Fatalf("upgrade intercepted: HTTP %d (%s): %v", response.StatusCode, response.Header.Get("Content-Type"), err)
+				}
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
+			_, msg, err := conn.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, "synthetic handshake", string(msg))
+			// A plain HTTP request must reach the upgrade handler too; it
+			// should not be disguised as an index page.
+			invalid := httptest.NewRecorder()
+			router.ServeHTTP(invalid, httptest.NewRequest(http.MethodGet, "/browser-agent/connect", nil))
+			require.Equal(t, http.StatusBadRequest, invalid.Code)
+			require.NotContains(t, invalid.Header().Get("Content-Type"), "text/html")
+			// A nearby normal SPA page still serves HTML.
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/browser-agent-settings", nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Contains(t, w.Header().Get("Content-Type"), "text/html")
+		})
 	}
 }

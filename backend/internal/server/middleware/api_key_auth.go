@@ -364,6 +364,10 @@ func browserAgentRouteAllowed(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/v1/models":
 		return c.Request.Method == http.MethodGet
+	case "/v1/sub2api/dot/targets":
+		return c.Request.Method == http.MethodGet
+	case "/v1/sub2api/dot/probe":
+		return c.Request.Method == http.MethodPost
 	case "/v1/chat/completions", "/v1/responses":
 		return c.Request.Method == http.MethodPost
 	case "/v1/conversations", "/v1/conversations/:id", "/v1/conversations/:id/items",

@@ -89,6 +89,24 @@
         </template>
       </div>
 
+      <section v-if="probeScope !== null" class="space-y-2 rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+        <p class="font-semibold">{{ t('admin.accounts.chatgptBrowserAgent.dotProbeTitle') }}</p>
+        <p class="text-xs">{{ t('admin.accounts.chatgptBrowserAgent.dotProbeHint') }}</p>
+        <label class="block">
+          <span class="input-label">{{ t('admin.accounts.chatgptBrowserAgent.dotPageId') }}</span>
+          <input v-model.trim="dotId" class="input" maxlength="129" autocomplete="off" spellcheck="false"
+            placeholder="owner~dot" :disabled="probePending || revoking" />
+        </label>
+        <button type="button" class="btn btn-secondary" :disabled="!validDotId || probePending || revoking" @click="probeDotUI">
+          {{ probePending ? t('common.loading') : t('admin.accounts.chatgptBrowserAgent.dotProbeAction') }}
+        </button>
+        <div v-if="dotProbeResult" role="status" class="text-sm space-y-1">
+          <p>{{ t('admin.accounts.chatgptBrowserAgent.dotProbeReady') }}</p>
+          <p>{{ t(dotProbeResult.draft_present ? 'admin.accounts.chatgptBrowserAgent.dotProbeDraft' : 'admin.accounts.chatgptBrowserAgent.dotProbeEmpty') }}</p>
+          <p class="font-medium">{{ t('admin.accounts.chatgptBrowserAgent.dotProbeUnverified') }}</p>
+        </div>
+      </section>
+
       <div class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-primary" v-if="!status && !pairing" :disabled="!validProfile || creating || loading || revoking" @click="createPairing">
           {{ creating ? t('common.loading') : t('admin.accounts.chatgptBrowserAgent.createPairing') }}
@@ -121,7 +139,8 @@ import { adminAPI } from '@/api/admin'
 import type { Account } from '@/types'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { useAppStore } from '@/stores/app'
-import type { ChatGPTBrowserAgentPairing, ChatGPTBrowserAgentStatus } from '@/api/admin/accounts'
+import { dotProbeScope, validDotPageID, validDotProbeResult } from './dotProbeState'
+import type { ChatGPTBrowserAgentPairing, ChatGPTBrowserAgentStatus, DotUIProbeResult } from '@/api/admin/accounts'
 import { launchCommand, validLaunch } from './browserLaunch'
 import { readBrowserSelection } from './chatgptBrowserProfile'
 
@@ -139,6 +158,19 @@ const creating = ref(false)
 const confirming = ref(false)
 const revoking = ref(false)
 const copied = ref(false)
+const dotId = ref('')
+const probePending = ref(false)
+const dotProbeResult = ref<DotUIProbeResult | null>(null)
+const validDotId = computed(() => validDotPageID(dotId.value))
+const probeScope = computed(() => dotProbeScope(status.value))
+let probeEpoch = 0
+const invalidateProbe = () => {
+  probeEpoch++
+  probePending.value = false
+  dotProbeResult.value = null
+}
+watch(dotId, invalidateProbe, { flush: 'sync' })
+watch(probeScope, invalidateProbe, { flush: 'sync' })
 const origin = window.location.origin
 const fields = ['user_agent', 'locale', 'timezone', 'proxy'] as const
 const defaults = () => ({ user_agent: '', locale: '', timezone: '', proxy: '' })
@@ -172,6 +204,10 @@ const command = ref('')
 let revision = 0
 watch(() => [props.show, props.account?.id] as const, ([visible], _, onCleanup) => {
   revision++
+  probeEpoch++
+  dotId.value = ''
+  probePending.value = false
+  dotProbeResult.value = null
   loading.value = false
   status.value = null
   if (!visible || !props.account) return
@@ -229,6 +265,29 @@ async function createPairing() {
   }
 }
 
+async function probeDotUI() {
+  if (!props.account || probeScope.value === null || status.value?.account_id !== props.account.id || !validDotId.value || probePending.value || revoking.value) return
+  const accountId = props.account.id
+  const scope = probeScope.value
+  const target = dotId.value
+  const epoch = ++probeEpoch
+  probePending.value = true
+  dotProbeResult.value = null
+  try {
+    const result = await adminAPI.accounts.probeBrowserAgentDotUI(accountId, target)
+    if (probeEpoch !== epoch || !props.show || props.account?.id !== accountId || probeScope.value !== scope || dotId.value !== target) return
+    if (!validDotProbeResult(result, target)) {
+      appStore.showError(t('admin.accounts.chatgptBrowserAgent.dotProbeInvalid'))
+      return
+    }
+    dotProbeResult.value = result
+  } catch (error) {
+    if (probeEpoch === epoch && props.show && props.account?.id === accountId) appStore.showError(extractApiErrorMessage(error))
+  } finally {
+    if (probeEpoch === epoch) probePending.value = false
+  }
+}
+
 async function confirmIdentity() {
   if (!props.account || !status.value?.identity_fingerprint) return
   confirming.value = true
@@ -247,6 +306,9 @@ async function confirmIdentity() {
 async function revoke() {
   if (!props.account || !window.confirm(t('admin.accounts.chatgptBrowserAgent.revokeConfirm'))) return
   revision++
+  probeEpoch++
+  probePending.value = false
+  dotProbeResult.value = null
   loading.value = false
   revoking.value = true
   try {

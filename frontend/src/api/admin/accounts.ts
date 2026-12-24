@@ -1155,6 +1155,7 @@ type BrowserLaunch = import('@/components/admin/account/browserLaunch').LaunchSe
 
 export interface ChatGPTBrowserAgentStatus {
   local_tools_enabled?: boolean
+  dot_ui_probe_enabled?: boolean
   settings?: BrowserLaunch | null
   agent_id: string
   account_id: number
@@ -1194,6 +1195,20 @@ export async function getBrowserAgentStatus(id: number): Promise<{ connected: bo
   const { data } = await apiClient.get<{ connected: boolean; agent: ChatGPTBrowserAgentStatus | null }>(
     `/admin/accounts/${id}/browser-agent`
   )
+  return data
+}
+
+export interface DotUIProbeResult {
+  dot_id: string
+  page_ready: boolean
+  composer_available: boolean
+  draft_present: boolean
+  room_verified: false
+  delivery_verified: false
+}
+
+export async function probeBrowserAgentDotUI(id: number, dotId: string): Promise<DotUIProbeResult> {
+  const { data } = await apiClient.post<DotUIProbeResult>(`/admin/accounts/${id}/browser-agent/dot-ui/probe`, { dot_id: dotId }, { timeout: 45000 })
   return data
 }
 
@@ -1279,6 +1294,7 @@ export const accountsAPI = {
   createBrowserAgentPairing,
   getBrowserAgentStatus,
   confirmBrowserAgentIdentity,
+  probeBrowserAgentDotUI,
   revokeBrowserAgent
 }
 

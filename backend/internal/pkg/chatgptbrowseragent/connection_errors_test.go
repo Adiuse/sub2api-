@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,5 +126,26 @@ func TestReconnectPolicyFallbackAndJitter(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("backoff did not stop on cancellation")
+	}
+}
+
+func TestPairingDiagnosticsPreserveSafeReasonAndHTTPStatus(t *testing.T) {
+	private := "private-code-and-token"
+	for _, reason := range []string{ReasonPairingExpired, ReasonPairingInvalid, ReasonPairingLocked, ReasonPairingProfileMismatch, ReasonPairingSettingsMismatch, ReasonPairingProofInvalid, ReasonPairingClockMismatch, ReasonPairingSuperseded} {
+		err := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeCredentialRejected, Error: reason})
+		got := ClassifyConnectionError(fmt.Errorf("wrapped: %w", err), CodeRetryable)
+		if got.Code != CodeCredentialRejected || got.Reason != reason || !strings.Contains(got.Error(), reason) {
+			t.Fatalf("diagnostic lost: %v", got)
+		}
+	}
+	unsafe := remoteHandshakeError(remoteFrame{Type: "error", Protocol: BindingProtocol, ErrorCode: CodeUnknown, Error: private})
+	if strings.Contains(unsafe.Error(), private) {
+		t.Fatal("untrusted remote diagnostic leaked")
+	}
+	for _, status := range []int{400, 401, 403, 404, 426, 429, 503} {
+		got := ClassifyConnectionError(classifyDialError(&http.Response{StatusCode: status}, errors.New(private), time.Now()), CodeUnknown)
+		if got.HTTPStatus != status || got.Reason == "" || !strings.Contains(got.Error(), fmt.Sprint(status)) || strings.Contains(got.Error(), private) || got.Code == CodeCredentialRejected {
+			t.Fatalf("bad HTTP diagnostic: %v", got)
+		}
 	}
 }

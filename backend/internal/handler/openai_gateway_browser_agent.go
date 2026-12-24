@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -177,6 +178,64 @@ func (h *OpenAIGatewayHandler) CreateBrowserAgentPairing(c *gin.Context) {
 	})
 }
 
+// ProbeBrowserAgentDotUI is an explicit, opt-in administrator inspection.
+// It never sends ChatGPT content or exposes an arbitrary CDP command.
+func (h *OpenAIGatewayHandler) ProbeBrowserAgentDotUI(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if c.Request.URL.RawQuery != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
+		return
+	}
+	if !chatgptbrowseragent.DotUIProbeEnabled() {
+		c.JSON(http.StatusNotFound, gin.H{"error": "dot_ui_probe_disabled"})
+		return
+	}
+	agent := h.browserAgentService(c)
+	if agent == nil {
+		return
+	}
+	accountID, err := browserAgentAccountID(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_account"})
+		return
+	}
+	adminID, err := browserAgentAdminID(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	r := http.MaxBytesReader(c.Writer, c.Request.Body, 512)
+	defer func() { _ = r.Close() }()
+	if c.ContentType() != "application/json" {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "expected_json"})
+		return
+	}
+	body, err := io.ReadAll(r)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request"})
+		return
+	}
+	if _, err = chatgptbrowseragent.ValidateDotUIProbe(body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_dot_id"})
+		return
+	}
+	if agent.CheckDotAdminAccount(c.Request.Context(), accountID, adminID) != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
+		return
+	}
+	out, err := agent.ProbeDotUI(c.Request.Context(), accountID, adminID, body)
+	if err != nil {
+		writeDotProbeError(c, err)
+		return
+	}
+	if agent.CheckDotAdminAccount(c.Request.Context(), accountID, adminID) != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "dot_binding_unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, out)
+}
+
 func (h *OpenAIGatewayHandler) GetBrowserAgentStatus(c *gin.Context) {
 	agent := h.browserAgentService(c)
 	if agent == nil {
@@ -209,6 +268,7 @@ func (h *OpenAIGatewayHandler) GetBrowserAgentStatus(c *gin.Context) {
 			}
 		}
 	}
+	status.DotUIProbeEnabled = chatgptbrowseragent.DotUIProbeEnabled() && status.Online
 	c.JSON(http.StatusOK, gin.H{"connected": status.Online, "agent": status})
 }
 

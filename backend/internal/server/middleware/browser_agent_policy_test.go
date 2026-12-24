@@ -23,6 +23,10 @@ func TestBrowserAgentRouteScope(t *testing.T) {
 		{"POST", "/v1/responses/*subpath", "/v1/responses/compact", false},
 		{"POST", "/v1/messages", "/v1/messages", false},
 		{"POST", "/v1/batches", "/v1/batches", false},
+		{"GET", "/v1/sub2api/dot/targets", "/v1/sub2api/dot/targets", true},
+		{"POST", "/v1/sub2api/dot/probe", "/v1/sub2api/dot/probe", true},
+		{"POST", "/v1/sub2api/dot/submit", "/v1/sub2api/dot/submit", false},
+		{"GET", "/v1/sub2api/dot/probe", "/v1/sub2api/dot/probe", false},
 	} {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
 			r := gin.New()

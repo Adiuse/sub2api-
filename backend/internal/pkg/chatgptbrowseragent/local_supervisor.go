@@ -28,7 +28,7 @@ type localProfileStarter func(context.Context, Config) (localProfileProcess, err
 // process. It does not bind accounts, verify identities or expose a transport.
 func RunLocalProfiles(ctx context.Context, base Config, names []string, report func(string, LocalProfileState)) error {
 	return runLocalProfiles(ctx, base, names, report, func(ctx context.Context, cfg Config) (localProfileProcess, error) {
-		return Start(ctx, cfg)
+		return startBrowser(ctx, cfg, false)
 	})
 }
 

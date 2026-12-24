@@ -466,3 +466,29 @@ func TestGatewayRoutesOpenAICountTokensPathIsRegistered(t *testing.T) {
 	router.ServeHTTP(w, req)
 	require.NotEqual(t, http.StatusNotFound, w.Code)
 }
+
+func TestDotGatewayRoutesReadOnlyAndFailClosed(t *testing.T) {
+	t.Setenv("BROWSER_AGENT_DOT_UI_PROBE_ENABLED", "1")
+	t.Setenv("BROWSER_AGENT_DOT_GATEWAY_GRANTS", "5:7:42:owner~dot")
+	router := newGatewayRoutesTestRouter()
+	mounted := map[string]bool{}
+	for _, r := range router.Routes() {
+		mounted[r.Method+" "+r.Path] = true
+	}
+	require.True(t, mounted["GET /v1/sub2api/dot/targets"])
+	require.True(t, mounted["POST /v1/sub2api/dot/probe"])
+	for _, op := range []string{"submit", "status", "refresh", "send", "history", "files", "approvals"} {
+		require.False(t, mounted["POST /v1/sub2api/dot/"+op])
+		require.False(t, mounted["GET /v1/sub2api/dot/"+op])
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/v1/sub2api/dot/targets", ""},
+		{http.MethodPost, "/v1/sub2api/dot/probe", `{"dot_id":"owner~dot"}`},
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusForbidden, w.Code)
+	}
+}

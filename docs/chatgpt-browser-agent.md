@@ -37,7 +37,7 @@ For Gateway pairing, create a pairing intent in Admin UI, then run the command s
   --pairing-code-prompt
 ```
 
-The Agent prompts for the pairing code without echoing it. Use an interactive terminal. The CLI then opens the dedicated ChatGPT profile; sign in directly at `chatgpt.com`. Keep the Agent process and its background browser page running.
+The Agent prompts for the pairing code without echoing it. Use an interactive terminal. During initial interactive pairing the CLI opens only its visible login window; complete sign-in and any website challenge manually at `chatgpt.com`, then type `READY` and press Enter in the terminal at the owner-confirmation prompt. Blank lines and other input do not count as confirmation. Only after that explicit action does the Agent create its separate minimized processing window and commence pairing. The prompt is not identity verification: the existing Gateway binding and administrator confirmation still apply. Ctrl+C or closing the browser cancels the unsent pairing attempt. Keep the Agent process and its background browser page running once paired. Local-only profile mode (no Gateway URL) does not create a processing window. The pairing lifetime starts when the Admin issues the code, not when `READY` is entered.
 
 Supported browser values are `chrome`, `chromium`, and `edge`. Profile names are limited to lowercase letters, digits, underscores, and hyphens. Native launch paths are defined for Linux, Windows and macOS. Platform acceptance is pending.
 
@@ -98,7 +98,7 @@ Contract V1 rejects attachments. The separate v2.multimodal operation allows v2.
 
 ## Gateway and Account Pool behavior
 
-- Pairing codes expire after five minutes. Browser-only accounts stay unavailable after expiry or revocation until pairing and readiness succeed.
+- Pairing codes expire after fifteen minutes. Browser-only accounts stay unavailable after expiry or revocation until pairing and readiness succeed.
 - A paired account remains unavailable while identity is pending, mismatched, offline or not ready.
 - After identity confirmation and Agent readiness, only the Browser Agent-owned scheduler block is removed. Any pre-existing temporary quota, rate-limit or operator block is restored if it is still active.
 - On Gateway startup, persisted Browser Agent bindings are marked unavailable until their Agent reconnects and reports ready. Stale Browser Agent-only scheduler blocks are reconciled.

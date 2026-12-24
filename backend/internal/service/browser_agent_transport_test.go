@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql/driver"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,11 +54,15 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	hello := browserAgentFrame{
-		Type: "hello", Protocol: chatgptbrowseragent.BindingProtocol, ProfileID: "work", DeviceID: "fixture", PairingCode: "fixture-code",
+		Type: "hello", Protocol: chatgptbrowseragent.BindingProtocol, ProfileID: "work", DeviceID: "fixture", PairingCode: "fixture-code", Settings: chatgptbrowseragent.LaunchSettings{Browser: "chrome"},
 		PublicKey: base64.RawURLEncoding.EncodeToString(pub),
 	}
 	digest := sha256.Sum256([]byte(hello.PairingCode))
-	for _, scenario := range []string{"database outage", "expired", "wrong profile", "stale proof", "already consumed", "replay"} {
+	launch, err := json.Marshal(hello.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"database outage", "expired", "wrong profile", "wrong settings", "locked", "stale proof", "already consumed", "replay"} {
 		t.Run(scenario, func(t *testing.T) {
 			conn, resp, dialErr := dialer.DialContext(t.Context(), "wss"+strings.TrimPrefix(server.URL, "https"), nil)
 			if resp != nil {
@@ -67,8 +73,8 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 			}
 			defer func() { _ = conn.Close() }()
 			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			query := mock.ExpectQuery("SELECT account_id, profile_id, created_by_admin_id").WithArgs(digest[:])
-			rows := sqlmock.NewRows([]string{"account", "profile", "admin", "hash", "attempts", "expiry"})
+			query := mock.ExpectQuery("SELECT account_id, profile_id, created_by_admin_id").WithArgs(digest[:], string(launch))
+			rows := sqlmock.NewRows([]string{"account", "profile", "admin", "hash", "attempts", "expiry", "settings_match"})
 			expiry := time.Now().Add(time.Minute)
 			profile := "work"
 			switch scenario {
@@ -83,7 +89,11 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 				if scenario == "wrong profile" {
 					profile = "other"
 				}
-				query.WillReturnRows(rows.AddRow(42, profile, 1, digest[:], 0, expiry))
+				attempts := 0
+				if scenario == "locked" {
+					attempts = 5
+				}
+				query.WillReturnRows(rows.AddRow(42, profile, 1, digest[:], attempts, expiry, scenario != "wrong settings"))
 			}
 			if err := conn.WriteJSON(hello); err != nil {
 				t.Fatal(err)
@@ -124,6 +134,23 @@ func TestBrowserAgentSecurePairing(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+			}
+			var failure browserAgentFrame
+			if err := conn.ReadJSON(&failure); err != nil {
+				t.Fatal(err)
+			}
+			wantReason := map[string]string{
+				"database outage":  chatgptbrowseragent.ReasonGatewayLookupFailed,
+				"expired":          chatgptbrowseragent.ReasonPairingExpired,
+				"wrong profile":    chatgptbrowseragent.ReasonPairingProfileMismatch,
+				"wrong settings":   chatgptbrowseragent.ReasonPairingSettingsMismatch,
+				"locked":           chatgptbrowseragent.ReasonPairingLocked,
+				"stale proof":      chatgptbrowseragent.ReasonPairingClockMismatch,
+				"already consumed": chatgptbrowseragent.ReasonPairingSuperseded,
+				"replay":           chatgptbrowseragent.ReasonPairingInvalid,
+			}[scenario]
+			if failure.Type != "error" || failure.Error != wantReason {
+				t.Fatalf("expected safe diagnostic %s, got %+v", wantReason, failure)
 			}
 			select {
 			case result := <-results:
@@ -457,5 +484,44 @@ func TestBrowserAgentCatalogAdmissionPinsSession(t *testing.T) {
 				t.Fatal("model admission stalled or dispatched a disallowed request")
 			}
 		})
+	}
+}
+
+type browserPairExpiryMatcher struct{ start time.Time }
+
+func (m browserPairExpiryMatcher) Match(v driver.Value) bool {
+	ts, ok := v.(time.Time)
+	return ok && !ts.Before(m.start.Add(15*time.Minute)) && !ts.After(m.start.Add(15*time.Minute+5*time.Second))
+}
+
+func TestBrowserAgentCreatePairingExpiresInFifteenMinutes(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := &browserAgentAvailabilityRepoStub{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeBrowserAgent, Credentials: map[string]any{"browser_owner": "1"}, Status: StatusActive, Schedulable: true}}
+	svc := NewBrowserAgentService(db, repo, []byte(strings.Repeat("k", 32)))
+	if !svc.publishOwnership(context.Background()) {
+		t.Fatal("failed to publish test ownership")
+	}
+	start := time.Now()
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT id FROM accounts").WithArgs(int64(42)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT created_by_admin_id FROM chatgpt_browser_agents").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"owner"}))
+	mock.ExpectQuery("SELECT created_by_admin_id FROM chatgpt_browser_agent_pairings").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"owner"}))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"bound"}).AddRow(false))
+	mock.ExpectExec("DELETE FROM chatgpt_browser_agent_pairings").WithArgs(int64(42), int64(1)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT INTO chatgpt_browser_agent_pairings").WithArgs(int64(42), "work", int64(1), sqlmock.AnyArg(), browserPairExpiryMatcher{start}, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	result, err := svc.CreatePairing(t.Context(), 42, "work", 1, chatgptbrowseragent.LaunchSettings{Browser: "chrome"})
+	if err != nil || result == nil || !(browserPairExpiryMatcher{start}).Match(result.ExpiresAt) {
+		t.Fatalf("invalid pairing expiry: %v", err)
+	}
+	if repo.setReason != "browser_agent:pairing_pending" || !repo.setUntil.Equal(browserAgentUnavailableUntil) {
+		t.Fatal("browser-only hold weakened")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

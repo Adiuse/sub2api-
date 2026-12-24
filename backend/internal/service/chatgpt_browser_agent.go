@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	browserAgentPairingTTL              = 5 * time.Minute
+	// browserAgentPairingTTL is declared beside the intent checks.
 	browserAgentLeaseTTL                = 45 * time.Second
 	browserAgentPingEvery               = 20 * time.Second
 	browserAgentLeaseRefreshMinInterval = 10 * time.Second
@@ -48,6 +48,7 @@ type BrowserAgentPairing struct {
 
 type BrowserAgentStatus struct {
 	LocalToolsEnabled   bool            `json:"local_tools_enabled"`
+	DotUIProbeEnabled   bool            `json:"dot_ui_probe_enabled"`
 	Settings            json.RawMessage `json:"settings,omitempty"`
 	AgentID             string          `json:"agent_id"`
 	AccountID           int64           `json:"account_id"`
@@ -78,7 +79,7 @@ func (e *BrowserAgentCredentialError) Error() string {
 }
 
 func browserAgentCredentialError(message string) error {
-	return chatgptbrowseragent.NewConnectionError(chatgptbrowseragent.CodeCredentialRejected, &BrowserAgentCredentialError{message: message}, 0)
+	return chatgptbrowseragent.NewConnectionErrorWithReason(chatgptbrowseragent.CodeCredentialRejected, chatgptbrowseragent.ReasonDeviceCredentialRejected, &BrowserAgentCredentialError{message: message}, 0)
 }
 
 // IsBrowserAgentCredentialError reports whether a handshake failure requires
@@ -165,7 +166,7 @@ type browserAgentAvailabilityRepository interface {
 
 const browserAgentUnavailableReasonPrefix = "browser_agent:"
 
-var browserAgentUnavailableUntil = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+// The timezone-safe indefinite hold is defined in browser_agent_hold.go.
 
 type BrowserAgentService struct {
 	cluster         *browserCluster
@@ -783,9 +784,20 @@ func browserAgentConnectionErrorFrame(err error) browserAgentFrame {
 	classified := chatgptbrowseragent.ClassifyConnectionError(err, chatgptbrowseragent.CodeRetryable)
 	return browserAgentFrame{
 		Type: "error", Protocol: chatgptbrowseragent.BindingProtocol,
-		ErrorCode: string(classified.Code), Error: "browser agent connection unavailable",
+		ErrorCode: string(classified.Code), Error: browserAgentSafeConnectionMessage(classified),
 		RetryAfterMS: classified.RetryAfter.Milliseconds(),
 	}
+}
+
+func browserAgentPairingError(reason string) error {
+	return chatgptbrowseragent.NewConnectionErrorWithReason(chatgptbrowseragent.CodeCredentialRejected, reason, &BrowserAgentCredentialError{message: "Browser Agent pairing rejected"}, 0)
+}
+
+func browserAgentSafeConnectionMessage(err *chatgptbrowseragent.ConnectionError) string {
+	if reason := chatgptbrowseragent.SafeConnectionReason(err.Reason); reason != "" {
+		return reason
+	}
+	return "browser agent connection unavailable"
 }
 
 func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websocket.Conn) (serveErr error) {
@@ -807,7 +819,7 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 		}
 	}()
 	if s == nil || s.db == nil || conn == nil || len(s.identityHashKey) < 32 {
-		return errors.New("browser agent WebSocket service is not configured")
+		return chatgptbrowseragent.NewConnectionErrorWithReason(chatgptbrowseragent.CodeRetryable, chatgptbrowseragent.ReasonGatewayUnavailable, nil, 0)
 	}
 	ownedCtx, done, err := s.beginOwnershipUse(ctx)
 	if err != nil {
@@ -849,20 +861,20 @@ func (s *BrowserAgentService) ServeConnection(ctx context.Context, conn *websock
 		var storedHash []byte
 		var expiresAt time.Time
 		var failedAttempts int
+		var settingsMatch bool
 		err = s.db.QueryRowContext(ctx, `
-SELECT account_id, profile_id, created_by_admin_id, pairing_code_hash, failed_attempts, expires_at
-FROM chatgpt_browser_agent_pairings WHERE pairing_code_hash=$1`, pairingHash[:]).Scan(
-			&accountID, &profileID, &adminID, &storedHash, &failedAttempts, &expiresAt,
+SELECT account_id, profile_id, created_by_admin_id, pairing_code_hash, failed_attempts, expires_at, COALESCE(launch_settings=$2::jsonb,false)
+FROM chatgpt_browser_agent_pairings WHERE pairing_code_hash=$1`, pairingHash[:], string(launch)).Scan(
+			&accountID, &profileID, &adminID, &storedHash, &failedAttempts, &expiresAt, &settingsMatch,
 		)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return browserAgentCredentialError("Browser Agent pairing code is invalid or expired")
+				return browserAgentPairingError(chatgptbrowseragent.ReasonPairingInvalid)
 			}
-			return fmt.Errorf("look up Browser Agent pairing code: %w", err)
+			return chatgptbrowseragent.NewConnectionErrorWithReason(chatgptbrowseragent.CodeRetryable, chatgptbrowseragent.ReasonGatewayLookupFailed, err, 0)
 		}
-		if time.Now().After(expiresAt) || failedAttempts >= 5 ||
-			profileID != hello.ProfileID || subtle.ConstantTimeCompare(storedHash, pairingHash[:]) != 1 {
-			return browserAgentCredentialError("Browser Agent pairing code is invalid, expired or locked")
+		if reason := browserAgentPairingRejection(time.Now(), expiresAt, failedAttempts, profileID, hello.ProfileID, storedHash, pairingHash[:], settingsMatch && hello.Settings.Valid()); reason != "" {
+			return browserAgentPairingError(reason)
 		}
 		agentID, err = browserAgentRandomUUID()
 		if err != nil {
@@ -894,12 +906,12 @@ WHERE pairing_code_hash=$1 AND failed_attempts<5`, pairingHash[:])
 			_, _ = s.db.ExecContext(ctx, `
 DELETE FROM chatgpt_browser_agent_pairings
 WHERE pairing_code_hash=$1 AND failed_attempts>=5`, pairingHash[:])
-			return browserAgentCredentialError("Browser Agent pairing proof was invalid")
+			return browserAgentPairingError(chatgptbrowseragent.ReasonPairingProofInvalid)
 		}
 		if delta := time.Now().Unix() - proof.Timestamp; delta < -60 || delta > 60 {
 			_, _ = s.db.ExecContext(ctx, "UPDATE chatgpt_browser_agent_pairings SET failed_attempts=failed_attempts+1 WHERE pairing_code_hash=$1 AND failed_attempts<5", pairingHash[:])
 			_, _ = s.db.ExecContext(ctx, "DELETE FROM chatgpt_browser_agent_pairings WHERE pairing_code_hash=$1 AND failed_attempts>=5", pairingHash[:])
-			return browserAgentCredentialError("Browser Agent pairing proof timestamp is outside the allowed window")
+			return browserAgentPairingError(chatgptbrowseragent.ReasonPairingClockMismatch)
 		}
 		rawToken, err = browserAgentRandomToken(32)
 		if err != nil {
@@ -945,7 +957,7 @@ WHERE account_id=$1 AND launch_settings=$2::jsonb FOR UPDATE`, accountID, string
 			if txErr != nil {
 				_ = tx.Rollback()
 				if errors.Is(txErr, sql.ErrNoRows) {
-					return browserAgentCredentialError("Browser Agent pairing code was consumed or superseded")
+					return browserAgentPairingError(chatgptbrowseragent.ReasonPairingSuperseded)
 				}
 				return fmt.Errorf("recheck Browser Agent pairing intent: %w", txErr)
 			}
@@ -953,7 +965,7 @@ WHERE account_id=$1 AND launch_settings=$2::jsonb FOR UPDATE`, accountID, string
 				time.Now().After(lockedExpiry) || lockedAttempts >= 5 ||
 				subtle.ConstantTimeCompare(lockedHash, pairingHash[:]) != 1 {
 				_ = tx.Rollback()
-				return browserAgentCredentialError("Browser Agent pairing code was consumed, expired or superseded")
+				return browserAgentPairingError(chatgptbrowseragent.ReasonPairingSuperseded)
 			}
 			if _, txErr = tx.ExecContext(ctx, `
 INSERT INTO chatgpt_browser_agents
@@ -976,7 +988,7 @@ VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'paired', NOW(), NOW(), $8::jsonb)`,
 			}
 			if affected != 1 {
 				_ = tx.Rollback()
-				return browserAgentCredentialError("Browser Agent pairing code was already consumed")
+				return browserAgentPairingError(chatgptbrowseragent.ReasonPairingSuperseded)
 			}
 			if txErr = tx.Commit(); txErr != nil {
 				return txErr
@@ -1572,6 +1584,9 @@ func browserAgentRandomUUID() (string, error) {
 }
 
 func (s *BrowserAgentService) Execute(ctx context.Context, accountID int64, operation chatgptbrowseragent.OperationID, body []byte, emit func(chatgptbrowseragent.ResponseEvent) error) error {
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		return errors.New("dot UI probe requires the explicit owner operation")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1747,10 +1762,55 @@ func browserAgentResultError(response browserAgentFrame) error {
 	}
 }
 
+// Dot-local failures travel in the v5 bounded Error field, so older
+// gateways preserve connectivity and report a generic error. Only interpret
+// these values for a Dot operation; ordinary model errors stay unchanged.
+func browserAgentOperationResultError(operation chatgptbrowseragent.OperationID, response browserAgentFrame) error {
+	if operation == chatgptbrowseragent.OperationDotUIProbe && response.ErrorCode == "" && response.Status < 400 {
+		switch response.Error {
+		case chatgptbrowseragent.CodeDotUIUnavailable:
+			return chatgptbrowseragent.ErrDotUIUnavailable
+		case chatgptbrowseragent.CodeDotUIInteraction:
+			return chatgptbrowseragent.ErrDotUIInteractionRequired
+		case chatgptbrowseragent.CodeDotUIBusy:
+			return chatgptbrowseragent.ErrDotUIBusy
+		case chatgptbrowseragent.CodeDotUITimeout:
+			return context.DeadlineExceeded
+		}
+	}
+	return browserAgentResultError(response)
+}
+
 func (session *browserAgentSession) write(frame browserAgentFrame) error {
 	session.writeMu.Lock()
 	defer session.writeMu.Unlock()
 	_ = session.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return session.conn.WriteJSON(frame)
+}
+
+// Check cancellation again under the writer lock so a Dot probe queued behind
+// another WSS frame cannot navigate after the caller has canceled.
+func (session *browserAgentSession) writeDotProbe(ctx context.Context, frame browserAgentFrame) error {
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if session.revoked.Load() || !browserSessionAvailable(session) {
+		return errBrowserAgentOffline
+	}
+	select {
+	case <-session.closed:
+		return errBrowserAgentOffline
+	default:
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if err := session.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	return session.conn.WriteJSON(frame)
 }
 
@@ -1900,19 +1960,34 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if _, pinned := browserAgentPolicy(ctx); pinned {
+	if _, pinned := browserAgentPolicy(ctx); pinned || operation == chatgptbrowseragent.OperationDotUIProbe {
 		start := time.Now()
 		defer func() {
 			// No browser identity, payload, headers or raw error text.
-			slog.DebugContext(ctx, "pinned browser operation finished",
+			log := slog.DebugContext
+			component := "browser_agent"
+			dotCode := ""
+			if operation == chatgptbrowseragent.OperationDotUIProbe {
+				log = slog.InfoContext
+				component = "audit.dot_connector"
+				dotCode = chatgptbrowseragent.DotUIErrorCode(resultErr)
+			}
+			log(ctx, "pinned browser operation finished", "component", component,
 				"request_id", requestID, "gateway_request_id", ctx.Value(browserGatewayRequestIDKey{}),
 				"account_id", session.accountID, "connection_id", session.connectionID,
 				"operation", operation, "duration_ms", time.Since(start).Milliseconds(),
 				"canceled", errors.Is(ctx.Err(), context.Canceled),
-				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil)
+				"timeout", errors.Is(ctx.Err(), context.DeadlineExceeded), "ok", resultErr == nil, "dot_error_code", dotCode)
 		}()
 	}
-	if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		if !chatgptbrowseragent.DotUIProbeEnabled() {
+			return errors.New("dot UI probe disabled")
+		}
+		if _, err := chatgptbrowseragent.ValidateDotUIProbe(body); err != nil {
+			return err
+		}
+	} else if operation != chatgptbrowseragent.OperationModelsList && operation != chatgptbrowseragent.OperationConversationCreate &&
 		(operation != chatgptbrowseragent.MultimodalV2 || !chatgptbrowseragent.MediaEnabled()) {
 		return errors.New("invalid browser operation")
 	}
@@ -1932,6 +2007,9 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	}
 	if len(session.pending) >= 4 {
 		session.pendingMu.Unlock()
+		if operation == chatgptbrowseragent.OperationDotUIProbe {
+			return chatgptbrowseragent.ErrDotUIBusy
+		}
 		return errBrowserAgentBusy
 	}
 	// A full reply queue must not stall other requests after its caller cancels.
@@ -1963,7 +2041,11 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 	if len(body) > 0 {
 		frame.BodyBase64 = base64.StdEncoding.EncodeToString(body)
 	}
-	if err := session.write(frame); err != nil {
+	if operation == chatgptbrowseragent.OperationDotUIProbe {
+		if err := session.writeDotProbe(ctx, frame); err != nil {
+			return err
+		}
+	} else if err := session.write(frame); err != nil {
 		return err
 	}
 	for {
@@ -2002,7 +2084,7 @@ func (session *browserAgentSession) execute(ctx context.Context, operation chatg
 				if response.Error == "" && response.ErrorCode == "" && response.Status < 400 && !headersSeen {
 					return session.protocolError()
 				}
-				if err := browserAgentResultError(response); err != nil {
+				if err := browserAgentOperationResultError(operation, response); err != nil {
 					return err
 				}
 				return nil

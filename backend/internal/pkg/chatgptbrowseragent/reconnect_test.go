@@ -105,3 +105,28 @@ func TestRemoteRecoveryAndRevocation(t *testing.T) {
 		t.Fatal("revocation retained the local credential")
 	}
 }
+
+// Real loopback HTTP upgrade rejection: a failed first pairing must produce
+// an actionable status and stop rather than spending the code's lifetime in
+// an unknown-error reconnect loop. Intermediary text is never echoed.
+func TestInitialPairingHTTPUpgradeStopsWithSafeStatus(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "private-upstream-body", http.StatusForbidden)
+	}))
+	defer server.Close()
+	credential := remoteCredential{ProfileID: "work", DeviceID: "fixture", PublicKey: base64.RawURLEncoding.EncodeToString(pub), PrivateKey: base64.RawURLEncoding.EncodeToString(priv)}
+	agent := &Agent{config: Config{Profile: "work"}, deviceID: "fixture", profileDir: t.TempDir(), done: make(chan struct{})}
+	remote := RemoteConfig{GatewayURL: "ws" + strings.TrimPrefix(server.URL, "http"), PairingCode: "fixture-code", ReconnectMin: time.Millisecond, ReconnectMax: 10 * time.Millisecond, ReconnectCooldown: 10 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = runRemoteReconnectLoop(ctx, agent, remote, &credential, false)
+	if err == nil || attempts.Load() != 1 || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), ReasonHTTPUpgradeRejected) || strings.Contains(err.Error(), "private-upstream-body") || strings.Contains(err.Error(), remote.PairingCode) || errors.Is(err, errRemoteCredentialRejected) {
+		t.Fatalf("unexpected pairing outcome: attempts=%d err=%v", attempts.Load(), err)
+	}
+}

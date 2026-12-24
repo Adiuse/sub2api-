@@ -376,6 +376,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/browser-agent/new", h.OpenAIGateway.NewBrowserAccount)
 		accounts.POST("/:id/browser-agent/pairing", h.OpenAIGateway.CreateBrowserAgentPairing)
 		accounts.GET("/:id/browser-agent", h.OpenAIGateway.GetBrowserAgentStatus)
+		accounts.POST("/:id/browser-agent/dot-ui/probe", h.OpenAIGateway.ProbeBrowserAgentDotUI)
 		accounts.POST("/:id/browser-agent/confirm", h.OpenAIGateway.ConfirmBrowserAgentIdentity)
 		accounts.DELETE("/:id/browser-agent", h.OpenAIGateway.RevokeBrowserAgent)
 		accounts.GET("/:id", h.Admin.Account.GetByID)

@@ -203,7 +203,7 @@ The following status reflects the Browser Agent implementation added to PR4 afte
 
 | Area | Current implementation | Status |
 | --- | --- | --- |
-| Secure pairing | Admin-issued, five-minute, single-use pairing code; only its hash is stored; failed attempts are bounded; code is consumed during the first authenticated WSS handshake | Implemented |
+| Secure pairing | Admin-issued, fifteen-minute, single-use pairing code; only its hash is stored; failed attempts are bounded; code is consumed during the first authenticated WSS handshake | Implemented |
 | Agent authentication | Device Ed25519 key pair, nonce-bound proof-of-possession, durable device-token hash and profile-scoped local credential file with restrictive permissions | Implemented; credential rotation is not implemented |
 | Outbound connection | Agent initiates TLS-protected WSS to `/browser-agent/connect`; public plaintext WebSocket URLs are rejected | Implemented |
 | Reconnect and heartbeat | Reconnect loop with bounded backoff, WebSocket ping/pong, JSON heartbeat, 45-second server lease and offline state | Implemented in code; failure-injection tests and live verification remain |
@@ -214,7 +214,7 @@ The following status reflects the Browser Agent implementation added to PR4 afte
 | Admin API and UI | Pairing creation, status, identity confirmation and revocation routes; pairing modal displays detected identity and online/offline state | Implemented |
 | Pairing-code handling | Admin command now uses `--pairing-code-prompt`; CLI reads the code without terminal echo, avoiding shell history and process-argument exposure | Implemented |
 | Account Pool / scheduler | Pairing, pending identity, identity mismatch and offline states apply a reason-scoped temporary scheduler block; readiness or revocation restores the prior temporary scheduler state | Implemented |
-| Pairing expiry | An abandoned pairing blocks scheduling only until its five-minute pairing expiry; expired/revoked bindings clear only the Browser Agent-owned block | Implemented |
+| Pairing expiry | An abandoned pairing blocks scheduling only until its fifteen-minute pairing expiry; expired/revoked bindings clear only the Browser Agent-owned block | Implemented |
 | Gateway transport adapter | Bound accounts use Browser Agent transport; unbound accounts retain the existing OAuth Bearer transport; a bound account does not silently fall back to OAuth | Implemented |
 | Web model discovery | `FetchChatGPTWebModels` dispatches `models.list` through the selected Agent and reuses the existing strict model parser | Implemented |
 | Text conversation | `streamChatGPTWebWithAuthRetry` dispatches text-only conversation requests through the Agent and reuses the existing conversation payload builder | Implemented |
@@ -245,7 +245,7 @@ Browser Agent availability uses the existing account temporary-unschedulable mec
 
 The repository stores the pre-existing temporary block (reason and expiry) inside the Browser Agent-owned reason payload. Repeated heartbeat or identity-state updates preserve that original block. When the Agent becomes ready or an administrator revokes the binding, only the Browser Agent-owned block is removed and the previous block is restored if it is still active. This prevents a reconnect from accidentally clearing an unrelated quota, rate-limit or operator scheduling block.
 
-An unconsumed pairing intent uses the five-minute pairing lifetime rather than a permanent scheduler block. Once the pairing is consumed, the account remains unavailable until identity is confirmed and the Agent reports ready. Offline or identity-mismatch state fails closed.
+An unconsumed pairing intent uses the fifteen-minute pairing lifetime rather than a permanent scheduler block. Once the pairing is consumed, the account remains unavailable until identity is confirmed and the Agent reports ready. Offline or identity-mismatch state fails closed.
 
 ### 6.5 Acceptance gates still required
 
@@ -343,7 +343,7 @@ Both paths are ChatGPT Web internal endpoints, not a versioned public identity A
 
 #### Pairing and proof-of-possession sequence
 
-1. An authorized Sub2API administrator creates a pending account-binding intent for one Sub2API account. The Gateway generates a 32-byte cryptographically random, single-use pairing secret, stores only its hash, scopes it to the initiating administrator and target account, sets a five-minute expiry, and allows at most five failed pairing attempts before invalidating the intent.
+1. An authorized Sub2API administrator creates a pending account-binding intent for one Sub2API account. The Gateway generates a 32-byte cryptographically random, single-use pairing secret, stores only its hash, scopes it to the initiating administrator and target account, sets a fifteen-minute expiry, and allows at most five failed pairing attempts before invalidating the intent.
 2. The Local Agent generates a device key pair locally. The private key is stored using the operating-system credential store where available; otherwise it is stored in a user-only file with restrictive permissions. It is never uploaded.
 3. The Agent opens an outbound TLS-protected WSS connection to the configured Gateway. The pairing secret is presented only for the pairing exchange and is immediately consumed after successful pairing.
 4. The Gateway issues a fresh 32-byte random challenge with a 60-second expiry. The Agent signs the protocol version, challenge, Agent ID, and timestamp with its device private key. The Gateway verifies the signature, expiry, one-time use, and pairing scope before registering the Agent public key.

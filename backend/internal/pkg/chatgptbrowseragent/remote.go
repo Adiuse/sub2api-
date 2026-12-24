@@ -44,6 +44,10 @@ type RemoteConfig struct {
 	ReconnectMax           time.Duration
 	ReconnectFailureBudget int
 	ReconnectCooldown      time.Duration
+	// OwnerLoginReady is an optional interactive confirmation during initial
+	// pairing. It is not proof of identity; the normal binding handshake
+	// and administrator confirmation still follow.
+	OwnerLoginReady func(context.Context) error
 }
 
 type remoteCredential struct {
@@ -115,7 +119,8 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 		}
 	}
 	for {
-		agent, err := Start(ctx, config)
+		manualLogin := remote.PairingCode != "" && remote.OwnerLoginReady != nil
+		agent, err := startBrowser(ctx, config, !manualLogin)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -123,6 +128,22 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 			return err
 		}
 		log.Printf("profile %s browser started", agent.config.Profile)
+		if manualLogin {
+			if err := waitForOwnerLogin(ctx, agent.done, remote.OwnerLoginReady); err != nil {
+				_ = agent.Close()
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+			backgroundCtx, cancel := context.WithTimeout(ctx, agent.config.StartupTimeout)
+			err := agent.startBackground(backgroundCtx)
+			cancel()
+			if err != nil {
+				_ = agent.Close()
+				return err
+			}
+		}
 		var credential remoteCredential
 		hasCredential := false
 		if remote.PairingCode != "" {
@@ -168,6 +189,40 @@ func RunRemote(ctx context.Context, config Config, remote RemoteConfig) error {
 	}
 }
 
+// Wait only for explicit owner interaction; never treat keypress as proof of
+// authentication or attempt to handle a website challenge. A canceled login
+// cannot launch a background target or begin pairing.
+func waitForOwnerLogin(ctx context.Context, browserDone <-chan struct{}, confirm func(context.Context) error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-browserDone:
+		return errRemoteBrowserExited
+	default:
+	}
+	loginCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- confirm(loginCtx) }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-browserDone:
+		return errRemoteBrowserExited
+	case err := <-result:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-browserDone:
+			return errRemoteBrowserExited
+		default:
+		}
+		return err
+	}
+}
+
 func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConfig, credential *remoteCredential, hasCredential bool) error {
 	if err := normalizeReconnectConfig(&remote); err != nil {
 		return err
@@ -196,7 +251,7 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		}
 		classified := ClassifyConnectionError(err, CodeRetryable)
 		if classified.Code == CodeCredentialRejected {
-			slog.Warn("browser agent credential rejected", "attempt", attempt, "code", classified.Code)
+			slog.Warn("browser agent credential rejected", "attempt", attempt, "code", classified.Code, "reason", classified.Reason)
 			if !hasCredential && remote.PairingCode != "" {
 				return fmt.Errorf("browser agent pairing failed before a durable device credential was issued: %w", classified)
 			}
@@ -221,13 +276,20 @@ func runRemoteReconnectLoop(ctx context.Context, agent *Agent, remote RemoteConf
 		default:
 		}
 		if classified.Code == CodeProtocolIncompatible {
-			slog.Warn("browser agent protocol incompatible", "attempt", attempt, "code", classified.Code)
+			slog.Warn("browser agent protocol incompatible", "attempt", attempt, "code", classified.Code, "reason", classified.Reason, "http_status", classified.HTTPStatus)
 			return classified
+		}
+		// Do not endlessly retry a rejected initial HTTP upgrade. It is not
+		// proof of credential revocation; established agents retain the
+		// existing reconnect policy and credentials.
+		if !hasCredential && remote.PairingCode != "" && classified.Code == CodeUnknown &&
+			classified.HTTPStatus >= 400 && classified.HTTPStatus < 500 {
+			return fmt.Errorf("browser agent pairing HTTP upgrade failed; check the Gateway URL and WebSocket route: %w", classified)
 		}
 		stable := health.stable(time.Now())
 		delay, cooldown := policy.failure(classified, stable, boundedJitter)
 		slog.Warn("browser agent reconnect scheduled", "attempt", attempt, "code", classified.Code,
-			"delay", delay, "retry_after", classified.RetryAfter, "cooldown", cooldown, "stable_reset", stable)
+			"reason", classified.Reason, "http_status", classified.HTTPStatus, "delay", delay, "retry_after", classified.RetryAfter, "cooldown", cooldown, "stable_reset", stable)
 		if cooldown {
 			slog.Info("browser agent cooldown entered", "attempt", attempt, "delay", delay)
 		}
@@ -441,7 +503,11 @@ func remoteHandshakeError(frame remoteFrame) error {
 	if frame.Type != "error" || frame.Protocol != BindingProtocol {
 		return NewConnectionError(CodeProtocolIncompatible, errRemoteProtocol, 0)
 	}
-	return NewConnectionError(ConnectionErrorCode(frame.ErrorCode), nil, retryAfterFromMillis(frame.RetryAfterMS))
+	reason := SafeConnectionReason(frame.Error)
+	if reason == "" {
+		reason = ReasonGatewayUnspecified
+	}
+	return NewConnectionErrorWithReason(ConnectionErrorCode(frame.ErrorCode), reason, nil, retryAfterFromMillis(frame.RetryAfterMS))
 }
 
 // Once a session is bound, the error producer must identify that exact scope.
@@ -562,12 +628,12 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		hello.PairingCode = remote.PairingCode
 	}
 	if err := send(hello); err != nil {
-		return err
+		return connectionErrorAt(err, ReasonHandshakeWrite)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	challenge, err := readRemoteFrame(conn)
 	if err != nil {
-		return fmt.Errorf("read Browser Agent proof challenge: %w", err)
+		return connectionErrorAt(err, ReasonChallengeRead)
 	}
 	if challenge.Type == "error" {
 		return remoteHandshakeError(challenge)
@@ -582,11 +648,11 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 	proofTime := time.Now().Unix()
 	proof := ed25519.Sign(priv, remoteProofMessage(challenge.AgentID, challenge.AccountID, challenge.ProfileID, challenge.Nonce, proofTime))
 	if err := send(remoteFrame{Type: proofType, AgentID: challenge.AgentID, Nonce: challenge.Nonce, Timestamp: proofTime, Signature: base64.RawURLEncoding.EncodeToString(proof)}); err != nil {
-		return err
+		return connectionErrorAt(err, ReasonHandshakeWrite)
 	}
 	welcome, err := readRemoteFrame(conn)
 	if err != nil {
-		return fmt.Errorf("read Browser Agent Gateway welcome: %w", err)
+		return connectionErrorAt(err, ReasonWelcomeRead)
 	}
 	if welcome.Type == "error" {
 		return remoteHandshakeError(welcome)
@@ -617,7 +683,7 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 		welcome, err = readRemoteFrame(conn)
 		if err != nil {
-			return fmt.Errorf("read pairing commit acknowledgement: %w", err)
+			return connectionErrorAt(err, ReasonReceiptRead)
 		}
 		if welcome.Type == "error" {
 			return remoteHandshakeError(welcome)
@@ -871,6 +937,16 @@ func runRemoteSession(ctx context.Context, agent *Agent, remote RemoteConfig, cr
 						result.ErrorCode = CodeIdentityMismatch
 					case errors.Is(err, ErrIdentityNotBound):
 						result.ErrorCode = "identity_not_bound"
+					}
+					// Dot page-specific failures are not account identity failures.
+					// Keep the existing identity gate for genuine authentication errors.
+					if request.OperationID == string(OperationDotUIProbe) && result.ErrorCode == "" {
+						if code := DotUIErrorCode(err); code != "" {
+							// v5 peers already accept a bounded Error string.
+							// Do not introduce an unknown ErrorCode that an older
+							// gateway would treat as a protocol violation.
+							result.Error = code
+						}
 					}
 					if result.ErrorCode != "" && result.ErrorCode != "response_too_large" && result.ErrorCode != CodeRateLimited {
 						health.readyAt.Store(0)
